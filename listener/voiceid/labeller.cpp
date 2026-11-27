@@ -1,7 +1,8 @@
 // VoiceLabeller: the labelling window for the listener's kept speech clips. Plain Win32, no UI library.
 //
 // Lists clips (newest first; click the Heard header to flip), each with every candidate model's guess
-// and score, the label and the text. Pick one clip to play it, correct whose voice it is (the owner box
+// and score, the label and the text. Pick one clip, play it with the Play button (nothing plays on its
+// own: not on selecting, not on double-clicking), correct whose voice it is (the owner box
 // offers the names already used, and takes a new one) and correct its text; Identified marks it done,
 // teaching the learned candidate at once. Pick a run of clips (shift-click, or From/To + Select) to
 // give them all one owner, or leave the owner box empty to identify each with its own guess.
@@ -31,7 +32,7 @@ namespace {
 enum : int {
     IDC_FILTER = 101, IDC_REFRESH, IDC_FROM, IDC_TO, IDC_SELECT, IDC_STATUS,
     IDC_LIST = 110,
-    IDC_OWNER = 121, IDC_PLAY, IDC_STOP, IDC_AUTOPLAY, IDC_SAVE, IDC_IDENTIFY, IDC_UNIDENTIFY,
+    IDC_OWNER = 121, IDC_PLAY, IDC_STOP, IDC_SAVE = 125, IDC_IDENTIFY, IDC_UNIDENTIFY,
     IDC_TEXT = 131,
     IDC_RATINGS = 140,
     IDC_LABEL_SHOW = 150, IDC_LABEL_FROM, IDC_LABEL_TO, IDC_LABEL_OWNER, IDC_LABEL_TEXT,
@@ -44,7 +45,7 @@ constexpr int kTextChars = 32768;
 struct App {
     HINSTANCE inst;
     HWND wnd, filter, refresh, from, to, select, status, list;
-    HWND owner, play, stop, autoplay, save, identify, unidentify, text, ratings;
+    HWND owner, play, stop, save, identify, unidentify, text, ratings;
     HWND label_show, label_from, label_to, label_owner, label_text;
     HFONT font;
     int dpi;
@@ -338,7 +339,6 @@ void update_editor() {
         SetWindowTextW(app.owner, o);
         set_editor_text(labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text));
         app.edit_id = r.id;
-        if (SendMessageW(app.autoplay, BM_GETCHECK, 0, 0) == BST_CHECKED) play_row(first);
     } else {
         SetWindowTextW(app.owner, L"");
         wchar_t t[128];
@@ -547,7 +547,6 @@ void layout() {
     MoveWindow(app.owner, x, y, px(180), px(220), TRUE); x += px(180) + g;
     put(app.play, px(56));
     put(app.stop, px(56));
-    put(app.autoplay, px(104));
     x += g;
     put(app.save, px(64));
     put(app.identify, px(92));
@@ -587,8 +586,6 @@ void create_controls() {
     app.owner = make(WC_COMBOBOXW, L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP | WS_VSCROLL, IDC_OWNER);
     app.play = make(L"BUTTON", L"\x25B6 Play", BS_PUSHBUTTON | WS_TABSTOP, IDC_PLAY);
     app.stop = make(L"BUTTON", L"\x25A0 Stop", BS_PUSHBUTTON | WS_TABSTOP, IDC_STOP);
-    app.autoplay = make(L"BUTTON", L"Play on select", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOPLAY);
-    SendMessageW(app.autoplay, BM_SETCHECK, BST_CHECKED, 0);
     app.save = make(L"BUTTON", L"Save", BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
     app.identify = make(L"BUTTON", L"Identified \x2713", BS_PUSHBUTTON | WS_TABSTOP, IDC_IDENTIFY);
     app.unidentify = make(L"BUTTON", L"Un-identify", BS_PUSHBUTTON | WS_TABSTOP, IDC_UNIDENTIFY);
@@ -646,9 +643,6 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 app.selection_posted = true;
                 PostMessageW(w, WM_APP_SELECTION, 0, 0);
             }
-        } else if (h->code == NM_DBLCLK) {
-            int i = ((NMITEMACTIVATE*)lp)->iItem;
-            if (i >= 0) play_row(i);
         } else if (h->code == LVN_COLUMNCLICK && ((NMLISTVIEW*)lp)->iSubItem == 0) {
             keep_edited_text();
             app.newest_first = !app.newest_first;

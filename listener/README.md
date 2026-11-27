@@ -144,7 +144,7 @@ unless `ClipDeleteLabelledAudio` is true, which deletes the WAV once learned and
 voiceprint. `ClipsEnabled: false` turns the whole store off.
 
 **`bin\VoiceLabeller.exe`** lists the clips not yet identified, newest first, with each candidate's
-guess and score, and the text. Select a clip to hear it (or `Ctrl+Space`; `Esc` stops). The owner
+guess and score, and the text. Nothing plays until you press **Play** (or `Ctrl+Space`; `Esc` stops). The owner
 box offers the names already used and is prefilled from the label or the enrolled guess. Correct the
 text if speech-to-text got it wrong, then **Identified** (`Ctrl+Enter`); **Save** (`Ctrl+S`) keeps
 the change but leaves the clip open. Select a run (shift/ctrl-click, or From/To times such as
