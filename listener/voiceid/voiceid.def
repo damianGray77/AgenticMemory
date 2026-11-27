@@ -1,0 +1,12 @@
+; Exports of voiceid.dll (the listener's P/Invoke surface). See voiceid.h.
+LIBRARY voiceid
+EXPORTS
+    vid_version
+    vid_default_rules
+    vid_cosine
+    vid_normalize
+    vid_spread
+    vid_bar
+    vid_decide
+    vid_learn
+    vid_trust_rate

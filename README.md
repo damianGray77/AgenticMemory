@@ -84,6 +84,7 @@ compatibility helpers (`LEFT`, `LOCATE`, `DATE_FORMAT`, `TIMESTAMPDIFF`, `REGEXP
 | `home/skills/consolidate-memory-db/` | `~/.claude/skills/consolidate-memory-db/` | The consolidation pass |
 | `home/skills/dwell/` | `~/.claude/skills/dwell/` | `/dwell` skill: one unhurried moment of idle time, run as `/loop /dwell` in a session of its own |
 | `consolidator-runner/` | `C:\Tools\consolidator\` | Headless runner for the scheduled task + its scoped permissions |
+| `listener/` | `C:\Tools\listener\` | The voice listener daemon (C#), and its voice identification library and labelling window (`voiceid/`, C++); see `listener/README.md` |
 | `db/seed.sql` | the database | Reference queries, consolidation config, evidence weight scale |
 | `install.ps1` | | Builds memdb, renders the templates, creates the database, wires the hooks |
 | `tools/export-from-live.ps1` | | Refreshes this repo from a live install |
@@ -106,6 +107,10 @@ work. The database file is never committed (`*.db` is git-ignored).
 - **Git for Windows**, for Git Bash: the boot hook and the scanner are bash scripts
 - **Claude Code**
 - Optional: `svn` on the PATH, so boot can match projects by repository UUID wherever they are checked out
+- Optional, for the voice listener: the **.NET 10 SDK**; and for its voice identification (`voiceid.dll` and
+  the `VoiceLabeller.exe` labelling window), **Visual Studio or the Build Tools with "Desktop development with C++"**
+- Optional, for the voice listener: the **.NET 10 SDK**; and for its voice identification (`voiceid.dll`, the
+  `VoiceLabeller.exe` labelling window), **Visual Studio or the Build Tools with "Desktop development with C++"**
 
 ## Install
 

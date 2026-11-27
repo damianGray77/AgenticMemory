@@ -3,13 +3,14 @@
 An always-on ambient voice daemon for the claude_memory system: it transcribes the room, tags each
 utterance with the speaker's voice, writes percepts into the memory database, answers when addressed
 ("Claude, ..."), notices salient moments with a small background brain, and queues spoken work
-requests into `voice_tasks` for a main session to pick up. Raw audio never touches disk; only text
-reaches the database.
+requests into `voice_tasks` for a main session to pick up. Each speech clip is kept as a WAV for
+labelling (see Voice identification below); the database holds text and voiceprints.
 
 `src\` here is a **template**, like everything else in this repo: `{{USER_NAME}}` /
 `{{USER_NAME_LOWER}}` and the path tokens are filled on install. `install.ps1` renders the source
 into `C:\Tools\listener` (`-ListenerRoot` to move it), seeds `listener.json` from the template once
-(then never overwrites it), and builds `bin\Listener.exe` when the dotnet SDK is present; pass
+(then never overwrites it), builds `bin\Listener.exe` when the dotnet SDK is present, and builds
+`bin\voiceid.dll` and `bin\VoiceLabeller.exe` when Visual Studio's C++ tools are; pass
 `-RegisterListenerTask` to also create and start the at-logon task, or `-SkipListener` to leave the
 listener out entirely. Steps 1, 3 and 5 below are what install.ps1 automates -- the models (step 2)
 and voice enrollment (step 4) are always manual.
@@ -48,6 +49,7 @@ and voice enrollment (step 4) are always manual.
 
    ```powershell
    dotnet publish C:\Tools\listener\src -c Release -o C:\Tools\listener\bin
+   powershell -File C:\Tools\listener\voiceid\build.ps1 -OutDir C:\Tools\listener\bin -Test   # optional, needs MSVC
    ```
 
 4. Enroll voices (read the sentences it prompts; ~30 s each). One fingerprint per microphone --
@@ -116,6 +118,53 @@ and voice enrollment (step 4) are always manual.
   passage's five Claudes came through, how many turned up where none was said, and whether the
   look-alikes (Pink Floyd, clouds, Clyde, clawed) stayed themselves. Run it after any mic, gain or
   room change, and before switching `HotwordsEnabled` or `DenoiseSpeech` on.
+
+## Voice identification: clips and the labelling window
+
+Stage 1 of teaching the listener whose voice is whose from your own corrections. Every speech percept's
+clip is now kept, as a 16 kHz mono 16-bit WAV, so raw audio does reach disk -- about 115 MB per hour
+of speech, under `clips\yyyy-MM-dd\<percept id>.wav` beside the listener (`ClipFolder` to move it).
+Each clip gets a row in `voice_clips` (heard text, duration, the 256-number voiceprint) and, before
+anyone labels it, a guess from each candidate in `voice_guesses`:
+
+- `wespeaker-enrolled` -- the enrolled-voiceprint match as it stood before the self/echo/stick rules;
+- `wespeaker-learned` -- one running average voiceprint per owner (`voice_profiles`), learned from the
+  clips you identify, with a bar per voice set from how its own and other voices' clips have scored;
+  anything below every bar is `Other`;
+- `live` -- what `percepts.speaker` actually got. That tag is unchanged by any of this.
+
+Clips under 1 s are kept but get no voiceprint and no guess. A random share of clips
+(`ClipScoreShare`, 1 in 10) are *score clips*: once identified, they rate each candidate (share
+right over the last 200, with a 95% lower bound). The averaging, the decision rule and the rating
+live in `voiceid\` (C++, plain C interface): `voiceid.dll` for the listener, statically linked into
+the window.
+
+Unlabelled clips and their files expire with `RetentionDays`. Identified clips keep their audio
+unless `ClipDeleteLabelledAudio` is true, which deletes the WAV once learned and keeps the
+voiceprint. `ClipsEnabled: false` turns the whole store off.
+
+**`bin\VoiceLabeller.exe`** lists the clips not yet identified, newest first, with each candidate's
+guess and score, and the text. Select a clip to hear it (or `Ctrl+Space`; `Esc` stops). The owner
+box offers the names already used and is prefilled from the label or the enrolled guess. Correct the
+text if speech-to-text got it wrong, then **Identified** (`Ctrl+Enter`); **Save** (`Ctrl+S`) keeps
+the change but leaves the clip open. Select a run (shift/ctrl-click, or From/To times such as
+`21:10`) to identify several at once; with the owner box empty, each takes its own prefill. The
+*Identified* view lets you relabel or un-identify, and the averages are rebuilt exactly from the
+stored voiceprints. The ratings line at the bottom shows each candidate's trust and count. It
+opens `--db <path>`, else `%CLAUDE_MEMORY_DB%`, else `Database` from `listener.json`, and is safe
+to use while the daemon runs (busy timeout, short transactions).
+
+Building: `voiceid\build.ps1 -OutDir C:\Tools\listener\bin -Test` needs Visual Studio or the Build
+Tools with the "Desktop development with C++" workload; install.ps1 runs it after the dotnet
+publish and warns (the listener still runs, with no learned guesses) when the tools are missing.
+
+`Listener.exe replay <wav> [...]` feeds recorded 16 kHz mono WAVs through the live path at real
+time. It writes real percepts and clips to the configured `Database`, and the responder, noticer
+and worker act on them as usual, so run it from a copy of the listener folder whose
+`listener.json` points at a database copy with those switched off.
+
+All the defaults here (the 1-in-10 share, the 200-clip window, the 0.72 fallback bar and spread
+rule) are provisional, to be settled by measurement on real voices.
 
 ## The task worker
 

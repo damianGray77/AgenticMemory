@@ -1,0 +1,803 @@
+// VoiceLabeller: the labelling window for the listener's kept speech clips. Plain Win32, no UI library.
+//
+// Lists clips (newest first; click the Heard header to flip), each with every candidate model's guess
+// and score, the label and the text. Pick one clip to play it, correct whose voice it is (the owner box
+// offers the names already used, and takes a new one) and correct its text; Identified marks it done,
+// teaching the learned candidate at once. Pick a run of clips (shift-click, or From/To + Select) to
+// give them all one owner, or leave the owner box empty to identify each with its own guess.
+// The bottom lines show each candidate's trust rating over the last 200 labelled score clips.
+//
+//   VoiceLabeller.exe [--db <path>]   default: %CLAUDE_MEMORY_DB%, else the "Database" in the
+//                                     listener.json one folder up, else ~\.claude\claude_memory.db
+//
+// Keys: Ctrl+Enter identified, Ctrl+S save, Ctrl+Space play, Esc stop, F5 refresh.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <commctrl.h>
+#include <mmsystem.h>
+#include <shellapi.h>
+
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+
+#include "labels_store.h"
+
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+namespace {
+
+enum : int {
+    IDC_FILTER = 101, IDC_REFRESH, IDC_FROM, IDC_TO, IDC_SELECT, IDC_STATUS,
+    IDC_LIST = 110,
+    IDC_OWNER = 121, IDC_PLAY, IDC_STOP, IDC_AUTOPLAY, IDC_SAVE, IDC_IDENTIFY, IDC_UNIDENTIFY,
+    IDC_TEXT = 131,
+    IDC_RATINGS = 140,
+    IDC_LABEL_SHOW = 150, IDC_LABEL_FROM, IDC_LABEL_TO, IDC_LABEL_OWNER, IDC_LABEL_TEXT,
+};
+constexpr UINT WM_APP_SELECTION = WM_APP + 1;
+constexpr UINT_PTR kTimerNewer = 1;
+constexpr int kTrustWindow = 200;   // provisional: the trust rating covers the last 200 labelled score clips
+constexpr int kTextChars = 32768;
+
+struct App {
+    HINSTANCE inst;
+    HWND wnd, filter, refresh, from, to, select, status, list;
+    HWND owner, play, stop, autoplay, save, identify, unidentify, text, ratings;
+    HWND label_show, label_from, label_to, label_owner, label_text;
+    HFONT font;
+    int dpi;
+    sqlite3* db;
+    wchar_t db_path[MAX_PATH];
+    labels::Clips clips;
+    labels::Filter filter_mode;
+    bool newest_first;
+    int columns;                       // columns currently in the list
+    wchar_t names[64][labels::kNameChars];
+    int nnames;
+    int64_t newer;                     // clips that arrived since the last load
+    bool selection_posted;
+    int64_t edit_id;                   // the clip whose text is in the editor (0 = none)
+    wchar_t message[512];              // the last action's result, shown in the status line
+    wchar_t play_message[512];         // why the selected clip did not play, if it did not
+};
+
+App app;
+
+int px(int dips) { return MulDiv(dips, app.dpi, 96); }
+
+const wchar_t* short_model(const wchar_t* m) {
+    if (labels::same_name(m, labels::kEnrolledModel)) return L"Enrolled";
+    if (labels::same_name(m, labels::kLearnedModel)) return L"Learned";
+    if (labels::same_name(m, labels::kLiveModel)) return L"Live tag";
+    return m;
+}
+
+void trim(wchar_t* s) {
+    int n = (int)wcslen(s), a = 0;
+    while (a < n && (s[a] == L' ' || s[a] == L'\t')) ++a;
+    while (n > a && (s[n - 1] == L' ' || s[n - 1] == L'\t' || s[n - 1] == L'\r' || s[n - 1] == L'\n')) --n;
+    if (a) memmove(s, s + a, sizeof(wchar_t) * (n - a));
+    s[n - a] = 0;
+}
+
+// --- columns and cells ---------------------------------------------------------------------------
+
+int col_owner() { return 3 + app.clips.models; }
+int col_text() { return 4 + app.clips.models; }
+
+void add_column(int i, const wchar_t* title, int width, bool right) {
+    LVCOLUMNW c = {};
+    c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+    c.fmt = right ? LVCFMT_RIGHT : LVCFMT_LEFT;
+    c.cx = px(width);
+    c.pszText = (wchar_t*)title;
+    SendMessageW(app.list, LVM_INSERTCOLUMNW, i, (LPARAM)&c);
+}
+
+void build_columns() {
+    while (app.columns > 0) SendMessageW(app.list, LVM_DELETECOLUMN, --app.columns, 0);
+    add_column(0, app.newest_first ? L"Heard \x25BC" : L"Heard \x25B2", 112, false);
+    add_column(1, L"Secs", 44, true);
+    add_column(2, L"Score", 44, false);
+    for (int m = 0; m < app.clips.models; ++m) add_column(3 + m, short_model(app.clips.model[m]), 104, false);
+    add_column(col_owner(), L"Owner", 80, false);
+    add_column(col_text(), L"Text", 600, false);
+    app.columns = col_text() + 1;
+}
+
+void cell(const labels::Row& r, int col, wchar_t* out, int n) {
+    out[0] = 0;
+    if (col == 0) {
+        const wchar_t* h = labels::str(&app.clips, r.heard);
+        swprintf(out, n, L"%ls", wcslen(h) > 5 ? h + 5 : h);   // drop the year: 11-26 21:10:05
+    } else if (col == 1) {
+        swprintf(out, n, L"%.1f", r.duration);
+    } else if (col == 2) {
+        if (r.score_clip) swprintf(out, n, L"\x2605");
+    } else if (col >= 3 && col < col_owner()) {
+        int m = col - 3;
+        if (r.guess[m] >= 0) swprintf(out, n, L"%ls %.2f", labels::str(&app.clips, r.guess[m]), r.score[m]);
+    } else if (col == col_owner()) {
+        swprintf(out, n, L"%ls%ls", labels::str(&app.clips, r.owner), r.identified ? L" \x2713" : L"");
+    } else if (col == col_text()) {
+        const wchar_t* t = labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text);
+        int i = 0;
+        if (r.corrected >= 0 && n > 2) { out[0] = L'\x270E'; out[1] = L' '; i = 2; }   // pencil: text corrected
+        for (; *t && i < n - 1; ++t) out[i++] = (*t == L'\r' || *t == L'\n') ? L' ' : *t;
+        out[i] = 0;
+    }
+}
+
+// The owner a clip would be identified with if left unchanged: its label, else the enrolled guess
+// (capitalised, the way names are offered), else the live tag.
+void prefill(const labels::Row& r, wchar_t* out) {
+    out[0] = 0;
+    const wchar_t* s = r.owner >= 0 ? labels::str(&app.clips, r.owner) : nullptr;
+    for (int m = 0; (!s || !s[0]) && m < app.clips.models; ++m)
+        if ((labels::same_name(app.clips.model[m], labels::kEnrolledModel) || labels::same_name(app.clips.model[m], labels::kLiveModel)) &&
+            r.guess[m] >= 0)
+            s = labels::str(&app.clips, r.guess[m]);
+    if (!s) return;
+    wcsncpy_s(out, labels::kNameChars, s, _TRUNCATE);
+    // Snap to the spelling already in use, so "alex" and "Alex" stay one person.
+    for (int i = 0; i < app.nnames; ++i)
+        if (labels::same_name(app.names[i], out)) { wcsncpy_s(out, labels::kNameChars, app.names[i], _TRUNCATE); return; }
+    if (out[0] >= L'a' && out[0] <= L'z') out[0] = (wchar_t)(out[0] - 32);
+}
+
+// --- status, names, ratings ----------------------------------------------------------------------
+
+void show_status() {
+    int score = 0;
+    for (int i = 0; i < app.clips.count; ++i) score += app.clips.rows[i].score_clip;
+    wchar_t s[1024];
+    int at = swprintf(s, 1024, L"%d clips, %d score clips", app.clips.count, score);
+    if (app.newer > 0) at += swprintf(s + at, 1024 - at, L"  \x2022  %lld new: F5", (long long)app.newer);
+    if (app.message[0]) at += swprintf(s + at, 1024 - at, L"  \x2022  %ls", app.message);
+    if (app.play_message[0]) swprintf(s + at, 1024 - at, L"  \x2022  %ls", app.play_message);
+    SetWindowTextW(app.status, s);
+}
+
+void fill_names() {
+    wchar_t keep[labels::kNameChars];
+    GetWindowTextW(app.owner, keep, labels::kNameChars);
+    app.nnames = labels::names(app.db, app.names, 64);
+    SendMessageW(app.owner, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < app.nnames; ++i) SendMessageW(app.owner, CB_ADDSTRING, 0, (LPARAM)app.names[i]);
+    SetWindowTextW(app.owner, keep);
+}
+
+void show_ratings() {
+    static wchar_t s[4096];
+    int at = swprintf(s, 4096, L"Trust over the last %d labelled score clips:", kTrustWindow);
+    labels::Rating r[labels::kMaxModels * 2];
+    int n = labels::ratings(app.db, kTrustWindow, r, labels::kMaxModels * 2);
+    if (n == 0) at += swprintf(s + at, 4096 - at, L"  no guesses yet.");
+    for (int i = 0; i < n; ++i) {
+        if (r[i].trust.scored == 0)
+            at += swprintf(s + at, 4096 - at, L"%ls  %ls: no labelled score clips yet", i ? L"  \x2022" : L"", short_model(r[i].model));
+        else
+            at += swprintf(s + at, 4096 - at, L"%ls  %ls %.0f%% of %d (at least %.0f%%)", i ? L"  \x2022" : L"", short_model(r[i].model),
+                           100.0 * r[i].trust.share, r[i].trust.scored, 100.0 * r[i].trust.low);
+        if (r[i].abstained) at += swprintf(s + at, 4096 - at, L", no guess on %d", r[i].abstained);
+    }
+    static labels::Profiles p;
+    labels::load_profiles(app.db, labels::kLearnedModel, &p);
+    vid_rules rules;
+    vid_default_rules(&rules);
+    at += swprintf(s + at, 4096 - at, L"\r\nLearned voices:");
+    if (p.voices == 0) at += swprintf(s + at, 4096 - at, L"  none yet (each Identified clip teaches one).");
+    for (int v = 0; v < p.voices && at < 3900; ++v) {
+        const vid_stats& st = p.stats[v];
+        at += swprintf(s + at, 4096 - at, L"%ls  %ls %d clip%ls, bar %.2f", v ? L"  \x2022" : L"", p.owner[v], st.count,
+                       st.count == 1 ? L"" : L"s", vid_bar(&st, &rules));
+        if (st.hit_count >= rules.min_stats)
+            at += swprintf(s + at, 4096 - at, L" (own clips %.2f\x00B1%.2f", st.hit_mean, vid_spread(st.hit_m2, st.hit_count));
+        else
+            at += swprintf(s + at, 4096 - at, L" (too few to measure");
+        if (st.miss_count >= rules.min_stats) at += swprintf(s + at, 4096 - at, L", others %.2f)", st.miss_mean);
+        else at += swprintf(s + at, 4096 - at, L")");
+    }
+    swprintf(s + at, 4096 - at, L"  \x2022  Other has no profile: anything below every bar.");
+    SetWindowTextW(app.ratings, s);
+}
+
+// --- loading -------------------------------------------------------------------------------------
+
+void load(bool keep_position) {
+    int top = keep_position ? (int)SendMessageW(app.list, LVM_GETTOPINDEX, 0, 0) : 0;
+    int old_models = app.clips.models;
+    wchar_t err[512];
+    if (!labels::load(app.db, app.filter_mode, app.newest_first, &app.clips, err, 512)) {
+        MessageBoxW(app.wnd, err, L"Voice labels", MB_ICONWARNING);
+        app.clips.count = 0;
+    }
+    if (app.columns == 0 || old_models != app.clips.models) build_columns();
+    app.newer = 0;
+    app.edit_id = 0;
+    LVITEMW none = {};
+    none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+    SendMessageW(app.list, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&none);
+    SendMessageW(app.list, LVM_SETITEMCOUNT, app.clips.count, LVSICF_NOINVALIDATEALL);
+    InvalidateRect(app.list, nullptr, FALSE);
+    if (keep_position && top > 0) SendMessageW(app.list, LVM_ENSUREVISIBLE, top, FALSE);
+    fill_names();
+    show_ratings();
+    show_status();
+    PostMessageW(app.wnd, WM_APP_SELECTION, 0, 0);
+}
+
+int selected_count() { return (int)SendMessageW(app.list, LVM_GETSELECTEDCOUNT, 0, 0); }
+int next_selected(int after) { return (int)SendMessageW(app.list, LVM_GETNEXTITEM, after, LVNI_SELECTED); }
+
+void select_only(int index) {
+    LVITEMW none = {};
+    none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+    SendMessageW(app.list, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&none);
+    if (index < 0 || index >= app.clips.count) return;
+    LVITEMW it = {};
+    it.state = it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+    SendMessageW(app.list, LVM_SETITEMSTATE, index, (LPARAM)&it);
+    SendMessageW(app.list, LVM_SETSELECTIONMARK, 0, index);
+    SendMessageW(app.list, LVM_ENSUREVISIBLE, index, FALSE);
+}
+
+// --- playback ------------------------------------------------------------------------------------
+
+void play_row(int index) {
+    if (index < 0 || index >= app.clips.count) return;
+    const labels::Row& r = app.clips.rows[index];
+    // Its own slot on the status line, so playing the next clip never hides the last action's result.
+    app.play_message[0] = 0;
+    if (r.path < 0) {
+        swprintf(app.play_message, 512, L"This clip's audio was deleted after it was learned.");
+    } else {
+        const wchar_t* path = labels::str(&app.clips, r.path);
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
+            swprintf(app.play_message, 512, L"Audio file missing: %ls", path);
+        else if (!PlaySoundW(path, nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT))
+            swprintf(app.play_message, 512, L"Could not play %ls", path);
+    }
+    show_status();
+}
+
+// --- the editor ----------------------------------------------------------------------------------
+
+void set_editor_text(const wchar_t* t) {
+    static wchar_t buf[kTextChars];
+    int i = 0;
+    for (; *t && i < kTextChars - 2; ++t) {
+        if (*t == L'\n' && (i == 0 || buf[i - 1] != L'\r')) buf[i++] = L'\r';
+        buf[i++] = *t;
+    }
+    buf[i] = 0;
+    SetWindowTextW(app.text, buf);
+    SendMessageW(app.text, EM_SETMODIFY, FALSE, 0);
+}
+
+// The editor's text with \r\n folded to \n, trimmed.
+void editor_text(wchar_t* out, int n) {
+    static wchar_t raw[kTextChars];
+    GetWindowTextW(app.text, raw, kTextChars);
+    int j = 0;
+    for (int i = 0; raw[i] && j < n - 1; ++i)
+        if (raw[i] != L'\r') out[j++] = raw[i];
+    out[j] = 0;
+    trim(out);
+}
+
+int row_of(int64_t id) {
+    for (int i = 0; i < app.clips.count; ++i)
+        if (app.clips.rows[i].id == id) return i;
+    return -1;
+}
+
+// A text edit is never lost: leaving a clip whose text was changed saves the text (only the text).
+void keep_edited_text() {
+    if (!app.edit_id || !SendMessageW(app.text, EM_GETMODIFY, 0, 0)) return;
+    static wchar_t t[kTextChars];
+    editor_text(t, kTextChars);
+    labels::Change ch = {app.edit_id, nullptr, t};
+    labels::Outcome o;
+    wchar_t err[512];
+    if (labels::apply(app.db, labels::kSave, &ch, 1, &o, err, 512)) {
+        int i = row_of(app.edit_id);
+        if (i >= 0) {
+            labels::Row& r = app.clips.rows[i];
+            r.corrected = wcscmp(t, labels::str(&app.clips, r.heard_text)) == 0 ? -1 : labels::intern(&app.clips, t);
+            SendMessageW(app.list, LVM_REDRAWITEMS, i, i);
+        }
+        swprintf(app.message, 512, L"Kept your text edit (not identified yet).");
+    } else {
+        swprintf(app.message, 512, L"Your text edit was not saved: %ls", err);
+    }
+    SendMessageW(app.text, EM_SETMODIFY, FALSE, 0);
+    app.edit_id = 0;
+}
+
+void update_editor() {
+    app.selection_posted = false;
+    app.play_message[0] = 0;   // it was about the clip selected before
+    keep_edited_text();
+    int n = selected_count();
+    int first = next_selected(-1);
+    bool any_identified = false;
+    for (int i = first; i >= 0; i = next_selected(i)) any_identified = any_identified || app.clips.rows[i].identified;
+    EnableWindow(app.owner, n > 0);
+    EnableWindow(app.play, n == 1);
+    EnableWindow(app.save, n > 0);
+    EnableWindow(app.identify, n > 0);
+    EnableWindow(app.unidentify, any_identified);
+    EnableWindow(app.text, n == 1);
+    if (n == 1) {
+        const labels::Row& r = app.clips.rows[first];
+        wchar_t o[labels::kNameChars];
+        prefill(r, o);
+        SetWindowTextW(app.owner, o);
+        set_editor_text(labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text));
+        app.edit_id = r.id;
+        if (SendMessageW(app.autoplay, BM_GETCHECK, 0, 0) == BST_CHECKED) play_row(first);
+    } else {
+        SetWindowTextW(app.owner, L"");
+        wchar_t t[128];
+        if (n > 1) swprintf(t, 128, L"(%d clips selected: each keeps its own text)", n);
+        else t[0] = 0;
+        set_editor_text(t);
+        app.edit_id = 0;
+    }
+    SendMessageW(app.owner, CB_SETCUEBANNER, 0, (LPARAM)(n > 1 ? L"empty = each clip's own guess" : L"whose voice?"));
+    wchar_t title[64];
+    swprintf(title, 64, n > 1 ? L"Owner of all %d" : L"Owner", n);
+    SetWindowTextW(app.label_owner, title);
+    show_status();
+}
+
+// The owner box's name, snapped to a spelling already in use.
+void owner_text(wchar_t* out) {
+    GetWindowTextW(app.owner, out, labels::kNameChars);
+    trim(out);
+    for (int i = 0; i < app.nnames; ++i)
+        if (labels::same_name(app.names[i], out)) { wcsncpy_s(out, labels::kNameChars, app.names[i], _TRUNCATE); return; }
+}
+
+void act(labels::Action action) {
+    int n = selected_count();
+    if (n <= 0) return;
+    if (action != labels::kSave) app.edit_id = 0;   // the editor's text goes in with this action itself
+    labels::Change* ch = (labels::Change*)HeapAlloc(GetProcessHeap(), 0, sizeof(labels::Change) * n);
+    wchar_t(*own)[labels::kNameChars] = (wchar_t(*)[labels::kNameChars])HeapAlloc(GetProcessHeap(), 0, sizeof(wchar_t) * labels::kNameChars * n);
+    int* rows = (int*)HeapAlloc(GetProcessHeap(), 0, sizeof(int) * n);
+    static wchar_t text[kTextChars];
+    if (!ch || !own || !rows) return;
+    wchar_t typed[labels::kNameChars];
+    owner_text(typed);
+    int k = 0;
+    for (int i = next_selected(-1); i >= 0 && k < n; i = next_selected(i)) {
+        const labels::Row& r = app.clips.rows[i];
+        rows[k] = i;
+        ch[k].id = r.id;
+        ch[k].text = nullptr;
+        ch[k].owner = nullptr;
+        if (action != labels::kUnidentify) {
+            if (typed[0]) wcsncpy_s(own[k], labels::kNameChars, typed, _TRUNCATE);
+            else prefill(r, own[k]);
+            ch[k].owner = own[k];
+        }
+        ++k;
+    }
+    if (n == 1 && action != labels::kUnidentify) {
+        editor_text(text, kTextChars);
+        ch[0].text = text;
+        if (!typed[0]) {
+            MessageBoxW(app.wnd, L"Type or choose whose voice this is first.", L"Voice labels", MB_ICONINFORMATION);
+            HeapFree(GetProcessHeap(), 0, ch); HeapFree(GetProcessHeap(), 0, own); HeapFree(GetProcessHeap(), 0, rows);
+            return;
+        }
+    }
+    labels::Outcome o;
+    wchar_t err[512];
+    if (!labels::apply(app.db, action, ch, k, &o, err, 512)) {
+        MessageBoxW(app.wnd, err, L"Voice labels", MB_ICONWARNING);
+    } else {
+        // Bring the rows in memory up to date; drop the ones this view no longer shows.
+        bool drop = (action == labels::kIdentify && (app.filter_mode == labels::kOpen || app.filter_mode == labels::kOpenScore)) ||
+                    (action == labels::kUnidentify && app.filter_mode == labels::kIdentified);
+        int lowest = app.clips.count;
+        for (int j = 0; j < k; ++j) {
+            labels::Row& r = app.clips.rows[rows[j]];
+            if (rows[j] < lowest) lowest = rows[j];
+            if (action == labels::kUnidentify) r.identified = 0;
+            else {
+                if (ch[j].owner && ch[j].owner[0]) r.owner = labels::intern(&app.clips, ch[j].owner);
+                if (action == labels::kIdentify && r.owner >= 0) r.identified = 1;
+                if (ch[j].text) r.corrected = wcscmp(ch[j].text, labels::str(&app.clips, r.heard_text)) == 0 ? -1 : labels::intern(&app.clips, ch[j].text);
+            }
+            if (drop) r.id = -r.id;   // marked for removal
+        }
+        if (drop) {
+            int w = 0;
+            for (int i = 0; i < app.clips.count; ++i)
+                if (app.clips.rows[i].id > 0) app.clips.rows[w++] = app.clips.rows[i];
+            app.clips.count = w;
+        }
+        app.edit_id = 0;
+        SendMessageW(app.text, EM_SETMODIFY, FALSE, 0);
+        SendMessageW(app.list, LVM_SETITEMCOUNT, app.clips.count, LVSICF_NOSCROLL);
+        InvalidateRect(app.list, nullptr, FALSE);
+        const wchar_t* verb = action == labels::kIdentify ? L"Identified" : action == labels::kSave ? L"Saved" : L"Un-identified";
+        int at = swprintf(app.message, 512, L"%ls %d clip%ls", verb, o.changed, o.changed == 1 ? L"" : L"s");
+        if (o.skipped) at += swprintf(app.message + at, 512 - at, L", skipped %d (no owner)", o.skipped);
+        if (o.learned) at += swprintf(app.message + at, 512 - at, L", learned %d", o.learned);
+        if (o.rebuilt) swprintf(app.message + at, 512 - at, L", learned voices rebuilt");
+        fill_names();
+        show_ratings();
+        if (drop) select_only(lowest < app.clips.count ? lowest : app.clips.count - 1);
+        else PostMessageW(app.wnd, WM_APP_SELECTION, 0, 0);
+        show_status();
+    }
+    HeapFree(GetProcessHeap(), 0, ch);
+    HeapFree(GetProcessHeap(), 0, own);
+    HeapFree(GetProcessHeap(), 0, rows);
+}
+
+// --- selecting a time range ----------------------------------------------------------------------
+
+// "21:10", "21:10:30" or "2026-11-26 21:10[:30]" -> 'YYYY-MM-DD HH:MM:SS'. A bare time takes `date`.
+bool parse_bound(const wchar_t* in, const wchar_t* date, bool upper, wchar_t out[20]) {
+    wchar_t s[64];
+    wcsncpy_s(s, in, _TRUNCATE);
+    trim(s);
+    const wchar_t* d = date;
+    const wchar_t* t = s;
+    wchar_t day[11];
+    if (wcslen(s) >= 10 && s[4] == L'-' && s[7] == L'-') {
+        wcsncpy_s(day, s, 10);
+        d = day;
+        t = s + 10;
+        while (*t == L' ' || *t == L'T') ++t;
+    }
+    int h = -1, m = -1, sec = -1;
+    int got = swscanf_s(t, L"%d:%d:%d", &h, &m, &sec);
+    if (got < 2 || h < 0 || h > 23 || m < 0 || m > 59 || (got == 3 && (sec < 0 || sec > 59))) return false;
+    if (got < 3) sec = upper ? 59 : 0;
+    swprintf(out, 20, L"%.10ls %02d:%02d:%02d", d, h, m, sec);
+    return true;
+}
+
+void select_range() {
+    if (app.clips.count == 0) return;
+    int anchor = (int)SendMessageW(app.list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_FOCUSED);
+    if (anchor < 0) anchor = 0;
+    wchar_t date[11];
+    wcsncpy_s(date, labels::str(&app.clips, app.clips.rows[anchor].heard), 10);
+    wchar_t a[64], b[64], from[20], to[20];
+    GetWindowTextW(app.from, a, 64);
+    GetWindowTextW(app.to, b, 64);
+    if (!parse_bound(a, date, false, from) || !parse_bound(b, date, true, to)) {
+        MessageBoxW(app.wnd, L"From and To take a time like 21:10 or 21:10:30, or a date and time like 2026-11-26 21:10. "
+                             L"A bare time is on the day of the clip in focus.", L"Voice labels", MB_ICONINFORMATION);
+        return;
+    }
+    if (wcscmp(from, to) > 0) {
+        MessageBoxW(app.wnd, L"From is after To.", L"Voice labels", MB_ICONINFORMATION);
+        return;
+    }
+    keep_edited_text();
+    LVITEMW none = {};
+    none.stateMask = LVIS_SELECTED;
+    SendMessageW(app.list, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&none);
+    int n = 0, firstIdx = -1;
+    LVITEMW sel = {};
+    sel.state = sel.stateMask = LVIS_SELECTED;
+    for (int i = 0; i < app.clips.count; ++i) {
+        const wchar_t* h = labels::str(&app.clips, app.clips.rows[i].heard);
+        if (wcscmp(h, from) < 0 || wcscmp(h, to) > 0) continue;
+        SendMessageW(app.list, LVM_SETITEMSTATE, i, (LPARAM)&sel);
+        if (firstIdx < 0) firstIdx = i;
+        ++n;
+    }
+    if (firstIdx >= 0) SendMessageW(app.list, LVM_ENSUREVISIBLE, firstIdx, FALSE);
+    swprintf(app.message, 512, L"Selected %d clip%ls from %ls to %ls", n, n == 1 ? L"" : L"s", from, to);
+    show_status();
+    SetFocus(app.owner);
+}
+
+// --- layout --------------------------------------------------------------------------------------
+
+void apply_font() {
+    if (app.font) DeleteObject(app.font);
+    NONCLIENTMETRICSW m = {};
+    m.cbSize = sizeof(m);
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(m), &m, 0, app.dpi);
+    app.font = CreateFontIndirectW(&m.lfMessageFont);
+    for (HWND c = GetWindow(app.wnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) SendMessageW(c, WM_SETFONT, (WPARAM)app.font, TRUE);
+}
+
+void layout() {
+    RECT rc;
+    GetClientRect(app.wnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    int m = px(8), h = px(24), g = px(6);
+    int x = m, y = m;
+    auto put = [&](HWND w, int width, int height = 0) {
+        MoveWindow(w, x, y, width, height ? height : h, TRUE);
+        x += width + g;
+    };
+    // Combo boxes take their dropped-down height.
+    put(app.label_show, px(36));
+    MoveWindow(app.filter, x, y, px(190), px(160), TRUE); x += px(190) + g;
+    put(app.refresh, px(70));
+    x += g;
+    put(app.label_from, px(34));
+    put(app.from, px(118));
+    put(app.label_to, px(20));
+    put(app.to, px(118));
+    put(app.select, px(96));
+    put(app.status, W - x - m > 0 ? W - x - m : 1);
+
+    int bottom = px(24) + g + px(72) + g + px(40) + m;
+    int list_top = y + h + g;
+    MoveWindow(app.list, m, list_top, W - 2 * m, H - list_top - bottom - g, TRUE);
+
+    x = m;
+    y = H - bottom;
+    put(app.label_owner, px(80));
+    MoveWindow(app.owner, x, y, px(180), px(220), TRUE); x += px(180) + g;
+    put(app.play, px(56));
+    put(app.stop, px(56));
+    put(app.autoplay, px(104));
+    x += g;
+    put(app.save, px(64));
+    put(app.identify, px(92));
+    put(app.unidentify, px(92));
+    y += h + g;
+    x = m;
+    put(app.label_text, px(80));
+    MoveWindow(app.text, x, y, W - x - m, px(72), TRUE);
+    y += px(72) + g;
+    MoveWindow(app.ratings, m, y, W - 2 * m, px(40), TRUE);
+}
+
+HWND make(const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD ex = 0) {
+    return CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, app.wnd, (HMENU)(INT_PTR)id, app.inst, nullptr);
+}
+
+void create_controls() {
+    app.label_show = make(L"STATIC", L"Show", SS_CENTERIMAGE, IDC_LABEL_SHOW);
+    app.filter = make(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_FILTER);
+    const wchar_t* filters[4] = {L"Not identified", L"Not identified, score clips", L"Identified", L"All clips"};
+    for (int i = 0; i < 4; ++i) SendMessageW(app.filter, CB_ADDSTRING, 0, (LPARAM)filters[i]);
+    SendMessageW(app.filter, CB_SETCURSEL, 0, 0);
+    app.refresh = make(L"BUTTON", L"Refresh", BS_PUSHBUTTON | WS_TABSTOP, IDC_REFRESH);
+    app.label_from = make(L"STATIC", L"From", SS_CENTERIMAGE | SS_RIGHT, IDC_LABEL_FROM);
+    app.from = make(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, IDC_FROM, WS_EX_CLIENTEDGE);
+    app.label_to = make(L"STATIC", L"To", SS_CENTERIMAGE | SS_RIGHT, IDC_LABEL_TO);
+    app.to = make(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, IDC_TO, WS_EX_CLIENTEDGE);
+    SendMessageW(app.from, EM_SETCUEBANNER, TRUE, (LPARAM)L"21:10");
+    SendMessageW(app.to, EM_SETCUEBANNER, TRUE, (LPARAM)L"22:11");
+    app.select = make(L"BUTTON", L"Select range", BS_PUSHBUTTON | WS_TABSTOP, IDC_SELECT);
+    app.status = make(L"STATIC", L"", SS_CENTERIMAGE | SS_ENDELLIPSIS, IDC_STATUS);
+
+    app.list = make(WC_LISTVIEWW, L"", LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | WS_TABSTOP, IDC_LIST, WS_EX_CLIENTEDGE);
+    SendMessageW(app.list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+
+    app.label_owner = make(L"STATIC", L"Owner", SS_CENTERIMAGE, IDC_LABEL_OWNER);
+    app.owner = make(WC_COMBOBOXW, L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP | WS_VSCROLL, IDC_OWNER);
+    app.play = make(L"BUTTON", L"\x25B6 Play", BS_PUSHBUTTON | WS_TABSTOP, IDC_PLAY);
+    app.stop = make(L"BUTTON", L"\x25A0 Stop", BS_PUSHBUTTON | WS_TABSTOP, IDC_STOP);
+    app.autoplay = make(L"BUTTON", L"Play on select", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOPLAY);
+    SendMessageW(app.autoplay, BM_SETCHECK, BST_CHECKED, 0);
+    app.save = make(L"BUTTON", L"Save", BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
+    app.identify = make(L"BUTTON", L"Identified \x2713", BS_PUSHBUTTON | WS_TABSTOP, IDC_IDENTIFY);
+    app.unidentify = make(L"BUTTON", L"Un-identify", BS_PUSHBUTTON | WS_TABSTOP, IDC_UNIDENTIFY);
+    app.label_text = make(L"STATIC", L"Text", 0, IDC_LABEL_TEXT);
+    app.text = make(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, IDC_TEXT, WS_EX_CLIENTEDGE);
+    app.ratings = make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_RATINGS);
+    apply_font();
+}
+
+LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        app.wnd = w;
+        app.dpi = (int)GetDpiForWindow(w);
+        create_controls();
+        return 0;
+    case WM_SIZE:
+        layout();
+        return 0;
+    case WM_DPICHANGED: {
+        app.dpi = HIWORD(wp);
+        const RECT* r = (const RECT*)lp;
+        apply_font();
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        build_columns();
+        layout();
+        return 0;
+    }
+    case WM_GETMINMAXINFO:
+        ((MINMAXINFO*)lp)->ptMinTrackSize = {px(900), px(420)};
+        return 0;
+    case WM_TIMER:
+        if (wp == kTimerNewer && app.db) {
+            int64_t n = labels::count_newer(app.db, app.clips.max_id);
+            if (n != app.newer) { app.newer = n; show_status(); }
+        }
+        return 0;
+    case WM_APP_SELECTION:
+        update_editor();
+        return 0;
+    case WM_NOTIFY: {
+        NMHDR* h = (NMHDR*)lp;
+        if (h->idFrom != IDC_LIST) break;
+        if (h->code == LVN_GETDISPINFOW) {
+            NMLVDISPINFOW* di = (NMLVDISPINFOW*)lp;
+            if ((di->item.mask & LVIF_TEXT) && di->item.iItem >= 0 && di->item.iItem < app.clips.count)
+                cell(app.clips.rows[di->item.iItem], di->item.iSubItem, di->item.pszText, di->item.cchTextMax);
+        } else if (h->code == LVN_ITEMCHANGED || h->code == LVN_ODSTATECHANGED) {
+            bool sel = true;
+            if (h->code == LVN_ITEMCHANGED) {
+                NMLISTVIEW* lv = (NMLISTVIEW*)lp;
+                sel = (lv->uChanged & LVIF_STATE) && ((lv->uOldState ^ lv->uNewState) & LVIS_SELECTED);
+            }
+            if (sel && !app.selection_posted) {
+                app.selection_posted = true;
+                PostMessageW(w, WM_APP_SELECTION, 0, 0);
+            }
+        } else if (h->code == NM_DBLCLK) {
+            int i = ((NMITEMACTIVATE*)lp)->iItem;
+            if (i >= 0) play_row(i);
+        } else if (h->code == LVN_COLUMNCLICK && ((NMLISTVIEW*)lp)->iSubItem == 0) {
+            keep_edited_text();
+            app.newest_first = !app.newest_first;
+            build_columns();
+            load(false);
+        }
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp), code = HIWORD(wp);
+        switch (id) {
+        case IDC_FILTER:
+            if (code == CBN_SELCHANGE) {
+                keep_edited_text();
+                app.filter_mode = (labels::Filter)SendMessageW(app.filter, CB_GETCURSEL, 0, 0);
+                load(false);
+            }
+            break;
+        case IDC_REFRESH:
+            keep_edited_text();
+            app.message[0] = 0;
+            load(true);
+            break;
+        case IDC_SELECT: select_range(); break;
+        case IDC_PLAY: if (selected_count() == 1) play_row(next_selected(-1)); break;
+        case IDC_STOP: PlaySoundW(nullptr, nullptr, 0); break;
+        case IDC_SAVE: act(labels::kSave); break;
+        case IDC_IDENTIFY: act(labels::kIdentify); break;
+        case IDC_UNIDENTIFY: act(labels::kUnidentify); break;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        keep_edited_text();
+        DestroyWindow(w);
+        return 0;
+    case WM_DESTROY:
+        PlaySoundW(nullptr, nullptr, 0);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+// --- finding the database ------------------------------------------------------------------------
+
+// The "Database" string value of listener.json, unescaped. A small reader for one key, not a JSON parser.
+bool listener_db(const wchar_t* json_path, wchar_t* out, int n) {
+    HANDLE f = CreateFileW(json_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    static char bytes[1 << 16];
+    DWORD got = 0;
+    BOOL ok = ReadFile(f, bytes, sizeof(bytes) - 1, &got, nullptr);
+    CloseHandle(f);
+    if (!ok) return false;
+    bytes[got] = 0;
+    static wchar_t text[1 << 16];
+    int len = MultiByteToWideChar(CP_UTF8, 0, bytes, (int)got, text, (1 << 16) - 1);
+    text[len] = 0;
+    const wchar_t* p = wcsstr(text, L"\"Database\"");
+    if (!p) return false;
+    p += 10;
+    while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') ++p;
+    if (*p++ != L':') return false;
+    while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') ++p;
+    if (*p++ != L'"') return false;
+    int i = 0;
+    for (; *p && *p != L'"' && i < n - 1; ++p) {
+        if (*p == L'\\' && p[1]) ++p;
+        out[i++] = *p;
+    }
+    out[i] = 0;
+    return i > 0;
+}
+
+void find_db(int argc, wchar_t** argv) {
+    for (int i = 1; i + 1 < argc; ++i)
+        if (wcscmp(argv[i], L"--db") == 0) { wcsncpy_s(app.db_path, argv[i + 1], _TRUNCATE); return; }
+    if (GetEnvironmentVariableW(L"CLAUDE_MEMORY_DB", app.db_path, MAX_PATH) > 0) return;
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    // <root>\bin\VoiceLabeller.exe -> <root>\listener.json
+    for (int up = 0; up < 2; ++up) {
+        wchar_t* slash = wcsrchr(exe, L'\\');
+        if (slash) *slash = 0;
+    }
+    wchar_t json[MAX_PATH];
+    swprintf(json, MAX_PATH, L"%ls\\listener.json", exe);
+    if (listener_db(json, app.db_path, MAX_PATH)) return;
+    wchar_t home[MAX_PATH];
+    if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH) > 0) swprintf(app.db_path, MAX_PATH, L"%ls\\.claude\\claude_memory.db", home);
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+    app.inst = inst;
+    app.newest_first = true;
+    labels::clips_init(&app.clips);
+
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    find_db(argc, argv);
+    wchar_t err[1024];
+    if (!labels::open(app.db_path, &app.db, err, 1024)) {
+        MessageBoxW(nullptr, err, L"Voice labels", MB_ICONERROR);
+        return 1;
+    }
+
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
+    wc.lpszClassName = L"VoiceLabeller";
+    RegisterClassExW(&wc);
+    wchar_t title[MAX_PATH + 32];
+    swprintf(title, MAX_PATH + 32, L"Voice labels \x2014 %ls", app.db_path);
+    UINT dpi = GetDpiForSystem();
+    HWND w = CreateWindowExW(0, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+                             MulDiv(1280, dpi, 96), MulDiv(760, dpi, 96), nullptr, nullptr, inst, nullptr);
+    if (!w) return 1;
+    load(false);
+    SetTimer(w, kTimerNewer, 10000, nullptr);
+    ShowWindow(w, show);
+    UpdateWindow(w);
+
+    ACCEL keys[] = {
+        {FCONTROL | FVIRTKEY, VK_RETURN, IDC_IDENTIFY},
+        {FCONTROL | FVIRTKEY, 'S', IDC_SAVE},
+        {FCONTROL | FVIRTKEY, VK_SPACE, IDC_PLAY},
+        {FVIRTKEY, VK_ESCAPE, IDC_STOP},
+        {FVIRTKEY, VK_F5, IDC_REFRESH},
+    };
+    HACCEL accel = CreateAcceleratorTableW(keys, (int)(sizeof(keys) / sizeof(keys[0])));
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (TranslateAcceleratorW(w, accel, &m)) continue;
+        if (IsDialogMessageW(w, &m)) continue;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    DestroyAcceleratorTable(accel);
+    labels::clips_free(&app.clips);
+    labels::close(app.db);
+    LocalFree(argv);
+    return 0;
+}

@@ -56,6 +56,7 @@
         'src\nuget.config'
         'src\Addressee.cs'
         'src\Brain.cs'
+        'src\ClipStore.cs'
         'src\Embedder.cs'
         'src\Microphone.cs'
         'src\Program.cs'
@@ -66,6 +67,17 @@
         'src\SpeakerId.cs'
         'src\Transcriber.cs'
         'src\Worker.cs'
+        # Voice identification, native (C++, built with MSVC by voiceid\build.ps1 into bin\ beside
+        # Listener.exe): voiceid.dll, the candidates' arithmetic Listener.exe calls, and
+        # VoiceLabeller.exe, the labelling window. No tokens in these; install.ps1 copies them as is.
+        'voiceid\build.ps1'
+        'voiceid\voiceid.h'
+        'voiceid\voiceid.cpp'
+        'voiceid\voiceid.def'
+        'voiceid\labels_store.h'
+        'voiceid\labels_store.cpp'
+        'voiceid\labeller.cpp'
+        'voiceid\voiceid_test.cpp'
     )
 
     # Database build order, all run through memdb. 'db:' paths are under db\ in the repo,
@@ -89,5 +101,5 @@
     )
 
     # What a complete install contains, checked at the end of install.ps1.
-    Expect = @{ Tables = 32; FtsIndexes = 9; Views = 14; Procedures = 21 }
+    Expect = @{ Tables = 35; FtsIndexes = 9; Views = 14; Procedures = 21 }
 }

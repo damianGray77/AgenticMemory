@@ -639,8 +639,8 @@ CREATE TRIGGER IF NOT EXISTS reflections_fts_au AFTER UPDATE OF title, content O
 -- Percepts: ambient sensory input ({{LISTENER_ROOT_WIN}}, task ClaudeListener).
 -- A continuous local pipeline (WASAPI mic -> Silero VAD -> Whisper, reused from
 -- EmailTodo's Transcriber) writes what it hears as timestamped rows; sessions and
--- the nightly reflection pass read them. Raw audio is never stored -- transcription
--- only. kind 'sound' is reserved for a future audio-tagging fork (YAMNet) and
+-- the nightly reflection pass read them. The text is here; each speech clip's
+-- audio is kept on disk for voice identification (voice_clips, below). kind 'sound' is reserved for a future audio-tagging fork (YAMNet) and
 -- 'sight' for a future webcam v2. A MUTE file in {{LISTENER_ROOT_WIN}} silences capture.
 -- Retention: the listener prunes rows older than percept_retention_days
 -- (consolidation_config, default 14) on start and daily.
@@ -650,7 +650,7 @@ CREATE TABLE IF NOT EXISTS percepts (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   kind       TEXT    NOT NULL DEFAULT 'speech' COLLATE NOCASE CHECK (kind IN ('speech','sound','sight')),
   heard_at   TEXT    NOT NULL,                  -- local time the stretch of speech started
-  duration_s REAL,                              -- seconds of actual speech in the stretch (silence removed)
+  duration_s REAL,                              -- seconds of speech in the clip (VAD pieces, 0.2 s joins and 0.4 s lead-ins included)
   content    TEXT    NOT NULL,                  -- transcribed text (or sound/scene labels later)
   source     TEXT    COLLATE NOCASE DEFAULT 'listener',
   created_at TEXT    NOT NULL DEFAULT (now()),
@@ -667,6 +667,85 @@ CREATE TRIGGER IF NOT EXISTS percepts_fts_ad AFTER DELETE ON percepts BEGIN
 CREATE TRIGGER IF NOT EXISTS percepts_fts_au AFTER UPDATE OF content ON percepts BEGIN
   INSERT INTO percepts_fts (percepts_fts, rowid, content) VALUES ('delete', OLD.id, OLD.content);
   INSERT INTO percepts_fts (rowid, content) VALUES (NEW.id, NEW.content); END;
+
+-- ---------------------------------------------------------------------------
+-- Voice clips: the kept audio behind speech percepts, for teaching voice
+-- identification ({{LISTENER_ROOT_WIN}}, ClipStore.cs; labelled in
+-- VoiceLabeller.exe). Every speech percept's clip is saved as a 16 kHz mono
+-- 16-bit WAV (listener.json ClipFolder, default {{LISTENER_ROOT_WIN}}\clips) and gets a
+-- row here with its voiceprint: the voice describer's (WeSpeaker ResNet34)
+-- unit-length vector as little-endian float32, so profiles can be rebuilt
+-- without the audio. Clips under 1 s have no voiceprint and no guesses.
+-- percept_id is not a foreign key: percepts are pruned at the retention age,
+-- labelled clips are kept. Unlabelled clips (and their files) are pruned with
+-- the percepts; labelled ones keep their audio unless ClipDeleteLabelledAudio.
+-- is_score_clip: a random share (ClipScoreShare, provisionally 1 in 10) picked
+-- at capture; every label trains, only score clips count toward a trust rating,
+-- so the clips chosen for labelling cannot skew it.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS voice_clips (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  percept_id     INTEGER UNIQUE,                -- percepts.id (gone once the percept is pruned)
+  heard_at       TEXT    NOT NULL,              -- = percepts.heard_at
+  duration_s     REAL    NOT NULL,              -- length of the clip
+  wav_path       TEXT,                          -- absolute path; NULL once the audio is deleted
+  heard_text     TEXT    NOT NULL,              -- the text as transcribed
+  voiceprint     BLOB,                          -- float32[] unit vector; NULL under 1 s
+  describer      TEXT    COLLATE NOCASE,        -- which describer made the voiceprint
+  is_score_clip  INTEGER NOT NULL DEFAULT 0 CHECK (is_score_clip IN (0,1)),
+  owner          TEXT    COLLATE NOCASE,        -- whose voice, as labelled (free text: a name, or Other)
+  corrected_text TEXT,                          -- the text as corrected; NULL = heard_text was right
+  identified_at  TEXT,                          -- when marked identified; NULL = not yet
+  identified_seq INTEGER,                       -- the order clips were identified in: a rebuild replays it exactly
+  created_at     TEXT    NOT NULL DEFAULT (now())
+);
+CREATE INDEX IF NOT EXISTS ix_voice_clips_open  ON voice_clips (identified_at, heard_at);
+CREATE INDEX IF NOT EXISTS ix_voice_clips_seq   ON voice_clips (identified_seq);
+CREATE INDEX IF NOT EXISTS ix_voice_clips_heard ON voice_clips (heard_at);
+
+-- One row per clip per candidate model, written when the clip arrives, before
+-- any label exists (test first, then train). Models: 'wespeaker-enrolled' (the
+-- enrolled fingerprints in voices\*.json, raw best match at SpeakerThreshold),
+-- 'wespeaker-learned' (the same describer against voice_profiles), 'live' (the
+-- tag actually stored in percepts.speaker, after the self-bias, echo and
+-- voice-continuity rules). A guess is right when it equals the label, ignoring case.
+CREATE TABLE IF NOT EXISTS voice_guesses (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  clip_id    INTEGER NOT NULL REFERENCES voice_clips(id) ON DELETE CASCADE,
+  model      TEXT    NOT NULL COLLATE NOCASE,
+  guess      TEXT    NOT NULL COLLATE NOCASE,   -- a name, or 'other'
+  score      REAL,                              -- cosine to the guessed (or nearest) voice
+  guessed_at TEXT    NOT NULL,
+  UNIQUE (clip_id, model)
+);
+CREATE INDEX IF NOT EXISTS ix_voice_guesses_model ON voice_guesses (model, clip_id);
+
+-- Learned per-voice profiles (one running average per owner per model), updated
+-- by the labelling window the moment a clip is marked identified, and rebuilt
+-- from voice_clips.voiceprint when an identified clip is changed. hit_* = cosine
+-- of each new clip of this owner to the mean as it stood (how close its own
+-- voice lands); miss_* = the same for clips of anyone else (who it is NOT).
+-- m2 = Welford's running sum of squared deviations; spread and bar are derived
+-- (standard deviation of the hits, and the cosine a clip must reach) for readers.
+-- 'Other' has no profile: it only feeds the misses. See listener\voiceid\voiceid.h.
+CREATE TABLE IF NOT EXISTS voice_profiles (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  model       TEXT    NOT NULL COLLATE NOCASE,
+  owner       TEXT    NOT NULL COLLATE NOCASE,
+  clip_count  INTEGER NOT NULL,
+  mean_vector BLOB    NOT NULL,                 -- float32[] mean of unit voiceprints
+  hit_count   INTEGER NOT NULL DEFAULT 0,
+  hit_mean    REAL    NOT NULL DEFAULT 0,
+  hit_m2      REAL    NOT NULL DEFAULT 0,
+  miss_count  INTEGER NOT NULL DEFAULT 0,
+  miss_mean   REAL    NOT NULL DEFAULT 0,
+  miss_m2     REAL    NOT NULL DEFAULT 0,
+  spread      REAL,
+  bar         REAL,
+  updated_at  TEXT    NOT NULL,
+  UNIQUE (model, owner)
+);
 
 -- ---------------------------------------------------------------------------
 -- Addressee events: the continually-learning "was that said TO Claude?" detector

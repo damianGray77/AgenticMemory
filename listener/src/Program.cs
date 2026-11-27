@@ -5,9 +5,12 @@ using Microsoft.Data.Sqlite;
 // Listener -- Claude's ambient hearing (see percepts in claude_memory_schema.sql).
 // Captures the default microphone continuously (WASAPI -> Silero VAD -> Whisper, the
 // pipeline proven in EmailTodo), and writes each stretch of transcribed speech as a
-// row in the percepts table of the claude_memory database. Raw audio never touches
-// disk. A file named MUTE in the root directory silences capture while it exists.
-// Rows older than percept_retention_days (consolidation_config) are pruned daily.
+// row in the percepts table of the claude_memory database. Each speech clip is also
+// kept as a WAV for teaching voice identification (ClipStore.cs: voice_clips, with
+// every candidate's guess in voice_guesses; labelled in VoiceLabeller.exe).
+// A file named MUTE in the root directory silences capture while it exists.
+// Rows older than percept_retention_days (consolidation_config) are pruned daily,
+// unlabelled clips with them.
 
 const string Root = @"{{LISTENER_ROOT_WIN}}";
 var configPath = Path.Combine(Root, "listener.json");
@@ -365,6 +368,18 @@ void Exec(string sql, params (string Name, object Value)[] args)
     }
 }
 
+// The kept clips behind speech percepts, for teaching voice identification (ClipStore.cs). Off, logged, when the
+// database has no voice tables yet; the percepts carry on either way.
+ClipStore? clipStore = null;
+if (config.ClipsEnabled)
+    try
+    {
+        clipStore = ClipStore.Open(db, dbGate,
+            string.IsNullOrWhiteSpace(config.ClipFolder) ? Path.Combine(Root, "clips") : config.ClipFolder,
+            config.ClipScoreShare, config.ClipDeleteLabelledAudio, Log);
+    }
+    catch (Exception ex) { Log($"Clip store unavailable: {ex.Message}"); }
+
 void Prune()
 {
     object? daysRow = null;
@@ -379,6 +394,8 @@ void Prune()
     var cutoff = DateTime.Now.AddDays(-days).ToString("yyyy-MM-dd HH:mm:ss");
     Exec("DELETE FROM percepts WHERE created_at < @cutoff", ("@cutoff", cutoff));
     Log($"Pruned percepts older than {days} days (before {cutoff})");
+    try { clipStore?.Prune(cutoff); }
+    catch (Exception ex) { Log($"Clip prune failed: {ex.Message}"); }
 }
 
 Responder? responder = null;   // assigned below, once config and context helpers exist
@@ -485,6 +502,9 @@ void Heard(string text, float[] speech)
     float[]? print = null;
     try { if (speakerId?.Identify(speech) is { } match) (speaker, score, print) = match; }
     catch (Exception ex) { Log($"Speaker ID failed: {ex.Message}"); }
+    // The enrolled fingerprints' own call, before the self-bias, echo and continuity rules below adjust it: the
+    // "wespeaker-enrolled" candidate's guess for the clip store. (Recording it changes nothing here.)
+    (string Name, float Score)? enrolledGuess = speaker != null ? (speaker, score) : null;
     // Self-bias: while Claude's own TTS plays (and a breath after, for the echo tail), the mic is
     // mostly hearing Claude -- and its voice through cheap laptop speakers cross-matches humans
     // (measured: self-heard speech scored {{USER_NAME_LOWER}} 0.75 vs claude 0.73). No fingerprint can beat
@@ -533,8 +553,18 @@ void Heard(string text, float[] speech)
     }
     var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
     // created_at is set explicitly: the schema default now() is a memdb-only function.
-    var perceptId = Insert("INSERT INTO percepts (kind, heard_at, content, source, created_at, speaker) VALUES ('speech', @at, @text, 'listener', @at, @speaker)",
-        ("@at", now), ("@text", text), ("@speaker", (object?)speaker ?? DBNull.Value));
+    var perceptId = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at, speaker) " +
+                           "VALUES ('speech', @at, @dur, @text, 'listener', @at, @speaker)",
+        ("@at", now), ("@dur", heardFor), ("@text", text), ("@speaker", (object?)speaker ?? DBNull.Value));
+    if (clipStore != null)
+    {
+        // The voiceprint is kept with the clip even when nobody is enrolled (Identify then makes none).
+        var clipPrint = print;
+        if (clipPrint == null && speakerId != null && speech.Length >= Transcriber.SampleRate)
+            try { clipPrint = speakerId.Voiceprint(speech); }
+            catch (Exception ex) { Log($"Clip voiceprint failed: {ex.Message}"); }
+        clipStore.Save(perceptId, now, text, speech, clipPrint, enrolledGuess, speaker != null ? (speaker, score) : null);
+    }
     lastHeardAt = DateTime.Now;   // any voice, Claude's own included: the room is not quiet
     if (speaker == "{{USER_NAME_LOWER}}") lastOwnerAt = DateTime.Now;
     Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : "")}]" : "")}");
@@ -1017,6 +1047,39 @@ if (config.DenoiseSpeech)
     }
     catch (Exception ex) { Log($"Speech cleanup unavailable, transcribing as heard: {ex.Message}"); }
 
+// "Listener.exe replay <wav> [...]" feeds recorded 16 kHz mono 16-bit WAVs through the live path in place of the
+// microphone, at real time (the pause and flush rules run on the clock): the transcriber, speaker ID and Heard, so
+// percepts, kept clips and guesses are written exactly as for live speech. For testing against a copy of the database
+// (listener.json Database). Exits when the files are done. Nothing else differs; mute it with a separate config.
+if (args.Length >= 2 && args[0].Equals("replay", StringComparison.OrdinalIgnoreCase))
+{
+    var replay = new Transcriber(
+        Path.Combine(Root, "models", config.Model),
+        Path.Combine(Root, "models", Transcriber.VadModel),
+        config.Prompt, Heard, Log,
+        config.StretchSeconds, config.PauseMilliseconds / 1000.0,
+        liftQuietSpeech: true, keepSpeech: false, config.FlushSeconds, SplitTurns, cleaner,
+        config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore);
+    await replay.Ready;
+    var block = Transcriber.SampleRate / 10;
+    foreach (var file in args.Skip(1))
+    {
+        var samples = ClipStore.ReadWav(file);
+        Log($"Replaying {file}: {samples.Length / (double)Transcriber.SampleRate:0.0}s");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        for (var at = 0; at < samples.Length; at += block)
+        {
+            replay.Add(samples[at..Math.Min(samples.Length, at + block)]);
+            var due = TimeSpan.FromSeconds((at + block) / (double)Transcriber.SampleRate) - clock.Elapsed;
+            if (due > TimeSpan.Zero) await Task.Delay(due);
+        }
+    }
+    await Task.Delay(TimeSpan.FromSeconds(config.FlushSeconds + 2));   // let the last flush fire on the clock
+    await replay.CompleteAsync();
+    Log("Replay done.");
+    return;
+}
+
 while (true)
 {
     try
@@ -1116,6 +1179,19 @@ sealed class Config
     public int PauseMilliseconds { get; set; } = 800;
     /// <summary>Fallback if percept_retention_days isn't in consolidation_config.</summary>
     public int RetentionDays { get; set; } = 14;
+
+    // ---- Kept clips, for teaching voice identification (ClipStore.cs; labelled in VoiceLabeller.exe) ----
+    /// <summary>Save each speech percept's clip as a WAV with a voice_clips row and every candidate's guess.</summary>
+    public bool ClipsEnabled { get; set; } = true;
+    /// <summary>Where the WAVs go, one folder per day. Empty = "clips" beside the listener. About 115 MB per hour
+    /// of speech (16 kHz mono 16-bit); unlabelled clips go at the retention age.</summary>
+    public string ClipFolder { get; set; } = "";
+    /// <summary>The share of clips picked at random as score clips, the only ones a trust rating counts
+    /// (provisional: 1 in 10).</summary>
+    public double ClipScoreShare { get; set; } = 0.1;
+    /// <summary>Delete a clip's audio once it is identified, keeping its voiceprint and label. Off: corrected text is
+    /// only worth something to a later speech-to-text model while the audio exists, and deleting cannot be undone.</summary>
+    public bool ClipDeleteLabelledAudio { get; set; } = false;
 
     // ---- Voice responder (the mouth) ----
     // The wake word is matched by phonetic shape (cl~d: claude/claud/clawed/clod/clot/cloud), not a

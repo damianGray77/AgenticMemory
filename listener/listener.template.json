@@ -35,6 +35,10 @@
   "SpeakerStickThreshold": 0.70,
   "PauseMilliseconds": 800,
   "RetentionDays": 14,
+  "ClipsEnabled": true,
+  "ClipFolder": "",
+  "ClipScoreShare": 0.1,
+  "ClipDeleteLabelledAudio": false,
   "ResponderTools": "",
   "WorkerTools": ""
 }

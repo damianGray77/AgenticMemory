@@ -12,7 +12,8 @@
                     consolidator-runner\* -> the consolidation runner folder (C:\Tools\consolidator)
                     reflector-runner\*    -> the reflection runner folder (C:\Tools\reflector)
                     listener\src\*        -> the voice listener folder (C:\Tools\listener), built
-                    with the dotnet SDK when it is installed (-SkipListener to leave it out);
+                    with the dotnet SDK when it is installed (-SkipListener to leave it out), and
+                    its voice identification pieces with MSVC when Visual Studio's C++ tools are;
                     speech models and voice enrollment stay manual -- see listener\README.md
       3. Database   create or update the database file: tables, full-text indexes, seed rows, views
       4. Settings   SessionStart/SessionEnd hooks in ~\.claude\settings.json, and Claude Code's
@@ -278,6 +279,21 @@ if (-not $SkipFiles -and -not $SkipListener) {
         & dotnet publish (Join-Path $ListenerRoot 'src') -c Release -o (Join-Path $ListenerRoot 'bin') -v q | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Listener build failed; run: dotnet build $ListenerRoot\src -c Release" }
         Write-Item 'built' 'bin\Listener.exe'
+        # Voice identification (voiceid.dll, VoiceLabeller.exe) needs MSVC. Optional: without it the
+        # listener runs as before and the learned candidate makes no guesses. Built in its own process so
+        # vcvars64's environment stays out of this one; still inside the stopped-daemon window, because
+        # Listener.exe holds voiceid.dll open. An open VoiceLabeller.exe (links the code statically) blocks
+        # only its own replacement.
+        $vidBuild = Join-Path $ListenerRoot 'voiceid\build.ps1'
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (-not (Test-Path -LiteralPath $vswhere)) {
+            Write-Warning "Visual Studio C++ tools not found: voiceid.dll and VoiceLabeller.exe not built (the listener still runs; the learned voice candidate is off). Install the 'Desktop development with C++' workload, then re-run, or: powershell -File $vidBuild -OutDir $ListenerRoot\bin"
+        } else {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $vidBuild -OutDir (Join-Path $ListenerRoot 'bin') -Test | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "voiceid build failed (is VoiceLabeller.exe open?); the listener still runs. Retry: powershell -File $vidBuild -OutDir $ListenerRoot\bin -Test"
+            } else { Write-Item 'built' 'bin\voiceid.dll, bin\VoiceLabeller.exe' }
+        }
         if ($RegisterListenerTask) {
             schtasks /create /tn $ListenerTaskName /tr (Join-Path $ListenerRoot 'bin\Listener.exe') /sc onlogon /rl limited /f | Out-Null
             schtasks /run /tn $ListenerTaskName | Out-Null

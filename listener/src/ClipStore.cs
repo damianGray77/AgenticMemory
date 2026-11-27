@@ -1,0 +1,296 @@
+using System.Runtime.InteropServices;
+using Microsoft.Data.Sqlite;
+
+namespace Listener;
+
+/// <summary>
+/// Keeps every speech clip that becomes a percept, for teaching voice identification. The clip is saved as a 16 kHz
+/// mono 16-bit WAV under ClipFolder (one folder per day, named by percept id), with a voice_clips row holding its
+/// voiceprint (so learned profiles never need the audio again) and a random score-clip flag, and one voice_guesses
+/// row per candidate model, written now, before any label exists:
+///   wespeaker-enrolled  the enrolled fingerprints (voices\*.json), raw best match at SpeakerThreshold;
+///   wespeaker-learned   the same voiceprint against the running averages the labelling window keeps in
+///                       voice_profiles (voiceid.dll decides);
+///   live                the tag actually stored in percepts.speaker.
+/// Clips under one second are stored with no voiceprint and no describer guesses. Nothing here changes the live tag.
+/// Labelling happens in VoiceLabeller.exe. Unlabelled clips and their files go at the retention age (Prune).
+/// </summary>
+public sealed class ClipStore
+{
+    public const string EnrolledModel = "wespeaker-enrolled";
+    public const string LearnedModel = "wespeaker-learned";
+    public const string LiveModel = "live";
+    const string Describer = "wespeaker-resnet34";
+
+    readonly SqliteConnection _db;
+    readonly object _gate;
+    readonly string _folder;
+    readonly double _scoreShare;
+    readonly bool _deleteLabelledAudio;
+    readonly Action<string> _log;
+    readonly bool _learned;
+    readonly VoiceId.Rules _rules;
+
+    ClipStore(SqliteConnection db, object gate, string folder, double scoreShare, bool deleteLabelledAudio, Action<string> log)
+    {
+        _db = db;
+        _gate = gate;
+        _folder = folder;
+        _scoreShare = scoreShare;
+        _deleteLabelledAudio = deleteLabelledAudio;
+        _log = log;
+        try
+        {
+            if (VoiceId.vid_version() < 1) throw new InvalidOperationException("too old");
+            VoiceId.vid_default_rules(out _rules);
+            _learned = true;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or InvalidOperationException)
+        {
+            log($"Clip store: voiceid.dll unavailable ({ex.Message}); the learned candidate makes no guesses.");
+        }
+    }
+
+    /// <summary>The store, or null (logged) when the voice tables are not in the database yet.</summary>
+    public static ClipStore? Open(SqliteConnection db, object gate, string folder, double scoreShare, bool deleteLabelledAudio, Action<string> log)
+    {
+        lock (gate)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('voice_clips','voice_guesses','voice_profiles')";
+            if (Convert.ToInt32(cmd.ExecuteScalar()) != 3)
+            {
+                log("Clip store off: the database has no voice_clips/voice_guesses/voice_profiles tables yet (apply claude_memory_schema.sql).");
+                return null;
+            }
+        }
+        Directory.CreateDirectory(folder);
+        var store = new ClipStore(db, gate, folder, scoreShare, deleteLabelledAudio, log);
+        log($"Clip store: clips to {folder}, 1 in {(scoreShare > 0 ? 1 / scoreShare : 0):0.#} a score clip" +
+            $"{(deleteLabelledAudio ? ", labelled audio deleted once learned" : "")}{(store._learned ? "" : ", learned candidate off")}.");
+        return store;
+    }
+
+    /// <summary>
+    /// Saves one clip and every candidate's guess. print: the describer's unit voiceprint (null under 1 s);
+    /// enrolled: the raw enrolled match (null when none was made); live: the stored percepts.speaker.
+    /// Never throws: a failure is logged and the percept stands.
+    /// </summary>
+    public void Save(long perceptId, string heardAt, string text, float[] speech, float[]? print,
+        (string Name, float Score)? enrolled, (string Name, float Score)? live)
+    {
+        string? path = null;
+        try
+        {
+            var day = Path.Combine(_folder, heardAt[..10]);
+            Directory.CreateDirectory(day);
+            path = Path.Combine(day, $"{perceptId}.wav");
+            WriteWav(path, speech);
+            (string Name, float Score)? learned = print != null && _learned ? Decide(print) : null;
+            var isScore = Random.Shared.NextDouble() < _scoreShare;
+            lock (_gate)
+            {
+                using var tx = _db.BeginTransaction();
+                using var cmd = _db.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, voiceprint, describer, " +
+                                  "is_score_clip, created_at) VALUES (@pid, @at, @dur, @path, @text, @print, @desc, @score, @at); " +
+                                  "SELECT last_insert_rowid();";
+                cmd.Parameters.AddWithValue("@pid", perceptId);
+                cmd.Parameters.AddWithValue("@at", heardAt);
+                cmd.Parameters.AddWithValue("@dur", speech.Length / (double)Transcriber.SampleRate);
+                cmd.Parameters.AddWithValue("@path", path);
+                cmd.Parameters.AddWithValue("@text", text);
+                cmd.Parameters.AddWithValue("@print", print != null ? ToBlob(print) : DBNull.Value);
+                cmd.Parameters.AddWithValue("@desc", print != null ? Describer : DBNull.Value);
+                cmd.Parameters.AddWithValue("@score", isScore ? 1 : 0);
+                var clipId = (long)(cmd.ExecuteScalar() ?? 0L);
+                cmd.Parameters.Clear();
+                cmd.CommandText = "INSERT INTO voice_guesses (clip_id, model, guess, score, guessed_at) VALUES (@clip, @model, @guess, @score, @at)";
+                foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned), (LiveModel, live) })
+                {
+                    if (guess is not { } g) continue;
+                    cmd.Parameters.Clear();
+                    cmd.Parameters.AddWithValue("@clip", clipId);
+                    cmd.Parameters.AddWithValue("@model", model);
+                    cmd.Parameters.AddWithValue("@guess", g.Name);
+                    cmd.Parameters.AddWithValue("@score", g.Score);
+                    cmd.Parameters.AddWithValue("@at", heardAt);
+                    cmd.ExecuteNonQuery();
+                }
+                tx.Commit();
+            }
+        }
+        catch (Exception ex)
+        {
+            _log($"Clip store: clip for percept {perceptId} not kept: {ex.Message}");
+            if (path != null) try { File.Delete(path); } catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>The learned candidate's guess: the voice whose running average this print clears by the widest margin,
+    /// "other" when it clears none, null when no voice has a profile yet.</summary>
+    (string Name, float Score)? Decide(float[] print)
+    {
+        var owners = new List<string>();
+        var means = new List<float>();
+        var stats = new List<VoiceId.Stats>();
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "SELECT owner, clip_count, mean_vector, hit_count, hit_mean, hit_m2, miss_count, miss_mean, miss_m2 " +
+                              "FROM voice_profiles WHERE model = @model";
+            cmd.Parameters.AddWithValue("@model", LearnedModel);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var blob = (byte[])r["mean_vector"];
+                if (blob.Length != print.Length * 4) continue;   // made by another describer
+                owners.Add(r.GetString(0));
+                var row = new float[print.Length];
+                Buffer.BlockCopy(blob, 0, row, 0, blob.Length);
+                means.AddRange(row);
+                stats.Add(new VoiceId.Stats
+                {
+                    Count = r.GetInt32(1), HitCount = r.GetInt32(3), HitMean = r.GetDouble(4), HitM2 = r.GetDouble(5),
+                    MissCount = r.GetInt32(6), MissMean = r.GetDouble(7), MissM2 = r.GetDouble(8),
+                });
+            }
+        }
+        if (owners.Count == 0) return null;
+        var rules = _rules;
+        var best = VoiceId.vid_decide(print, print.Length, means.ToArray(), stats.ToArray(), owners.Count, ref rules, out var score, out _);
+        return best switch
+        {
+            >= 0 => (owners[best], score),
+            -1 => ("other", score),
+            _ => null,
+        };
+    }
+
+    /// <summary>Retention: unlabelled clips heard before the cutoff go, rows and files. Labelled clips stay; with
+    /// ClipDeleteLabelledAudio their audio goes once they are identified (the voiceprint is kept).</summary>
+    public void Prune(string cutoff)
+    {
+        var files = new List<string>();
+        int dropped = 0, silenced = 0;
+        lock (_gate)
+        {
+            using var tx = _db.BeginTransaction();
+            using var cmd = _db.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT wav_path FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff AND wav_path IS NOT NULL";
+            cmd.Parameters.AddWithValue("@cutoff", cutoff);
+            using (var r = cmd.ExecuteReader()) while (r.Read()) files.Add(r.GetString(0));
+            cmd.CommandText = "DELETE FROM voice_guesses WHERE clip_id IN (SELECT id FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff)";
+            cmd.ExecuteNonQuery();
+            cmd.CommandText = "DELETE FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff";
+            dropped = cmd.ExecuteNonQuery();
+            if (_deleteLabelledAudio)
+            {
+                cmd.Parameters.Clear();
+                cmd.CommandText = "SELECT wav_path FROM voice_clips WHERE identified_at IS NOT NULL AND wav_path IS NOT NULL";
+                using (var r = cmd.ExecuteReader()) while (r.Read()) files.Add(r.GetString(0));
+                cmd.CommandText = "UPDATE voice_clips SET wav_path = NULL WHERE identified_at IS NOT NULL AND wav_path IS NOT NULL";
+                silenced = cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        foreach (var f in files) try { File.Delete(f); } catch { /* gone already */ }
+        // Day folders the prune emptied.
+        try
+        {
+            foreach (var dir in Directory.GetDirectories(_folder))
+                if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+        }
+        catch { /* best effort */ }
+        _log($"Pruned {dropped} unlabelled clip(s) heard before {cutoff}" + (_deleteLabelledAudio ? $"; deleted the audio of {silenced} labelled clip(s)" : ""));
+    }
+
+    static byte[] ToBlob(float[] v)
+    {
+        var bytes = new byte[v.Length * 4];
+        Buffer.BlockCopy(v, 0, bytes, 0, bytes.Length);
+        return bytes;
+    }
+
+    /// <summary>16 kHz mono 16-bit PCM, the canonical 44-byte header.</summary>
+    public static void WriteWav(string path, float[] samples)
+    {
+        using var w = new BinaryWriter(File.Create(path));
+        var data = samples.Length * 2;
+        w.Write("RIFF"u8); w.Write(36 + data); w.Write("WAVE"u8);
+        w.Write("fmt "u8); w.Write(16); w.Write((short)1); w.Write((short)1);
+        w.Write(Transcriber.SampleRate); w.Write(Transcriber.SampleRate * 2); w.Write((short)2); w.Write((short)16);
+        w.Write("data"u8); w.Write(data);
+        var pcm = new byte[data];
+        for (var i = 0; i < samples.Length; i++)
+        {
+            var s = (short)Math.Clamp((int)MathF.Round(samples[i] * 32767f), short.MinValue, short.MaxValue);
+            pcm[2 * i] = (byte)s;
+            pcm[2 * i + 1] = (byte)(s >> 8);
+        }
+        w.Write(pcm);
+    }
+
+    /// <summary>Reads a 16 kHz mono 16-bit PCM WAV (what WriteWav makes, or any such file) as samples in [-1, 1].</summary>
+    public static float[] ReadWav(string path)
+    {
+        var b = File.ReadAllBytes(path);
+        if (b.Length < 12 || b[0] != 'R' || b[1] != 'I' || b[2] != 'F' || b[3] != 'F') throw new InvalidDataException($"{path} is not a WAV file.");
+        int at = 12, channels = 0, rate = 0, bits = 0;
+        while (at + 8 <= b.Length)
+        {
+            var id = System.Text.Encoding.ASCII.GetString(b, at, 4);
+            var size = BitConverter.ToInt32(b, at + 4);
+            var body = at + 8;
+            if (id == "fmt ")
+            {
+                channels = BitConverter.ToInt16(b, body + 2);
+                rate = BitConverter.ToInt32(b, body + 4);
+                bits = BitConverter.ToInt16(b, body + 14);
+            }
+            else if (id == "data")
+            {
+                if (channels != 1 || rate != Transcriber.SampleRate || bits != 16)
+                    throw new InvalidDataException($"{path}: need 16 kHz mono 16-bit PCM, found {rate} Hz, {channels} channel(s), {bits}-bit.");
+                var n = Math.Min(size, b.Length - body) / 2;
+                var samples = new float[n];
+                for (var i = 0; i < n; i++) samples[i] = BitConverter.ToInt16(b, body + 2 * i) / 32768f;
+                return samples;
+            }
+            at = body + size + (size & 1);
+        }
+        throw new InvalidDataException($"{path} has no audio data.");
+    }
+}
+
+/// <summary>voiceid.dll (listener\voiceid, C++): the voice candidates' arithmetic, shared with VoiceLabeller.exe.</summary>
+static class VoiceId
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Stats
+    {
+        public int Count, HitCount;
+        public double HitMean, HitM2;
+        public int MissCount, Reserved;
+        public double MissMean, MissM2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rules
+    {
+        public float FallbackBar, SpreadK, SpreadFloor, BarMin, BarMax;
+        public int MinStats;
+    }
+
+    [DllImport("voiceid", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int vid_version();
+
+    [DllImport("voiceid", CallingConvention = CallingConvention.Cdecl)]
+    public static extern void vid_default_rules(out Rules rules);
+
+    [DllImport("voiceid", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int vid_decide(float[] print, int dim, float[] means, Stats[] stats, int voices, ref Rules rules,
+        out float score, out float bar);
+}
