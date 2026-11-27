@@ -25,6 +25,8 @@ extern const wchar_t kEnrolledModel[];   // L"wespeaker-enrolled"
 extern const wchar_t kLearnedModel[];    // L"wespeaker-learned"
 extern const wchar_t kLiveModel[];       // L"live"
 extern const wchar_t kOther[];           // L"Other": the label with no profile of its own
+extern const wchar_t kNotSpeech[];       // L"Not speech": no voice at all (music, TV, noise). Never learned
+                                         // (not even as Other) and never scored in the trust ratings.
 
 enum Filter { kOpen = 0, kOpenScore = 1, kIdentified = 2, kAll = 3 };
 

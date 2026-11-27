@@ -11,7 +11,10 @@
 //   VoiceLabeller.exe [--db <path>]   default: %CLAUDE_MEMORY_DB%, else the "Database" in the
 //                                     listener.json one folder up, else ~\.claude\claude_memory.db
 //
-// Keys: Ctrl+Enter identified, Ctrl+S save, Ctrl+Space play, Esc stop, F5 refresh.
+// Not speech marks the selected clips as no voice at all (music, TV, noise): done, never learned, never
+// scored. Un-identify takes it back.
+//
+// Keys: Ctrl+Enter identified, Ctrl+N not speech, Ctrl+S save, Ctrl+Space play, Esc stop, F5 refresh.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -32,7 +35,7 @@ namespace {
 enum : int {
     IDC_FILTER = 101, IDC_REFRESH, IDC_FROM, IDC_TO, IDC_SELECT, IDC_STATUS,
     IDC_LIST = 110,
-    IDC_OWNER = 121, IDC_PLAY, IDC_STOP, IDC_SAVE = 125, IDC_IDENTIFY, IDC_UNIDENTIFY,
+    IDC_OWNER = 121, IDC_PLAY, IDC_STOP, IDC_SAVE = 125, IDC_IDENTIFY, IDC_UNIDENTIFY, IDC_NOTSPEECH,
     IDC_TEXT = 131,
     IDC_RATINGS = 140,
     IDC_LABEL_SHOW = 150, IDC_LABEL_FROM, IDC_LABEL_TO, IDC_LABEL_OWNER, IDC_LABEL_TEXT,
@@ -45,7 +48,7 @@ constexpr int kTextChars = 32768;
 struct App {
     HINSTANCE inst;
     HWND wnd, filter, refresh, from, to, select, status, list;
-    HWND owner, play, stop, save, identify, unidentify, text, ratings;
+    HWND owner, play, stop, save, identify, notspeech, unidentify, text, ratings;
     HWND label_show, label_from, label_to, label_owner, label_text;
     HFONT font;
     int dpi;
@@ -103,7 +106,7 @@ void build_columns() {
     add_column(1, L"Secs", 44, true);
     add_column(2, L"Score", 44, false);
     for (int m = 0; m < app.clips.models; ++m) add_column(3 + m, short_model(app.clips.model[m]), 104, false);
-    add_column(col_owner(), L"Owner", 80, false);
+    add_column(col_owner(), L"Owner", 100, false);
     add_column(col_text(), L"Text", 600, false);
     app.columns = col_text() + 1;
 }
@@ -330,6 +333,7 @@ void update_editor() {
     EnableWindow(app.play, n == 1);
     EnableWindow(app.save, n > 0);
     EnableWindow(app.identify, n > 0);
+    EnableWindow(app.notspeech, n > 0);
     EnableWindow(app.unidentify, any_identified);
     EnableWindow(app.text, n == 1);
     if (n == 1) {
@@ -362,7 +366,8 @@ void owner_text(wchar_t* out) {
         if (labels::same_name(app.names[i], out)) { wcsncpy_s(out, labels::kNameChars, app.names[i], _TRUNCATE); return; }
 }
 
-void act(labels::Action action) {
+// `forced` (Not speech) identifies every selected clip with that owner, whatever the owner box says.
+void act(labels::Action action, const wchar_t* forced = nullptr) {
     int n = selected_count();
     if (n <= 0) return;
     if (action != labels::kSave) app.edit_id = 0;   // the editor's text goes in with this action itself
@@ -372,7 +377,8 @@ void act(labels::Action action) {
     static wchar_t text[kTextChars];
     if (!ch || !own || !rows) return;
     wchar_t typed[labels::kNameChars];
-    owner_text(typed);
+    if (forced) wcsncpy_s(typed, labels::kNameChars, forced, _TRUNCATE);
+    else owner_text(typed);
     int k = 0;
     for (int i = next_selected(-1); i >= 0 && k < n; i = next_selected(i)) {
         const labels::Row& r = app.clips.rows[i];
@@ -426,7 +432,7 @@ void act(labels::Action action) {
         SendMessageW(app.text, EM_SETMODIFY, FALSE, 0);
         SendMessageW(app.list, LVM_SETITEMCOUNT, app.clips.count, LVSICF_NOSCROLL);
         InvalidateRect(app.list, nullptr, FALSE);
-        const wchar_t* verb = action == labels::kIdentify ? L"Identified" : action == labels::kSave ? L"Saved" : L"Un-identified";
+        const wchar_t* verb = forced ? L"Marked not speech:" : action == labels::kIdentify ? L"Identified" : action == labels::kSave ? L"Saved" : L"Un-identified";
         int at = swprintf(app.message, 512, L"%ls %d clip%ls", verb, o.changed, o.changed == 1 ? L"" : L"s");
         if (o.skipped) at += swprintf(app.message + at, 512 - at, L", skipped %d (no owner)", o.skipped);
         if (o.learned) at += swprintf(app.message + at, 512 - at, L", learned %d", o.learned);
@@ -550,6 +556,7 @@ void layout() {
     x += g;
     put(app.save, px(64));
     put(app.identify, px(92));
+    put(app.notspeech, px(92));
     put(app.unidentify, px(92));
     y += h + g;
     x = m;
@@ -588,6 +595,7 @@ void create_controls() {
     app.stop = make(L"BUTTON", L"\x25A0 Stop", BS_PUSHBUTTON | WS_TABSTOP, IDC_STOP);
     app.save = make(L"BUTTON", L"Save", BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
     app.identify = make(L"BUTTON", L"Identified \x2713", BS_PUSHBUTTON | WS_TABSTOP, IDC_IDENTIFY);
+    app.notspeech = make(L"BUTTON", L"Not speech", BS_PUSHBUTTON | WS_TABSTOP, IDC_NOTSPEECH);
     app.unidentify = make(L"BUTTON", L"Un-identify", BS_PUSHBUTTON | WS_TABSTOP, IDC_UNIDENTIFY);
     app.label_text = make(L"STATIC", L"Text", 0, IDC_LABEL_TEXT);
     app.text = make(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, IDC_TEXT, WS_EX_CLIENTEDGE);
@@ -672,6 +680,7 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_SAVE: act(labels::kSave); break;
         case IDC_IDENTIFY: act(labels::kIdentify); break;
         case IDC_UNIDENTIFY: act(labels::kUnidentify); break;
+        case IDC_NOTSPEECH: act(labels::kIdentify, labels::kNotSpeech); break;
         }
         return 0;
     }
@@ -776,6 +785,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     ACCEL keys[] = {
         {FCONTROL | FVIRTKEY, VK_RETURN, IDC_IDENTIFY},
+        {FCONTROL | FVIRTKEY, 'N', IDC_NOTSPEECH},
         {FCONTROL | FVIRTKEY, 'S', IDC_SAVE},
         {FCONTROL | FVIRTKEY, VK_SPACE, IDC_PLAY},
         {FVIRTKEY, VK_ESCAPE, IDC_STOP},

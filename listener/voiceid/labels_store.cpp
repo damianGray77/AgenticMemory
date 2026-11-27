@@ -17,6 +17,7 @@ const wchar_t kEnrolledModel[] = L"wespeaker-enrolled";
 const wchar_t kLearnedModel[] = L"wespeaker-learned";
 const wchar_t kLiveModel[] = L"live";
 const wchar_t kOther[] = L"Other";
+const wchar_t kNotSpeech[] = L"Not speech";
 
 namespace {
 
@@ -93,6 +94,7 @@ int32_t find_voice(const Profiles* p, const wchar_t* owner) {
 // Folds one labelled voiceprint into the profiles. Returns false when it cannot (wrong length, full).
 bool learn_one(Profiles* p, const wchar_t* owner, const void* blob, int bytes) {
     if (!owner || !owner[0] || !blob || bytes <= 0 || bytes % 4) return false;
+    if (same_name(owner, kNotSpeech)) return false;   // not a voice: no profile, and not a miss for any voice
     int32_t dim = bytes / 4;
     if (dim > kMaxDim) return false;
     if (p->dim == 0) p->dim = dim;
@@ -567,13 +569,14 @@ int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max) {
     if (!st.prepare(db,
             L"SELECT g.guess IS NULL, g.guess = c.owner COLLATE NOCASE FROM "
             L"(SELECT id, owner, heard_at FROM voice_clips WHERE is_score_clip = 1 AND identified_at IS NOT NULL "
-            L"AND owner IS NOT NULL AND owner <> '' ORDER BY heard_at DESC, id DESC LIMIT ?1) c "
+            L"AND owner IS NOT NULL AND owner <> '' AND owner <> ?3 COLLATE NOCASE ORDER BY heard_at DESC, id DESC LIMIT ?1) c "
             L"LEFT JOIN voice_guesses g ON g.clip_id = c.id AND g.model = ?2 ORDER BY c.heard_at DESC, c.id DESC"))
         return 0;
     for (int32_t i = 0; i < no && n < max; ++i) {
         st.reset();
         st.i64(1, window);
         st.text(2, order[i]);
+        st.text(3, kNotSpeech);
         int32_t k = 0, abstained = 0, clips = 0;
         while (st.step() == SQLITE_ROW) {
             ++clips;

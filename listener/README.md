@@ -147,7 +147,8 @@ voiceprint. `ClipsEnabled: false` turns the whole store off.
 guess and score, and the text. Nothing plays until you press **Play** (or `Ctrl+Space`; `Esc` stops). The owner
 box offers the names already used and is prefilled from the label or the enrolled guess. Correct the
 text if speech-to-text got it wrong, then **Identified** (`Ctrl+Enter`); **Save** (`Ctrl+S`) keeps
-the change but leaves the clip open. Select a run (shift/ctrl-click, or From/To times such as
+the change but leaves the clip open. **Not speech** (`Ctrl+N`) marks clips with no voice in them
+(music, TV, noise) as done: they are never learned and never count in the ratings. Select a run (shift/ctrl-click, or From/To times such as
 `21:10`) to identify several at once; with the owner box empty, each takes its own prefill. The
 *Identified* view lets you relabel or un-identify, and the averages are rebuilt exactly from the
 stored voiceprints. The ratings line at the bottom shows each candidate's trust and count. It
