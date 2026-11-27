@@ -142,6 +142,7 @@ work. The database file is never committed (`*.db` is git-ignored).
 | `-DbPath` | `<ClaudeHome>\claude_memory.db` | Anywhere local; written to `bin\memdb.dbpath` when not the default |
 | `-ConsolidatorRoot` | `C:\Tools\consolidator` | Where the scheduled runner lives |
 | `-ClaudeCli` | `claude` on the PATH | CLI the scheduled runner calls |
+| `-BackupRoot` | `<ClaudeHome>\backups` | Where each run's backups go (the database copy is as big as the database) |
 | `-WireSessionClose` | off | Also add `session_close.sh` as a SessionEnd hook |
 | `-RegisterConsolidationTask` | off | Register the 3-hourly scheduled task |
 | `-SkipFiles` `-SkipDatabase` `-SkipSettings` | | Run only part of the install |

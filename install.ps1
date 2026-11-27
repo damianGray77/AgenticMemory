@@ -32,6 +32,11 @@
 .PARAMETER DbPath
     Where the database file lives. Default: <ClaudeHome>\claude_memory.db.
 
+.PARAMETER BackupRoot
+    Where each run's backups go, in a claude-memory-install-<stamp> folder: the database copy taken
+    before it changes, and every file that would be replaced. Default: <ClaudeHome>\backups. The
+    database copy is as big as the database, so point this at a roomy drive if the system drive is not.
+
 .PARAMETER WireSessionClose
     Also add session_close.sh as a SessionEnd hook, so a session's row is marked completed when it
     ends instead of being swept to 'abandoned' by the next boot.
@@ -65,6 +70,7 @@ param(
     [string] $ListenerRoot = 'C:\Tools\listener',
     [string] $ReflectorRoot = 'C:\Tools\reflector',
     [string] $ClaudeCli,
+    [string] $BackupRoot,
     [switch] $WireSessionClose,
     [switch] $RegisterConsolidationTask,
     [string] $TaskName = 'ClaudeMemoryConsolidation',
@@ -83,7 +89,8 @@ $repo = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $repo 'tools\common.ps1')
 $manifest = Import-PowerShellDataFile (Join-Path $repo 'manifest.psd1')
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$backupRoot = Join-Path $ClaudeHome "backups\claude-memory-install-$stamp"
+# (PowerShell names are case-blind: this replaces the -BackupRoot parameter's value with the run's own folder.)
+$backupRoot = Join-Path $(if ($BackupRoot) { $BackupRoot } else { Join-Path $ClaudeHome 'backups' }) "claude-memory-install-$stamp"
 $ClaudeHome = $ClaudeHome.TrimEnd('\', '/')
 if (-not $DbPath) { $DbPath = Join-Path $ClaudeHome 'claude_memory.db' }
 $memdb = Join-Path $ClaudeHome 'bin\memdb.exe'
