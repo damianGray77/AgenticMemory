@@ -255,7 +255,7 @@ int range(sqlite3* db, const wchar_t* from, const wchar_t* to, const wchar_t* ow
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && wcscmp(argv[1], L"math") == 0) return math();
     if (argc < 3) {
-        wprintf(L"usage: voiceid_test math | show|label|range|own|save|unlabel|rebuild|profiles <db> ...\n");
+        wprintf(L"usage: voiceid_test math | show|label|range|own|save|unlabel|split|parts|rebuild|profiles <db> ...\n");
         return 2;
     }
     sqlite3* db = nullptr;
@@ -285,6 +285,27 @@ int wmain(int argc, wchar_t** argv) {
     } else if (wcscmp(cmd, L"unlabel") == 0 && argc >= 4) {
         labels::Change ch = {_wtoi64(argv[3]), nullptr, nullptr};
         rc = report(labels::apply(db, labels::kUnidentify, &ch, 1, &o, err, 512), o, err);
+    } else if (wcscmp(cmd, L"split") == 0 && argc >= 5) {
+        // split <db> <clip id> <cut seconds> [...]: prints the new part ids
+        double cuts[labels::kMaxCuts];
+        int nc = 0;
+        for (int i = 4; i < argc && nc < labels::kMaxCuts; ++i) cuts[nc++] = _wtof(argv[i]);
+        int64_t parts[labels::kMaxCuts + 1];
+        int32_t np = 0;
+        rc = labels::split(db, _wtoi64(argv[3]), cuts, nc, parts, &np, &o, err, 512) ? 0 : 1;
+        if (rc) wprintf(L"failed: %ls\n", err);
+        else {
+            wprintf(L"split into %d parts%ls:", np, o.rebuilt ? L" (learned voices rebuilt)" : L"");
+            for (int i = 0; i < np; ++i) wprintf(L" %lld", (long long)parts[i]);
+            wprintf(L"\n");
+        }
+    } else if (wcscmp(cmd, L"parts") == 0 && argc >= 4) {
+        int64_t parts[64];
+        int32_t np = labels::parts_of(db, _wtoi64(argv[3]), parts, 64);
+        wprintf(L"%d parts:", np);
+        for (int i = 0; i < np; ++i) wprintf(L" %lld", (long long)parts[i]);
+        wprintf(L"\n");
+        rc = 0;
     } else if (wcscmp(cmd, L"rebuild") == 0) {
         rc = labels::rebuild(db, err, 512) ? 0 : 1;
         wprintf(rc ? L"failed: %ls\n" : L"rebuilt\n", err);

@@ -151,7 +151,18 @@ the change but leaves the clip open. **Not speech** (`Ctrl+N`) marks clips with 
 (music, TV, noise) as done: they are never learned and never count in the ratings. Select a run (shift/ctrl-click, or From/To times such as
 `21:10`) to identify several at once; with the owner box empty, each takes its own prefill. The
 *Identified* view lets you relabel or un-identify, and the averages are rebuilt exactly from the
-stored voiceprints. The ratings line at the bottom shows each candidate's trust and count. It
+stored voiceprints. The ratings line at the bottom shows each candidate's trust and count.
+
+A clip with two people in it can be **split** by hand. The strip under the list shows the selected
+clip's sound: click to set where Play starts, double-click to put a cut there (right-click a cut
+to take it out), then **Split**. Each part becomes a clip of its own (`<clip>.p1.wav`, ... beside
+the original, linked in `voice_splits`), with the original's text to trim and its own owner.
+`Listener.exe clip-prints <db> <clip id> [...]` gives the parts their voiceprints and guesses; the
+window runs it for you. The original is then shown as owner `Split` and is never learned or
+scored. Un-identifying it (from *All clips* or *Identified*) undoes the split: the parts, their
+labels and their files are deleted, and the original is open again.
+
+It
 opens `--db <path>`, else `%CLAUDE_MEMORY_DB%`, else `Database` from `listener.json`, and is safe
 to use while the daemon runs (busy timeout, short transactions).
 

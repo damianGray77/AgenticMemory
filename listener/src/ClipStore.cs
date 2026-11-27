@@ -128,6 +128,66 @@ public sealed class ClipStore
         }
     }
 
+    /// <summary>
+    /// Voiceprint and describer guesses (enrolled, learned) for clips that have audio but no voiceprint yet: the parts
+    /// the labelling window cuts from a clip with two voices in it (Listener.exe clip-prints). A part under one second
+    /// keeps no voiceprint, as a live clip would not. Returns how many clips got a voiceprint.
+    /// </summary>
+    public int Describe(IEnumerable<long> clipIds, SpeakerId speakerId)
+    {
+        var described = 0;
+        foreach (var clipId in clipIds)
+        {
+            string? path = null;
+            lock (_gate)
+            {
+                using var cmd = _db.CreateCommand();
+                cmd.CommandText = "SELECT wav_path FROM voice_clips WHERE id = @id AND voiceprint IS NULL";
+                cmd.Parameters.AddWithValue("@id", clipId);
+                path = cmd.ExecuteScalar() as string;
+            }
+            if (path == null) continue;
+            try
+            {
+                var speech = ReadWav(path);
+                if (speech.Length < Transcriber.SampleRate) continue;
+                var match = speakerId.Identify(speech);
+                var print = match?.Print ?? speakerId.Voiceprint(speech);
+                (string Name, float Score)? enrolled = match is { } m ? (m.Name, m.Score) : null;
+                var learned = _learned ? Decide(print) : null;
+                var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                lock (_gate)
+                {
+                    using var tx = _db.BeginTransaction();
+                    using var cmd = _db.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "UPDATE voice_clips SET voiceprint = @print, describer = @desc WHERE id = @id";
+                    cmd.Parameters.AddWithValue("@print", ToBlob(print));
+                    cmd.Parameters.AddWithValue("@desc", Describer);
+                    cmd.Parameters.AddWithValue("@id", clipId);
+                    cmd.ExecuteNonQuery();
+                    cmd.CommandText = "INSERT INTO voice_guesses (clip_id, model, guess, score, guessed_at) VALUES (@id, @model, @guess, @score, @at) " +
+                                      "ON CONFLICT (clip_id, model) DO UPDATE SET guess = excluded.guess, score = excluded.score, guessed_at = excluded.guessed_at";
+                    foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned) })
+                    {
+                        if (guess is not { } g) continue;
+                        cmd.Parameters.Clear();
+                        cmd.Parameters.AddWithValue("@id", clipId);
+                        cmd.Parameters.AddWithValue("@model", model);
+                        cmd.Parameters.AddWithValue("@guess", g.Name);
+                        cmd.Parameters.AddWithValue("@score", g.Score);
+                        cmd.Parameters.AddWithValue("@at", now);
+                        cmd.ExecuteNonQuery();
+                    }
+                    tx.Commit();
+                }
+                described++;
+            }
+            catch (Exception ex) { _log($"Clip store: clip {clipId} not described: {ex.Message}"); }
+        }
+        return described;
+    }
+
     /// <summary>The learned candidate's guess: the voice whose running average this print clears by the widest margin,
     /// "other" when it clears none, null when no voice has a profile yet.</summary>
     (string Name, float Score)? Decide(float[] print)
@@ -184,6 +244,13 @@ public sealed class ClipStore
             using (var r = cmd.ExecuteReader()) while (r.Read()) files.Add(r.GetString(0));
             cmd.CommandText = "DELETE FROM voice_guesses WHERE clip_id IN (SELECT id FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff)";
             cmd.ExecuteNonQuery();
+            // Unlabelled parts of a split clip go the same way (this connection does not enforce foreign keys).
+            cmd.CommandText = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_splits'";
+            if (Convert.ToInt32(cmd.ExecuteScalar()) == 1)
+            {
+                cmd.CommandText = "DELETE FROM voice_splits WHERE part_id IN (SELECT id FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff)";
+                cmd.ExecuteNonQuery();
+            }
             cmd.CommandText = "DELETE FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff";
             dropped = cmd.ExecuteNonQuery();
             if (_deleteLabelledAudio)

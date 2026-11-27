@@ -27,6 +27,9 @@ extern const wchar_t kLiveModel[];       // L"live"
 extern const wchar_t kOther[];           // L"Other": the label with no profile of its own
 extern const wchar_t kNotSpeech[];       // L"Not speech": no voice at all (music, TV, noise). Never learned
                                          // (not even as Other) and never scored in the trust ratings.
+extern const wchar_t kSplit[];           // L"Split": cut into parts (voice_splits), each a clip of its own.
+                                         // Never learned, never scored; only split() sets it.
+constexpr int kMaxCuts = 31;             // cut points one split takes (32 parts)
 
 enum Filter { kOpen = 0, kOpenScore = 1, kIdentified = 2, kAll = 3 };
 
@@ -118,7 +121,25 @@ int32_t names(sqlite3* db, wchar_t (*out)[kNameChars], int32_t max);
 
 // Applies one action to clips (sorted by id in place). Learns incrementally when it can; rebuilds
 // the learned profiles when an identified clip's owner changes or it is un-identified.
+// A split clip is skipped by Save and Identify, and Un-identify undoes its split (unsplit's rules);
+// no clip is given the owner Split here.
 bool apply(sqlite3* db, Action action, Change* changes, int32_t n, Outcome* out, wchar_t* err, int errn);
+
+// True when the database has the voice_splits table (older schemas do not: no splitting there).
+bool has_splits(sqlite3* db);
+// Cuts a clip's audio at the given times (seconds, any order; cuts closer than 0.2 s to an end or to each
+// other are dropped) into parts: a WAV each beside the parent's (<name>.p1.wav, ...), and a clip row each
+// (no percept, not a score clip, the parent's text, no voiceprint yet: Listener.exe clip-prints adds it),
+// linked in voice_splits. The parent becomes identified with owner Split; if it was identified as a voice,
+// the learned profiles are rebuilt without it. parts gets the new clip ids (up to kMaxCuts + 1).
+bool split(sqlite3* db, int64_t clip_id, const double* cuts, int32_t ncuts, int64_t* parts, int32_t* nparts,
+           Outcome* out, wchar_t* err, int errn);
+// The ids of a split clip's parts (direct parts only), in order. Returns how many (0 = not split).
+int32_t parts_of(sqlite3* db, int64_t clip_id, int64_t* parts, int32_t max);
+
+// A 16 kHz mono 16-bit PCM WAV's samples (HeapAlloc'd; free with free_wav).
+bool read_wav(const wchar_t* path, int16_t** samples, int32_t* n, wchar_t* err, int errn);
+void free_wav(int16_t* samples);
 // Rebuilds the learned profiles from every identified clip's voiceprint, in identified order.
 bool rebuild(sqlite3* db, wchar_t* err, int errn);
 

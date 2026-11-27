@@ -18,6 +18,7 @@ const wchar_t kLearnedModel[] = L"wespeaker-learned";
 const wchar_t kLiveModel[] = L"live";
 const wchar_t kOther[] = L"Other";
 const wchar_t kNotSpeech[] = L"Not speech";
+const wchar_t kSplit[] = L"Split";
 
 namespace {
 
@@ -94,7 +95,8 @@ int32_t find_voice(const Profiles* p, const wchar_t* owner) {
 // Folds one labelled voiceprint into the profiles. Returns false when it cannot (wrong length, full).
 bool learn_one(Profiles* p, const wchar_t* owner, const void* blob, int bytes) {
     if (!owner || !owner[0] || !blob || bytes <= 0 || bytes % 4) return false;
-    if (same_name(owner, kNotSpeech)) return false;   // not a voice: no profile, and not a miss for any voice
+    // Not a voice, or not one voice: no profile, and not a miss for any voice.
+    if (same_name(owner, kNotSpeech) || same_name(owner, kSplit)) return false;
     int32_t dim = bytes / 4;
     if (dim > kMaxDim) return false;
     if (p->dim == 0) p->dim = dim;
@@ -177,7 +179,145 @@ Profiles* scratch_profiles() {
     return p;
 }
 
+constexpr int kRate = 16000;
+constexpr double kMinPart = 0.2;   // seconds: no part shorter than this
+
+bool write_wav(const wchar_t* path, const int16_t* s, int32_t n) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    uint32_t data = (uint32_t)n * 2;
+    uint8_t h[44];
+    auto u32 = [&](int at, uint32_t v) { memcpy(h + at, &v, 4); };
+    auto u16 = [&](int at, uint16_t v) { memcpy(h + at, &v, 2); };
+    memcpy(h, "RIFF", 4); u32(4, 36 + data); memcpy(h + 8, "WAVE", 4);
+    memcpy(h + 12, "fmt ", 4); u32(16, 16); u16(20, 1); u16(22, 1); u32(24, kRate); u32(28, kRate * 2); u16(32, 2); u16(34, 16);
+    memcpy(h + 36, "data", 4); u32(40, data);
+    DWORD w1 = 0, w2 = 0;
+    bool ok = WriteFile(f, h, 44, &w1, nullptr) && WriteFile(f, s, data, &w2, nullptr) && w1 == 44 && w2 == data;
+    CloseHandle(f);
+    if (!ok) DeleteFileW(path);
+    return ok;
+}
+
+// Files to delete once a transaction has committed (never before: a rollback must find them still there).
+struct PathList {
+    wchar_t (*p)[MAX_PATH] = nullptr;
+    int32_t n = 0, cap = 0;
+    ~PathList() {
+        if (p) HeapFree(GetProcessHeap(), 0, p);
+    }
+    void add(const wchar_t* s) {
+        if (!s || !s[0]) return;
+        if (n == cap) {
+            int32_t c = cap ? cap * 2 : 16;
+            void* q = p ? HeapReAlloc(GetProcessHeap(), 0, p, sizeof(*p) * c) : HeapAlloc(GetProcessHeap(), 0, sizeof(*p) * c);
+            if (!q) return;
+            p = (wchar_t(*)[MAX_PATH])q;
+            cap = c;
+        }
+        wcsncpy_s(p[n++], MAX_PATH, s, _TRUNCATE);
+    }
+    void delete_all() {
+        for (int32_t i = 0; i < n; ++i) DeleteFileW(p[i]);
+        n = 0;
+    }
+};
+
+int32_t count_parts(sqlite3* db, int64_t clip_id) {
+    Stmt st;
+    if (!st.prepare(db, L"SELECT count(*) FROM voice_splits WHERE parent_id = ?1")) return 0;
+    st.i64(1, clip_id);
+    return st.step() == SQLITE_ROW ? sqlite3_column_int(st.s, 0) : 0;
+}
+
+// Inside an open transaction: deletes a split clip's parts, and theirs, with their guesses and links
+// (foreign keys cascade), queueing their audio for deletion, and leaves the clip itself unidentified with
+// no owner. *learned_gone is set when a deleted part had been identified (its voice must be unlearned).
+bool unsplit_in(sqlite3* db, int64_t clip_id, PathList* files, bool* learned_gone) {
+    Stmt st;
+    if (!st.prepare(db,
+            L"WITH RECURSIVE d(id) AS (SELECT part_id FROM voice_splits WHERE parent_id = ?1 "
+            L"UNION SELECT s.part_id FROM voice_splits s JOIN d ON s.parent_id = d.id) "
+            L"SELECT c.id, c.wav_path, c.identified_at IS NOT NULL FROM voice_clips c JOIN d ON d.id = c.id"))
+        return false;
+    st.i64(1, clip_id);
+    int64_t ids[512];
+    int32_t n = 0;
+    int rc;
+    while ((rc = st.step()) == SQLITE_ROW && n < 512) {
+        ids[n++] = sqlite3_column_int64(st.s, 0);
+        if (!st.null(1)) files->add(st.col_text(1));
+        if (sqlite3_column_int(st.s, 2)) *learned_gone = true;
+    }
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) return false;
+    Stmt del;
+    if (!del.prepare(db, L"DELETE FROM voice_clips WHERE id = ?1")) return false;
+    for (int32_t i = 0; i < n; ++i) {
+        del.reset();
+        del.i64(1, ids[i]);
+        if (del.step() != SQLITE_DONE) return false;
+    }
+    Stmt upd;
+    if (!upd.prepare(db, L"UPDATE voice_clips SET owner = NULL, identified_at = NULL, identified_seq = NULL WHERE id = ?1")) return false;
+    upd.i64(1, clip_id);
+    return upd.step() == SQLITE_DONE;
+}
+
 }  // namespace
+
+bool read_wav(const wchar_t* path, int16_t** samples, int32_t* n, wchar_t* err, int errn) {
+    *samples = nullptr;
+    *n = 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        swprintf(err, errn, L"Audio file missing: %ls", path);
+        return false;
+    }
+    LARGE_INTEGER size;
+    uint8_t* b = nullptr;
+    DWORD got = 0;
+    bool ok = GetFileSizeEx(f, &size) && size.QuadPart >= 44 && size.QuadPart < (1LL << 30) &&
+              (b = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart)) != nullptr &&
+              ReadFile(f, b, (DWORD)size.QuadPart, &got, nullptr) && got == (DWORD)size.QuadPart;
+    CloseHandle(f);
+    if (!ok || memcmp(b, "RIFF", 4) != 0 || memcmp(b + 8, "WAVE", 4) != 0) {
+        if (b) HeapFree(GetProcessHeap(), 0, b);
+        swprintf(err, errn, L"Not a WAV file: %ls", path);
+        return false;
+    }
+    int64_t at = 12, len = size.QuadPart;
+    uint16_t channels = 0, bits = 0;
+    uint32_t rate = 0;
+    while (at + 8 <= len) {
+        uint32_t csize;
+        memcpy(&csize, b + at + 4, 4);
+        int64_t body = at + 8;
+        if (memcmp(b + at, "fmt ", 4) == 0 && body + 16 <= len) {
+            memcpy(&channels, b + body + 2, 2);
+            memcpy(&rate, b + body + 4, 4);
+            memcpy(&bits, b + body + 14, 2);
+        } else if (memcmp(b + at, "data", 4) == 0) {
+            if (channels != 1 || rate != kRate || bits != 16) break;
+            int64_t bytes = csize < (uint64_t)(len - body) ? csize : len - body;
+            int32_t count = (int32_t)(bytes / 2);
+            int16_t* s = (int16_t*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)count * 2 + 2);
+            if (!s) break;
+            memcpy(s, b + body, (size_t)count * 2);
+            HeapFree(GetProcessHeap(), 0, b);
+            *samples = s;
+            *n = count;
+            return true;
+        }
+        at = body + csize + (csize & 1);
+    }
+    HeapFree(GetProcessHeap(), 0, b);
+    swprintf(err, errn, L"%ls is not 16 kHz mono 16-bit audio.", path);
+    return false;
+}
+
+void free_wav(int16_t* samples) {
+    if (samples) HeapFree(GetProcessHeap(), 0, samples);
+}
 
 void now_text(wchar_t out[20]) {
     SYSTEMTIME t;
@@ -388,7 +528,8 @@ int32_t names(sqlite3* db, wchar_t (*out)[kNameChars], int32_t max) {
     Stmt st;
     if (st.prepare(db, L"SELECT owner FROM voice_clips WHERE owner IS NOT NULL AND owner <> '' "
                        L"GROUP BY owner ORDER BY count(*) DESC, owner"))
-        while (st.step() == SQLITE_ROW) add(st.col_text(0), false);
+        while (st.step() == SQLITE_ROW)
+            if (!same_name(st.col_text(0), kSplit)) add(st.col_text(0), false);   // only the Split button gives that
     if (st.prepare(db, L"SELECT guess FROM voice_guesses GROUP BY guess ORDER BY count(*) DESC, guess"))
         while (st.step() == SQLITE_ROW) add(st.col_text(0), true);
     add(kOther, false);
@@ -444,6 +585,172 @@ bool rebuild(sqlite3* db, wchar_t* err, int errn) {
     return true;
 }
 
+bool has_splits(sqlite3* db) {
+    Stmt st;
+    return st.prepare(db, L"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_splits'") &&
+           st.step() == SQLITE_ROW && sqlite3_column_int(st.s, 0) == 1;
+}
+
+int32_t parts_of(sqlite3* db, int64_t clip_id, int64_t* parts, int32_t max) {
+    if (!has_splits(db)) return 0;
+    Stmt st;
+    if (!st.prepare(db, L"SELECT part_id FROM voice_splits WHERE parent_id = ?1 ORDER BY start_s")) return 0;
+    st.i64(1, clip_id);
+    int32_t n = 0;
+    while (n < max && st.step() == SQLITE_ROW) parts[n++] = sqlite3_column_int64(st.s, 0);
+    return n;
+}
+
+bool split(sqlite3* db, int64_t clip_id, const double* cuts, int32_t ncuts, int64_t* parts, int32_t* nparts,
+           Outcome* out, wchar_t* err, int errn) {
+    memset(out, 0, sizeof(*out));
+    *nparts = 0;
+    if (!has_splits(db)) {
+        swprintf(err, errn, L"This database has no voice_splits table yet: apply home\\claude_memory_schema.sql (install.ps1 does).");
+        return false;
+    }
+    wchar_t path[MAX_PATH], heard[32], owner[kNameChars];
+    wchar_t* text = nullptr;
+    bool was = false;
+    {
+        Stmt get;
+        if (!get.prepare(db, L"SELECT wav_path, heard_at, coalesce(corrected_text, heard_text), identified_at IS NOT NULL, owner "
+                             L"FROM voice_clips WHERE id = ?1")) {
+            set_err(db, err, errn, L"Reading the clip");
+            return false;
+        }
+        get.i64(1, clip_id);
+        if (get.step() != SQLITE_ROW) {
+            swprintf(err, errn, L"The clip is gone (pruned, or un-split).");
+            return false;
+        }
+        if (get.null(0)) {
+            swprintf(err, errn, L"This clip's audio was deleted after it was learned: nothing to cut.");
+            return false;
+        }
+        wcsncpy_s(path, MAX_PATH, get.col_text(0), _TRUNCATE);
+        wcsncpy_s(heard, 32, get.col_text(1), _TRUNCATE);
+        const wchar_t* t = get.col_text(2);
+        size_t tl = wcslen(t) + 1;
+        text = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, tl * sizeof(wchar_t));
+        if (!text) {
+            swprintf(err, errn, L"Out of memory.");
+            return false;
+        }
+        memcpy(text, t, tl * sizeof(wchar_t));
+        was = sqlite3_column_int(get.s, 3) != 0;
+        copy_name(owner, get.null(4) ? L"" : get.col_text(4));
+    }
+    struct Free {
+        wchar_t* t;
+        int16_t* s = nullptr;
+        ~Free() {
+            if (t) HeapFree(GetProcessHeap(), 0, t);
+            free_wav(s);
+        }
+    } hold{text};
+    if (count_parts(db, clip_id) > 0 || same_name(owner, kSplit)) {
+        swprintf(err, errn, L"This clip is already split. Un-identify it to undo the split.");
+        return false;
+    }
+    int32_t n = 0;
+    if (!read_wav(path, &hold.s, &n, err, errn)) return false;
+    double dur = n / (double)kRate;
+
+    // The cut points that leave every part at least kMinPart long, in order.
+    double c[kMaxCuts];
+    int32_t k = 0;
+    for (int32_t i = 0; i < ncuts && k < kMaxCuts; ++i)
+        if (cuts[i] >= kMinPart && cuts[i] <= dur - kMinPart) c[k++] = cuts[i];
+    for (int32_t i = 1; i < k; ++i) {
+        double v = c[i];
+        int32_t j = i;
+        for (; j > 0 && c[j - 1] > v; --j) c[j] = c[j - 1];
+        c[j] = v;
+    }
+    int32_t kept = 0;
+    for (int32_t i = 0; i < k; ++i)
+        if (kept == 0 || c[i] - c[kept - 1] >= kMinPart) c[kept++] = c[i];
+    k = kept;
+    if (k > 0 && dur - c[k - 1] < kMinPart) --k;
+    if (k == 0) {
+        swprintf(err, errn, L"No cut point is inside the clip (each part needs at least %.1f s).", kMinPart);
+        return false;
+    }
+    double bound[kMaxCuts + 2];
+    bound[0] = 0;
+    for (int32_t i = 0; i < k; ++i) bound[i + 1] = c[i];
+    bound[k + 1] = dur;
+
+    // The parts' audio first, beside the parent's: <name>.p1.wav, <name>.p2.wav, ...
+    wchar_t stem[MAX_PATH];
+    wcsncpy_s(stem, MAX_PATH, path, _TRUNCATE);
+    size_t sl = wcslen(stem);
+    if (sl > 4 && _wcsicmp(stem + sl - 4, L".wav") == 0) stem[sl - 4] = 0;
+    PathList written;
+    for (int32_t i = 0; i <= k; ++i) {
+        wchar_t file[MAX_PATH];
+        swprintf(file, MAX_PATH, L"%ls.p%d.wav", stem, i + 1);
+        int32_t s0 = (int32_t)(bound[i] * kRate + 0.5), s1 = i == k ? n : (int32_t)(bound[i + 1] * kRate + 0.5);
+        if (!write_wav(file, hold.s + s0, s1 - s0)) {
+            written.delete_all();
+            swprintf(err, errn, L"Could not write %ls", file);
+            return false;
+        }
+        written.add(file);
+    }
+
+    if (!exec(db, "BEGIN IMMEDIATE;")) {
+        written.delete_all();
+        set_err(db, err, errn, L"Splitting");
+        return false;
+    }
+    Stmt ins, link, upd;
+    bool ok = ins.prepare(db, L"INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, created_at) "
+                              L"VALUES (NULL, datetime(?1, '+' || ?2 || ' seconds'), ?3, ?4, ?5, 0, now())") &&
+              link.prepare(db, L"INSERT INTO voice_splits (part_id, parent_id, start_s, end_s) VALUES (?1, ?2, ?3, ?4)") &&
+              upd.prepare(db, L"UPDATE voice_clips SET owner = ?2, identified_at = coalesce(identified_at, now()), "
+                              L"identified_seq = coalesce(identified_seq, (SELECT coalesce(max(identified_seq), 0) + 1 FROM voice_clips)) WHERE id = ?1");
+    for (int32_t i = 0; ok && i <= k; ++i) {
+        ins.reset();
+        ins.text(1, heard);
+        ins.i64(2, (int64_t)bound[i]);
+        ins.real(3, bound[i + 1] - bound[i]);
+        ins.text(4, written.p[i]);
+        ins.text(5, text);
+        ok = ins.step() == SQLITE_DONE;
+        if (!ok) break;
+        parts[i] = sqlite3_last_insert_rowid(db);
+        link.reset();
+        link.i64(1, parts[i]);
+        link.i64(2, clip_id);
+        link.real(3, bound[i]);
+        link.real(4, bound[i + 1]);
+        ok = link.step() == SQLITE_DONE;
+    }
+    if (ok) {
+        upd.i64(1, clip_id);
+        upd.text(2, kSplit);
+        ok = upd.step() == SQLITE_DONE;
+    }
+    // A clip that had taught a voice no longer does: rebuild without it.
+    bool unlearn = was && owner[0] && !same_name(owner, kNotSpeech);
+    if (ok && unlearn) {
+        ok = rebuild_in(db, scratch_profiles());
+        out->rebuilt = 1;
+    }
+    if (!ok || !exec(db, "COMMIT;")) {
+        set_err(db, err, errn, L"Splitting");
+        exec(db, "ROLLBACK;");
+        written.delete_all();
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    *nparts = k + 1;
+    out->changed = k + 1;
+    return true;
+}
+
 bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wchar_t* err, int errn) {
     memset(out, 0, sizeof(*out));
     // Ascending id, so a batch learns in the same order a rebuild would replay it.
@@ -464,6 +771,8 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
     }
     bool ok = action != kIdentify || load_profiles(db, kLearnedModel, p);
     bool need_rebuild = false;
+    bool splits = has_splits(db);
+    PathList gone;   // audio of parts an un-split deleted, removed after the commit
     wchar_t now[20];
     now_text(now);
 
@@ -497,6 +806,26 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
         copy_name(old_owner, get.null(1) ? L"" : get.col_text(1));
         const wchar_t* owner = ch[i].owner && ch[i].owner[0] ? ch[i].owner : nullptr;
         const wchar_t* final_owner = owner ? owner : old_owner;
+        // A split clip keeps its parts until un-identified, which undoes the split; nothing else becomes Split.
+        if (splits && count_parts(db, ch[i].id) > 0) {
+            if (action != kUnidentify) {
+                ++out->skipped;
+                continue;
+            }
+            get.reset();
+            bool unlearn = false;
+            if (!unsplit_in(db, ch[i].id, &gone, &unlearn)) {
+                ok = false;
+                break;
+            }
+            if (unlearn) need_rebuild = true;
+            ++out->changed;
+            continue;
+        }
+        if (action != kUnidentify && same_name(final_owner, kSplit)) {
+            ++out->skipped;
+            continue;
+        }
         if (action == kIdentify && !final_owner[0]) {
             ++out->skipped;
             continue;
@@ -538,6 +867,7 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
         memset(out, 0, sizeof(*out));
         return false;
     }
+    gone.delete_all();
     return true;
 }
 
@@ -569,7 +899,8 @@ int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max) {
     if (!st.prepare(db,
             L"SELECT g.guess IS NULL, g.guess = c.owner COLLATE NOCASE FROM "
             L"(SELECT id, owner, heard_at FROM voice_clips WHERE is_score_clip = 1 AND identified_at IS NOT NULL "
-            L"AND owner IS NOT NULL AND owner <> '' AND owner <> ?3 COLLATE NOCASE ORDER BY heard_at DESC, id DESC LIMIT ?1) c "
+            L"AND owner IS NOT NULL AND owner <> '' AND owner <> ?3 COLLATE NOCASE AND owner <> ?4 COLLATE NOCASE "
+            L"ORDER BY heard_at DESC, id DESC LIMIT ?1) c "
             L"LEFT JOIN voice_guesses g ON g.clip_id = c.id AND g.model = ?2 ORDER BY c.heard_at DESC, c.id DESC"))
         return 0;
     for (int32_t i = 0; i < no && n < max; ++i) {
@@ -577,6 +908,7 @@ int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max) {
         st.i64(1, window);
         st.text(2, order[i]);
         st.text(3, kNotSpeech);
+        st.text(4, kSplit);
         int32_t k = 0, abstained = 0, clips = 0;
         while (st.step() == SQLITE_ROW) {
             ++clips;

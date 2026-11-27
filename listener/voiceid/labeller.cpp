@@ -21,8 +21,11 @@
 #include <commctrl.h>
 #include <mmsystem.h>
 #include <shellapi.h>
+#include <windowsx.h>
 
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -35,7 +38,8 @@ namespace {
 enum : int {
     IDC_FILTER = 101, IDC_REFRESH, IDC_FROM, IDC_TO, IDC_SELECT, IDC_STATUS,
     IDC_LIST = 110,
-    IDC_OWNER = 121, IDC_PLAY, IDC_STOP, IDC_SAVE = 125, IDC_IDENTIFY, IDC_UNIDENTIFY, IDC_NOTSPEECH,
+    IDC_WAVE = 111,
+    IDC_OWNER = 121, IDC_PLAY, IDC_STOP, IDC_SAVE = 125, IDC_IDENTIFY, IDC_UNIDENTIFY, IDC_NOTSPEECH, IDC_SPLIT,
     IDC_TEXT = 131,
     IDC_RATINGS = 140,
     IDC_LABEL_SHOW = 150, IDC_LABEL_FROM, IDC_LABEL_TO, IDC_LABEL_OWNER, IDC_LABEL_TEXT,
@@ -48,7 +52,8 @@ constexpr int kTextChars = 32768;
 struct App {
     HINSTANCE inst;
     HWND wnd, filter, refresh, from, to, select, status, list;
-    HWND owner, play, stop, save, identify, notspeech, unidentify, text, ratings;
+    HWND owner, play, stop, split, save, identify, notspeech, unidentify, text, ratings, wave;
+    bool can_split;                    // the database has voice_splits
     HWND label_show, label_from, label_to, label_owner, label_text;
     HFONT font;
     int dpi;
@@ -267,6 +272,274 @@ void play_row(int index) {
     show_status();
 }
 
+// --- the waveform strip: where a clip with two voices in it gets cut --------------------------------
+//
+// One selected clip's sound. Click: Play starts there (to the end of that part). Double-click: a cut.
+// Right-click near a cut: remove it. Split turns the cuts into parts, each a clip of its own.
+
+constexpr UINT_PTR kTimerPlayhead = 2;
+constexpr double kRate = 16000.0;
+constexpr double kMinPart = 0.2;   // seconds, as labels::split keeps them
+
+struct Wave {
+    int16_t* s = nullptr;
+    int32_t n = 0;
+    int64_t clip_id = 0;
+    bool locked = false;            // already split: shown, not cut
+    double cuts[labels::kMaxCuts];  // sorted
+    int ncuts = 0;
+    double marker = -1;             // where Play starts (s); -1 = the start
+    bool playing = false;
+    ULONGLONG started = 0;
+    double from = 0, to = 0;        // what is playing (s)
+    wchar_t note[256] = {};         // shown when there is no sound to draw
+    uint8_t* buf = nullptr;         // the WAV playing from memory (must outlive the playback)
+    int32_t buf_cap = 0;
+};
+Wave wave;
+
+double wave_seconds() { return wave.n / kRate; }
+
+void wave_refresh() {
+    if (app.wave) InvalidateRect(app.wave, nullptr, FALSE);
+    if (app.split) EnableWindow(app.split, app.can_split && wave.s && wave.ncuts > 0 && !wave.locked);
+}
+
+void stop_playing() {
+    PlaySoundW(nullptr, nullptr, 0);
+    wave.playing = false;
+    KillTimer(app.wnd, kTimerPlayhead);
+    wave_refresh();
+}
+
+void wave_clear(const wchar_t* note) {
+    stop_playing();
+    labels::free_wav(wave.s);
+    wave.s = nullptr;
+    wave.n = 0;
+    wave.clip_id = 0;
+    wave.locked = false;
+    wave.ncuts = 0;
+    wave.marker = -1;
+    wcsncpy_s(wave.note, note ? note : L"", _TRUNCATE);
+    wave_refresh();
+}
+
+void wave_load(const labels::Row& r) {
+    if (wave.s && wave.clip_id == r.id) return;   // the same clip again: keep its cuts
+    wave_clear(L"");
+    wave.clip_id = r.id;
+    wave.locked = labels::same_name(labels::str(&app.clips, r.owner), labels::kSplit);
+    if (r.path < 0) {
+        wcsncpy_s(wave.note, L"This clip's audio was deleted after it was learned.", _TRUNCATE);
+    } else {
+        wchar_t err[512];
+        if (!labels::read_wav(labels::str(&app.clips, r.path), &wave.s, &wave.n, err, 512)) wcsncpy_s(wave.note, err, _TRUNCATE);
+    }
+    wave_refresh();
+}
+
+// The part around a time: [start, end).
+void part_at(double t, double* start, double* end) {
+    *start = 0;
+    *end = wave_seconds();
+    for (int i = 0; i < wave.ncuts; ++i) {
+        if (wave.cuts[i] <= t) *start = wave.cuts[i];
+        else { *end = wave.cuts[i]; break; }
+    }
+}
+
+// Plays from the marker to the end of its part (the whole clip with no marker), from memory.
+void play_wave() {
+    stop_playing();
+    double from = wave.marker >= 0 ? wave.marker : 0, start, to;
+    part_at(from, &start, &to);
+    if (wave.marker < 0) to = wave_seconds();
+    int32_t s0 = (int32_t)(from * kRate), s1 = (int32_t)(to * kRate);
+    if (s1 > wave.n) s1 = wave.n;
+    if (s1 <= s0) return;
+    int32_t bytes = (s1 - s0) * 2, need = 44 + bytes;
+    if (need > wave.buf_cap) {
+        void* p = wave.buf ? HeapReAlloc(GetProcessHeap(), 0, wave.buf, need) : HeapAlloc(GetProcessHeap(), 0, need);
+        if (!p) return;
+        wave.buf = (uint8_t*)p;
+        wave.buf_cap = need;
+    }
+    uint8_t* h = wave.buf;
+    auto u32 = [&](int at, uint32_t v) { memcpy(h + at, &v, 4); };
+    auto u16 = [&](int at, uint16_t v) { memcpy(h + at, &v, 2); };
+    memcpy(h, "RIFF", 4); u32(4, 36 + bytes); memcpy(h + 8, "WAVE", 4);
+    memcpy(h + 12, "fmt ", 4); u32(16, 16); u16(20, 1); u16(22, 1); u32(24, 16000); u32(28, 32000); u16(32, 2); u16(34, 16);
+    memcpy(h + 36, "data", 4); u32(40, (uint32_t)bytes);
+    memcpy(h + 44, wave.s + s0, (size_t)bytes);
+    app.play_message[0] = 0;
+    if (!PlaySoundW((LPCWSTR)wave.buf, nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) {
+        swprintf(app.play_message, 512, L"Could not play this clip.");
+        show_status();
+        return;
+    }
+    wave.playing = true;
+    wave.started = GetTickCount64();
+    wave.from = from;
+    wave.to = to;
+    SetTimer(app.wnd, kTimerPlayhead, 40, nullptr);
+    show_status();
+    wave_refresh();
+}
+
+void wave_add_cut(double t) {
+    if (wave.locked || wave.ncuts >= labels::kMaxCuts) return;
+    if (t < kMinPart || t > wave_seconds() - kMinPart) return;
+    for (int i = 0; i < wave.ncuts; ++i)
+        if (fabs(wave.cuts[i] - t) < kMinPart) return;
+    int j = wave.ncuts++;
+    for (; j > 0 && wave.cuts[j - 1] > t; --j) wave.cuts[j] = wave.cuts[j - 1];
+    wave.cuts[j] = t;
+    swprintf(app.message, 512, L"%d part%ls: Split makes each a clip of its own", wave.ncuts + 1, wave.ncuts ? L"s" : L"");
+    show_status();
+}
+
+void wave_remove_cut(int x, int width) {
+    double dur = wave_seconds();
+    int best = -1, bestd = px(6) + 1;
+    for (int i = 0; i < wave.ncuts; ++i) {
+        int cx = (int)(wave.cuts[i] / dur * width);
+        int d = abs(cx - x);
+        if (d < bestd) { bestd = d; best = i; }
+    }
+    if (best < 0) return;
+    for (int i = best; i + 1 < wave.ncuts; ++i) wave.cuts[i] = wave.cuts[i + 1];
+    --wave.ncuts;
+}
+
+void wave_paint(HWND h) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    int W = rc.right, H = rc.bottom;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bm = CreateCompatibleBitmap(dc, W > 0 ? W : 1, H > 0 ? H : 1);
+    HGDIOBJ old_bm = SelectObject(mem, bm);
+    HGDIOBJ old_font = SelectObject(mem, app.font);
+    FillRect(mem, &rc, GetSysColorBrush(COLOR_WINDOW));
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, GetSysColor(COLOR_GRAYTEXT));
+    if (!wave.s || wave.n == 0 || W <= 0) {
+        DrawTextW(mem, wave.note[0] ? wave.note : L"Select one clip to see its sound (and cut it where a second voice starts).", -1, &rc,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        double dur = wave_seconds();
+        auto xof = [&](double t) { return (int)(t / dur * W); };
+        // Every other part tinted, so the parts read at a glance.
+        HBRUSH tint = CreateSolidBrush(RGB(226, 236, 250));
+        for (int i = 0; i <= wave.ncuts; ++i) {
+            if (i % 2 == 0) continue;
+            RECT p = {xof(wave.cuts[i - 1]), 0, i < wave.ncuts ? xof(wave.cuts[i]) : W, H};
+            FillRect(mem, &p, tint);
+        }
+        DeleteObject(tint);
+        // The sound: each column's lowest and highest sample.
+        HPEN wpen = CreatePen(PS_SOLID, 1, wave.locked ? RGB(150, 150, 150) : RGB(40, 105, 180));
+        HGDIOBJ old_pen = SelectObject(mem, wpen);
+        int mid = H / 2;
+        double scale = (H / 2 - 2) / 32768.0;
+        for (int x = 0; x < W; ++x) {
+            int32_t a = (int32_t)((int64_t)x * wave.n / W), b = (int32_t)((int64_t)(x + 1) * wave.n / W);
+            if (b <= a) b = a + 1;
+            if (b > wave.n) b = wave.n;
+            int lo = 0, hi = 0;
+            for (int32_t i = a; i < b; ++i) {
+                if (wave.s[i] < lo) lo = wave.s[i];
+                if (wave.s[i] > hi) hi = wave.s[i];
+            }
+            MoveToEx(mem, x, mid - (int)(hi * scale), nullptr);
+            LineTo(mem, x, mid - (int)(lo * scale) + 1);
+        }
+        // The cuts, and each part's number.
+        HPEN cpen = CreatePen(PS_SOLID, px(2), RGB(200, 70, 0));
+        SelectObject(mem, cpen);
+        for (int i = 0; i < wave.ncuts; ++i) {
+            MoveToEx(mem, xof(wave.cuts[i]), 0, nullptr);
+            LineTo(mem, xof(wave.cuts[i]), H);
+        }
+        SetTextColor(mem, GetSysColor(COLOR_WINDOWTEXT));
+        if (wave.ncuts > 0)
+            for (int i = 0; i <= wave.ncuts; ++i) {
+                wchar_t num[8];
+                swprintf(num, 8, L"%d", i + 1);
+                TextOutW(mem, (i ? xof(wave.cuts[i - 1]) : 0) + px(4), px(2), num, (int)wcslen(num));
+            }
+        // Where Play starts, and where it is.
+        HPEN mpen = CreatePen(PS_SOLID, 1, RGB(210, 0, 0));
+        SelectObject(mem, mpen);
+        if (wave.marker >= 0) {
+            MoveToEx(mem, xof(wave.marker), 0, nullptr);
+            LineTo(mem, xof(wave.marker), H);
+        }
+        HPEN ppen = CreatePen(PS_SOLID, px(2), RGB(0, 150, 60));
+        SelectObject(mem, ppen);
+        if (wave.playing) {
+            double t = wave.from + (GetTickCount64() - wave.started) / 1000.0;
+            if (t < wave.to) {
+                MoveToEx(mem, xof(t), 0, nullptr);
+                LineTo(mem, xof(t), H);
+            }
+        }
+        SelectObject(mem, old_pen);
+        DeleteObject(wpen);
+        DeleteObject(cpen);
+        DeleteObject(mpen);
+        DeleteObject(ppen);
+        SetTextColor(mem, GetSysColor(COLOR_GRAYTEXT));
+        wchar_t s[160];
+        if (wave.locked) swprintf(s, 160, L"%.1f s \x2022 split into parts: Un-identify undoes the split", dur);
+        else if (wave.marker >= 0) swprintf(s, 160, L"%.1f s \x2022 Play from %.2f s", dur, wave.marker);
+        else swprintf(s, 160, L"%.1f s \x2022 click: play from there \x2022 double-click: cut \x2022 right-click a cut: remove", dur);
+        RECT t = {px(4), 0, W - px(4), H - px(2)};
+        DrawTextW(mem, s, -1, &t, DT_RIGHT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_font);
+    SelectObject(mem, old_bm);
+    DeleteObject(bm);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
+LRESULT CALLBACK wave_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    RECT rc;
+    GetClientRect(h, &rc);
+    int x = GET_X_LPARAM(lp);
+    double t = rc.right > 0 ? (double)x / rc.right * wave_seconds() : 0;
+    switch (msg) {
+    case WM_PAINT:
+        wave_paint(h);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN:
+        if (wave.s) {
+            wave.marker = t < 0 ? 0 : t;
+            wave_refresh();
+        }
+        return 0;
+    case WM_LBUTTONDBLCLK:
+        if (wave.s) {
+            wave_add_cut(t);
+            wave_refresh();
+        }
+        return 0;
+    case WM_RBUTTONDOWN:
+        if (wave.s && !wave.locked) {
+            wave_remove_cut(x, rc.right);
+            wave_refresh();
+        }
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
 // --- the editor ----------------------------------------------------------------------------------
 
 void set_editor_text(const wchar_t* t) {
@@ -343,7 +616,9 @@ void update_editor() {
         SetWindowTextW(app.owner, o);
         set_editor_text(labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text));
         app.edit_id = r.id;
+        wave_load(r);
     } else {
+        wave_clear(n > 1 ? L"Select one clip to see its sound and cut it." : nullptr);
         SetWindowTextW(app.owner, L"");
         wchar_t t[128];
         if (n > 1) swprintf(t, 128, L"(%d clips selected: each keeps its own text)", n);
@@ -402,10 +677,43 @@ void act(labels::Action action, const wchar_t* forced = nullptr) {
             return;
         }
     }
+    // A split clip: only Un-identify reaches it, and that undoes the split (its parts and their labels go).
+    int splits = 0;
+    for (int j = 0; j < k; ++j)
+        if (labels::same_name(labels::str(&app.clips, app.clips.rows[rows[j]].owner), labels::kSplit)) ++splits;
+    if (splits && action != labels::kUnidentify) {
+        int w = 0;
+        for (int j = 0; j < k; ++j)
+            if (!labels::same_name(labels::str(&app.clips, app.clips.rows[rows[j]].owner), labels::kSplit)) {
+                rows[w] = rows[j];
+                ch[w] = ch[j];
+                ++w;
+            }
+        k = w;
+        swprintf(app.message, 512, L"Left %d split clip%ls alone (its parts are labelled instead).", splits, splits == 1 ? L"" : L"s");
+        show_status();
+        if (k == 0) {
+            HeapFree(GetProcessHeap(), 0, ch); HeapFree(GetProcessHeap(), 0, own); HeapFree(GetProcessHeap(), 0, rows);
+            return;
+        }
+    }
+    if (splits && action == labels::kUnidentify &&
+        MessageBoxW(app.wnd, L"Un-identifying a split clip undoes the split: its parts, their labels and their audio files are deleted, "
+                             L"and the clip is open again as it was heard. Go ahead?",
+                    L"Voice labels", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) {
+        HeapFree(GetProcessHeap(), 0, ch); HeapFree(GetProcessHeap(), 0, own); HeapFree(GetProcessHeap(), 0, rows);
+        return;
+    }
     labels::Outcome o;
     wchar_t err[512];
     if (!labels::apply(app.db, action, ch, k, &o, err, 512)) {
         MessageBoxW(app.wnd, err, L"Voice labels", MB_ICONWARNING);
+    } else if (splits && action == labels::kUnidentify) {
+        // Rows came and went: read the list again.
+        swprintf(app.message, 512, L"Un-identified %d clip%ls (split undone)%ls", o.changed, o.changed == 1 ? L"" : L"s",
+                 o.rebuilt ? L", learned voices rebuilt" : L"");
+        wave_clear(nullptr);
+        load(true);
     } else {
         // Bring the rows in memory up to date; drop the ones this view no longer shows.
         bool drop = (action == labels::kIdentify && (app.filter_mode == labels::kOpen || app.filter_mode == labels::kOpenScore)) ||
@@ -446,6 +754,63 @@ void act(labels::Action action, const wchar_t* forced = nullptr) {
     HeapFree(GetProcessHeap(), 0, ch);
     HeapFree(GetProcessHeap(), 0, own);
     HeapFree(GetProcessHeap(), 0, rows);
+}
+
+// The listener's describer gives new parts their voiceprints and guesses (this window holds no speaker model):
+// Listener.exe clip-prints, beside this exe. Returns its exit code, or -1 when it could not run.
+int describe_parts(const int64_t* parts, int n) {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    wchar_t* slash = wcsrchr(exe, L'\\');
+    if (!slash) return -1;
+    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - exe), L"Listener.exe");
+    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) return -1;
+    static wchar_t cmd[8192];
+    int at = swprintf(cmd, 8192, L"\"%ls\" clip-prints \"%ls\"", exe, app.db_path);
+    for (int i = 0; i < n && at < 8100; ++i) at += swprintf(cmd + at, 8192 - at, L" %lld", (long long)parts[i]);
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return -1;
+    HCURSOR was = SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_WAIT));
+    DWORD code = (DWORD)-1;
+    if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    SetCursor(was);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
+void do_split() {
+    if (selected_count() != 1 || !wave.s || wave.ncuts == 0 || wave.locked) return;
+    int i = next_selected(-1);
+    if (app.clips.rows[i].id != wave.clip_id) return;
+    keep_edited_text();
+    stop_playing();
+    int64_t parts[labels::kMaxCuts + 1];
+    int32_t np = 0;
+    labels::Outcome o;
+    wchar_t err[512];
+    if (!labels::split(app.db, wave.clip_id, wave.cuts, wave.ncuts, parts, &np, &o, err, 512)) {
+        MessageBoxW(app.wnd, err, L"Voice labels", MB_ICONWARNING);
+        return;
+    }
+    swprintf(app.message, 512, L"Fingerprinting %d parts\x2026", np);
+    show_status();
+    UpdateWindow(app.status);
+    int code = describe_parts(parts, np);
+    wave_clear(nullptr);
+    load(true);
+    int printed = 0;
+    for (int p = 0; p < np; ++p) {
+        int r = row_of(parts[p]);
+        if (r >= 0 && app.clips.rows[r].has_print) ++printed;
+    }
+    int at = swprintf(app.message, 512, L"Split into %d parts%ls; %d with a voiceprint", np, o.rebuilt ? L" (learned voices rebuilt)" : L"", printed);
+    if (code == -1) swprintf(app.message + at, 512 - at, L" (no Listener.exe beside this window to make them)");
+    else if (code != 0) swprintf(app.message + at, 512 - at, L" (Listener.exe clip-prints failed: exit %d)", code);
+    else if (printed < np) swprintf(app.message + at, 512 - at, L" (parts under 1 s get none)");
+    select_only(row_of(parts[0]));
+    show_status();
 }
 
 // --- selecting a time range ----------------------------------------------------------------------
@@ -543,16 +908,20 @@ void layout() {
     put(app.select, px(96));
     put(app.status, W - x - m > 0 ? W - x - m : 1);
 
-    int bottom = px(24) + g + px(72) + g + px(40) + m;
+    int wave_h = px(64);
+    int bottom = wave_h + g + px(24) + g + px(72) + g + px(40) + m;
     int list_top = y + h + g;
     MoveWindow(app.list, m, list_top, W - 2 * m, H - list_top - bottom - g, TRUE);
 
-    x = m;
     y = H - bottom;
+    MoveWindow(app.wave, m, y, W - 2 * m, wave_h, TRUE);
+    y += wave_h + g;
+    x = m;
     put(app.label_owner, px(80));
     MoveWindow(app.owner, x, y, px(180), px(220), TRUE); x += px(180) + g;
     put(app.play, px(56));
     put(app.stop, px(56));
+    put(app.split, px(64));
     x += g;
     put(app.save, px(64));
     put(app.identify, px(92));
@@ -593,6 +962,8 @@ void create_controls() {
     app.owner = make(WC_COMBOBOXW, L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP | WS_VSCROLL, IDC_OWNER);
     app.play = make(L"BUTTON", L"\x25B6 Play", BS_PUSHBUTTON | WS_TABSTOP, IDC_PLAY);
     app.stop = make(L"BUTTON", L"\x25A0 Stop", BS_PUSHBUTTON | WS_TABSTOP, IDC_STOP);
+    app.split = make(L"BUTTON", L"\x2702 Split", BS_PUSHBUTTON | WS_TABSTOP | WS_DISABLED, IDC_SPLIT);
+    app.wave = make(L"VoiceWave", L"", 0, IDC_WAVE, WS_EX_CLIENTEDGE);
     app.save = make(L"BUTTON", L"Save", BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
     app.identify = make(L"BUTTON", L"Identified \x2713", BS_PUSHBUTTON | WS_TABSTOP, IDC_IDENTIFY);
     app.notspeech = make(L"BUTTON", L"Not speech", BS_PUSHBUTTON | WS_TABSTOP, IDC_NOTSPEECH);
@@ -629,6 +1000,12 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == kTimerNewer && app.db) {
             int64_t n = labels::count_newer(app.db, app.clips.max_id);
             if (n != app.newer) { app.newer = n; show_status(); }
+        } else if (wp == kTimerPlayhead) {
+            if (wave.playing && wave.from + (GetTickCount64() - wave.started) / 1000.0 > wave.to + 0.1) {
+                wave.playing = false;
+                KillTimer(w, kTimerPlayhead);
+            }
+            wave_refresh();
         }
         return 0;
     case WM_APP_SELECTION:
@@ -675,8 +1052,15 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             load(true);
             break;
         case IDC_SELECT: select_range(); break;
-        case IDC_PLAY: if (selected_count() == 1) play_row(next_selected(-1)); break;
-        case IDC_STOP: PlaySoundW(nullptr, nullptr, 0); break;
+        case IDC_PLAY:
+            if (selected_count() == 1) {
+                int i = next_selected(-1);
+                if (wave.s && wave.clip_id == app.clips.rows[i].id) play_wave();
+                else play_row(i);   // reports why there is no sound
+            }
+            break;
+        case IDC_STOP: stop_playing(); break;
+        case IDC_SPLIT: do_split(); break;
         case IDC_SAVE: act(labels::kSave); break;
         case IDC_IDENTIFY: act(labels::kIdentify); break;
         case IDC_UNIDENTIFY: act(labels::kUnidentify); break;
@@ -689,7 +1073,7 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(w);
         return 0;
     case WM_DESTROY:
-        PlaySoundW(nullptr, nullptr, 0);
+        wave_clear(nullptr);
         PostQuitMessage(0);
         return 0;
     }
@@ -772,6 +1156,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
     wc.lpszClassName = L"VoiceLabeller";
     RegisterClassExW(&wc);
+    WNDCLASSEXW wv = {sizeof(wv)};
+    wv.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
+    wv.lpfnWndProc = wave_proc;
+    wv.hInstance = inst;
+    wv.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_IBEAM);
+    wv.lpszClassName = L"VoiceWave";
+    RegisterClassExW(&wv);
+    app.can_split = labels::has_splits(app.db);
     wchar_t title[MAX_PATH + 32];
     swprintf(title, MAX_PATH + 32, L"Voice labels \x2014 %ls", app.db_path);
     UINT dpi = GetDpiForSystem();

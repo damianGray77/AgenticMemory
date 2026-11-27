@@ -694,7 +694,8 @@ CREATE TABLE IF NOT EXISTS voice_clips (
   voiceprint     BLOB,                          -- float32[] unit vector; NULL under 1 s
   describer      TEXT    COLLATE NOCASE,        -- which describer made the voiceprint
   is_score_clip  INTEGER NOT NULL DEFAULT 0 CHECK (is_score_clip IN (0,1)),
-  owner          TEXT    COLLATE NOCASE,        -- whose voice, as labelled (free text: a name, or Other)
+  owner          TEXT    COLLATE NOCASE,        -- whose voice, as labelled: a name, or the reserved Other, Not speech
+                                                -- (no voice at all) or Split (cut into parts: voice_splits)
   corrected_text TEXT,                          -- the text as corrected; NULL = heard_text was right
   identified_at  TEXT,                          -- when marked identified; NULL = not yet
   identified_seq INTEGER,                       -- the order clips were identified in: a rebuild replays it exactly
@@ -746,6 +747,21 @@ CREATE TABLE IF NOT EXISTS voice_profiles (
   updated_at  TEXT    NOT NULL,
   UNIQUE (model, owner)
 );
+
+-- A clip with two voices in it, cut by hand in the labelling window: each part is
+-- a clip of its own in voice_clips (its own WAV beside the parent's, no
+-- percept_id, never a score clip; Listener.exe clip-prints gives it a voiceprint
+-- and the describers' guesses), linked here to the clip it was cut from, which
+-- is marked identified with the reserved owner 'Split' (never learned, never
+-- scored). Un-identifying the parent deletes its parts and undoes the split.
+CREATE TABLE IF NOT EXISTS voice_splits (
+  part_id    INTEGER PRIMARY KEY REFERENCES voice_clips(id) ON DELETE CASCADE,
+  parent_id  INTEGER NOT NULL REFERENCES voice_clips(id) ON DELETE CASCADE,
+  start_s    REAL    NOT NULL,                  -- where the part starts in the parent's audio
+  end_s      REAL    NOT NULL,
+  created_at TEXT    NOT NULL DEFAULT (now())
+);
+CREATE INDEX IF NOT EXISTS ix_voice_splits_parent ON voice_splits (parent_id);
 
 -- ---------------------------------------------------------------------------
 -- Addressee events: the continually-learning "was that said TO Claude?" detector

@@ -62,6 +62,23 @@ if (args.Length >= 1 && args[0].Equals("asr-test", StringComparison.OrdinalIgnor
     return;
 }
 
+// "Listener.exe clip-prints <database> <clip id> [...]" gives clips cut by hand in VoiceLabeller.exe (the parts of a
+// clip with two voices in it) the voiceprint and describer guesses a live clip gets (ClipStore.Describe): the window
+// holds no speaker model, so it runs this right after a split. Prints how many clips it described. It touches only
+// those clips, so it runs alongside the daemon.
+if (args.Length >= 3 && args[0].Equals("clip-prints", StringComparison.OrdinalIgnoreCase))
+{
+    using var printsDb = new SqliteConnection($"Data Source={args[1]}");
+    printsDb.Open();
+    using (var pragma = printsDb.CreateCommand()) { pragma.CommandText = "PRAGMA busy_timeout = 5000;"; pragma.ExecuteNonQuery(); }
+    var store = ClipStore.Open(printsDb, new object(), string.IsNullOrWhiteSpace(config.ClipFolder) ? Path.Combine(Root, "clips") : config.ClipFolder,
+        0, false, Console.Error.WriteLine);
+    if (store == null) { Environment.ExitCode = 2; return; }
+    using var printer = new SpeakerId(Path.Combine(Root, "models", config.SpeakerModel), Path.Combine(Root, "voices"), config.SpeakerThreshold, null);
+    Console.WriteLine(store.Describe(args.Skip(2).Select(long.Parse), printer));
+    return;
+}
+
 async Task AsrTest(int seconds)
 {
     // Five Claudes to catch, and four look-alikes that must stay themselves.
