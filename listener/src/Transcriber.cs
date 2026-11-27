@@ -37,8 +37,8 @@ public sealed class Transcriber
     // Lifting quiet speech: measured 20 ms at a time, raised toward this level (RMS) but by no more than MaxGain, and
     // the level heard falls to about a third in a second once it goes quiet.
     const int FrameSamples = SampleRate / 50;
-    const float TargetLevel = 0.1f;
-    const float MaxGain = 10;
+    public const float TargetLevel = 0.1f;
+    public const float MaxGain = 10;
     const float LevelFall = 0.98f;
 
     readonly Channel<float[]> _audio = Channel.CreateUnbounded<float[]>(new UnboundedChannelOptions { SingleReader = true });
@@ -106,6 +106,27 @@ public sealed class Transcriber
 
     // (EmailTodo's CleanUpAsync re-pass is not carried over: an always-on listener keeps no
     // recording to clean up, which is also why keepSpeech is false here.)
+
+    /// <summary>
+    /// Lifts quiet speech in place, one block of 16 kHz samples after another: the gain follows the level of the last
+    /// moment, dropping at once when it gets loud and rising over a second or two when it goes quiet, up to MaxGain.
+    /// Loud speech is left as it is. Start with level = <see cref="TargetLevel"/> and gain = 1, and pass the same two on.
+    /// </summary>
+    public static void LiftQuietSpeech(float[] block, ref float level, ref float gain)
+    {
+        for (var from = 0; from < block.Length; from += FrameSamples)
+        {
+            var frame = block.AsSpan(from, Math.Min(FrameSamples, block.Length - from));
+            var sum = 0f;
+            foreach (var sample in frame) sum += sample * sample;
+            // (The microphone's packets are 10 ms, so a frame can be shorter than FrameSamples.)
+            level = Math.Max(MathF.Sqrt(sum / frame.Length), level * MathF.Pow(LevelFall, frame.Length / (float)FrameSamples));
+            var next = Math.Clamp(TargetLevel / level, 1, MaxGain);
+            for (var i = 0; i < frame.Length; i++)
+                frame[i] = Math.Clamp(frame[i] * (gain + (next - gain) * i / frame.Length), -1, 1);
+            gain = next;
+        }
+    }
 
     async Task<float[]> RunAsync(string modelPath, string vadModelPath, string prompt, Action<string, float[]> onText, Action<string>? log,
         double stretchSeconds, double pauseSeconds, bool liftQuietSpeech, bool keepSpeech, double flushSeconds,
@@ -225,19 +246,7 @@ public sealed class Transcriber
         {
             // The gain follows the level of the last moment: it drops at once when it gets loud and rises over a second
             // or two when it goes quiet. Loud speech is left as it is.
-            if (liftQuietSpeech)
-                for (var from = 0; from < block.Length; from += FrameSamples)
-                {
-                    var frame = block.AsSpan(from, Math.Min(FrameSamples, block.Length - from));
-                    var sum = 0f;
-                    foreach (var sample in frame) sum += sample * sample;
-                    // (The microphone's packets are 10 ms, so a frame can be shorter than FrameSamples.)
-                    level = Math.Max(MathF.Sqrt(sum / frame.Length), level * MathF.Pow(LevelFall, frame.Length / (float)FrameSamples));
-                    var next = Math.Clamp(TargetLevel / level, 1, MaxGain);
-                    for (var i = 0; i < frame.Length; i++)
-                        frame[i] = Math.Clamp(frame[i] * (gain + (next - gain) * i / frame.Length), -1, 1);
-                    gain = next;
-                }
+            if (liftQuietSpeech) LiftQuietSpeech(block, ref level, ref gain);
             pending.AddRange(block);
             if (pending.Count - looked < SampleRate) continue;   // look again once there's another second
             var had = stretch.Count;

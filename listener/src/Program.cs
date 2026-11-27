@@ -62,6 +62,103 @@ if (args.Length >= 1 && args[0].Equals("asr-test", StringComparison.OrdinalIgnor
     return;
 }
 
+// "Listener.exe mic-test [seconds] [folder]" records one reading three ways at once, to hear what each step between
+// the mic and a saved clip does to it: 1-as-recorded-48k.wav (the mic as Windows gives it to any app, OBS included),
+// 2-listener-16k.wav (Windows' conversion to the 16 kHz the listener hears), and 3-lifted-16k.wav (that with the
+// quiet-speech lift, which is what clips are saved as). It then prints the levels: speech and the room between words
+// at the mic, and how far the lift raised each. The WAVs go to the folder given (default mic-test\<time> beside the
+// listener). Nothing is muted: the daemon keeps its own clip of the same reading, to compare in VoiceLabeller.
+if (args.Length >= 1 && args[0].Equals("mic-test", StringComparison.OrdinalIgnoreCase))
+{
+    await MicTest(args.Length > 1 && int.TryParse(args[1], out var micSeconds) ? micSeconds : 40,
+        args.Length > 2 ? args[2] : Path.Combine(Root, "mic-test", DateTime.Now.ToString("yyyyMMdd-HHmmss")));
+    return;
+}
+
+async Task MicTest(int seconds, string folder)
+{
+    const int FullRate = 48000;
+    const string passage =
+        "Six thick thistle sticks stood by the step. Please put the kettle on, and see whether the post has come yet. " +
+        "A soft voice can sound clear across a quiet room, or thin and hollow, as if it were coming down a pipe. " +
+        "Fifty fresh peaches, a brisk breeze, and the hiss of a sizzling pan.";
+    Console.WriteLine("Read this aloud at your usual distance and volume, with the room as it usually is:");
+    Console.WriteLine();
+    var line = new System.Text.StringBuilder("  ");
+    foreach (var word in passage.Split(' '))
+    {
+        if (line.Length + word.Length > 92) { Console.WriteLine(line.ToString()); line.Clear().Append("  "); }
+        line.Append(word).Append(' ');
+    }
+    Console.WriteLine(line.ToString());
+    Console.WriteLine();
+    var interactive = !Console.IsInputRedirected;
+    if (interactive) { Console.Write("Press Enter, then start reading. "); Console.ReadLine(); }
+    var full = new List<float>();
+    var heard = new List<float>();
+    // Both at once, from the same microphone (capture is shared), so the files hold the same moment.
+    using (var mic48 = await Microphone.StartAsync(config.Microphone, s => { lock (full) full.AddRange(s); }, FullRate))
+    using (var mic16 = await Microphone.StartAsync(config.Microphone, s => { lock (heard) heard.AddRange(s); }))
+    {
+        Console.WriteLine(interactive
+            ? $"RECORDING -- read now, and press Enter when you finish (it stops by itself after {seconds}s)."
+            : $"RECORDING for {seconds}s -- read now.");
+        var limit = Task.Delay(TimeSpan.FromSeconds(seconds));
+        await (interactive ? Task.WhenAny(Task.Run(Console.ReadLine), limit) : limit);
+    }
+    float[] recorded, raw;
+    lock (full) recorded = full.ToArray();
+    lock (heard) raw = heard.ToArray();
+    // The lift as the live transcriber applies it: in the microphone's 10 ms packets, carrying its level and gain on.
+    var lifted = (float[])raw.Clone();
+    float level = Transcriber.TargetLevel, gain = 1;
+    const int Packet = Transcriber.SampleRate / 100;
+    for (var from = 0; from < lifted.Length; from += Packet)
+    {
+        var block = lifted[from..Math.Min(from + Packet, lifted.Length)];
+        Transcriber.LiftQuietSpeech(block, ref level, ref gain);
+        block.CopyTo(lifted, from);
+    }
+    Directory.CreateDirectory(folder);
+    ClipStore.WriteWav(Path.Combine(folder, "1-as-recorded-48k.wav"), recorded, FullRate);
+    ClipStore.WriteWav(Path.Combine(folder, "2-listener-16k.wav"), raw);
+    ClipStore.WriteWav(Path.Combine(folder, "3-lifted-16k.wav"), lifted);
+
+    // Levels, 20 ms at a time: speech is the loudest tenth of the moments, the room the quietest tenth.
+    const int Frame = Transcriber.SampleRate / 50;
+    var frames = new List<(double Raw, double Lifted)>();
+    for (var at = 0; at + Frame <= raw.Length; at += Frame)
+    {
+        double a = 0, b = 0;
+        for (var i = at; i < at + Frame; i++) { a += raw[i] * raw[i]; b += lifted[i] * lifted[i]; }
+        frames.Add((Math.Sqrt(a / Frame), Math.Sqrt(b / Frame)));
+    }
+    if (frames.Count < 50) { Console.WriteLine("Too short to measure (under a second)."); return; }
+    var byLevel = frames.OrderBy(f => f.Raw).ToList();
+    static double Db(double x) => 20 * Math.Log10(Math.Max(x, 1e-6));
+    double Median(IEnumerable<double> xs) { var s = xs.OrderBy(x => x).ToList(); return s[s.Count / 2]; }
+    var tenth = byLevel.Count / 10;
+    var room = byLevel.Take(tenth).ToList();
+    var speech = byLevel.Skip(byLevel.Count - tenth).ToList();
+    var peak = raw.Max(MathF.Abs);
+    var clipped = lifted.Count(s => MathF.Abs(s) >= 0.999f) - raw.Count(s => MathF.Abs(s) >= 0.999f);
+    var atMax = frames.Count(f => f.Raw > 1e-6 && f.Lifted / f.Raw >= Transcriber.MaxGain * 0.95);
+    Console.WriteLine();
+    Console.WriteLine($"Recorded {raw.Length / (double)Transcriber.SampleRate:0.0}s. Levels in dB below full scale (0 = the loudest a WAV holds):");
+    Console.WriteLine($"  peak at the mic              {Db(peak),6:0.0} dB");
+    Console.WriteLine($"  speech at the mic            {Db(Median(speech.Select(f => f.Raw))),6:0.0} dB   (loudest tenth of the moments)");
+    Console.WriteLine($"  room between words           {Db(Median(room.Select(f => f.Raw))),6:0.0} dB   (quietest tenth)");
+    Console.WriteLine($"  speech after the lift        {Db(Median(speech.Select(f => f.Lifted))),6:0.0} dB");
+    Console.WriteLine($"  room after the lift          {Db(Median(room.Select(f => f.Lifted))),6:0.0} dB");
+    Console.WriteLine($"  lift at full {Transcriber.MaxGain:0}x for          {100.0 * atMax / frames.Count,5:0}%    of the time");
+    Console.WriteLine($"  samples the lift cut off     {clipped,6}");
+    Console.WriteLine();
+    Console.WriteLine($"Files in {folder}:");
+    Console.WriteLine("  1-as-recorded-48k.wav  the mic as Windows gives it to any app (what OBS starts from)");
+    Console.WriteLine("  2-listener-16k.wav     the same, converted to 16 kHz as the listener hears it");
+    Console.WriteLine("  3-lifted-16k.wav       that with the quiet-speech lift: what clips are saved as");
+}
+
 // "Listener.exe clip-prints <database> <clip id> [...]" gives clips cut by hand in VoiceLabeller.exe (the parts of a
 // clip with two voices in it) the voiceprint and describer guesses a live clip gets (ClipStore.Describe): the window
 // holds no speaker model, so it runs this right after a split. Prints how many clips it described. It touches only

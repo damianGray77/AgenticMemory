@@ -3,7 +3,8 @@ using System.Runtime.InteropServices;
 namespace Listener;
 
 /// <summary>
-/// Records from a microphone through WASAPI, as 16 kHz mono samples: Windows converts from whatever the mic records.
+/// Records from a microphone through WASAPI, as mono samples (16 kHz unless asked otherwise): Windows converts from
+/// whatever the mic records.
 /// Each packet goes to the callback as it's captured, on the microphone's own thread, and nothing is kept.
 /// </summary>
 public sealed class Microphone : IDisposable
@@ -13,9 +14,9 @@ public sealed class Microphone : IDisposable
     readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly Thread _thread;
 
-    Microphone(string deviceId, Action<float[]> onAudio)
+    Microphone(string deviceId, Action<float[]> onAudio, int rate)
     {
-        _thread = new Thread(() => Capture(deviceId, onAudio)) { IsBackground = true, Name = "Microphone" };
+        _thread = new Thread(() => Capture(deviceId, onAudio, rate)) { IsBackground = true, Name = "Microphone" };
         _thread.Start();
     }
 
@@ -25,9 +26,10 @@ public sealed class Microphone : IDisposable
     /// </summary>
     /// <param name="deviceId">The microphone's ID from <see cref="List"/>, or empty for the one Windows sound settings call "Default Device".</param>
     /// <param name="onAudio">Each packet of samples (about 10 ms) as it's captured, called on the microphone's thread.</param>
-    public static async Task<Microphone> StartAsync(string deviceId, Action<float[]> onAudio)
+    /// <param name="rate">Samples per second (the transcriber's 16 kHz, unless a test wants the mic as it records).</param>
+    public static async Task<Microphone> StartAsync(string deviceId, Action<float[]> onAudio, int rate = Transcriber.SampleRate)
     {
-        var microphone = new Microphone(deviceId, onAudio);
+        var microphone = new Microphone(deviceId, onAudio, rate);
         await microphone._started.Task;
         return microphone;
     }
@@ -71,7 +73,7 @@ public sealed class Microphone : IDisposable
         _stop.Dispose();
     }
 
-    void Capture(string deviceId, Action<float[]> onAudio)
+    void Capture(string deviceId, Action<float[]> onAudio, int rate)
     {
         object? enumerator = null;
         IMMDevice? device = null;
@@ -91,12 +93,12 @@ public sealed class Microphone : IDisposable
             {
                 FormatTag = FloatFormat,
                 Channels = 1,
-                SamplesPerSecond = Transcriber.SampleRate,
-                AverageBytesPerSecond = Transcriber.SampleRate * sizeof(float),
+                SamplesPerSecond = rate,
+                AverageBytesPerSecond = rate * sizeof(float),
                 BlockAlign = sizeof(float),
                 BitsPerSample = 8 * sizeof(float),
             };
-            // Shared with other apps (a call can use the mic too), woken for each packet, and converted to 16 kHz mono by Windows.
+            // Shared with other apps (a call can use the mic too), woken for each packet, and converted to mono at `rate` by Windows.
             client.Initialize(Shared, EventCallback | AutoConvertPcm | DefaultQualityRateConversion, BufferDuration, 0, ref format, IntPtr.Zero);
             client.SetEventHandle(packetReady.SafeWaitHandle.DangerousGetHandle());
             iid = typeof(IAudioCaptureClient).GUID;

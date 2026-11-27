@@ -281,14 +281,14 @@ public sealed class ClipStore
         return bytes;
     }
 
-    /// <summary>16 kHz mono 16-bit PCM, the canonical 44-byte header.</summary>
-    public static void WriteWav(string path, float[] samples)
+    /// <summary>Mono 16-bit PCM (16 kHz unless told otherwise), the canonical 44-byte header.</summary>
+    public static void WriteWav(string path, float[] samples, int rate = Transcriber.SampleRate)
     {
         using var w = new BinaryWriter(File.Create(path));
         var data = samples.Length * 2;
         w.Write("RIFF"u8); w.Write(36 + data); w.Write("WAVE"u8);
         w.Write("fmt "u8); w.Write(16); w.Write((short)1); w.Write((short)1);
-        w.Write(Transcriber.SampleRate); w.Write(Transcriber.SampleRate * 2); w.Write((short)2); w.Write((short)16);
+        w.Write(rate); w.Write(rate * 2); w.Write((short)2); w.Write((short)16);
         w.Write("data"u8); w.Write(data);
         var pcm = new byte[data];
         for (var i = 0; i < samples.Length; i++)

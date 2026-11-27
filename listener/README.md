@@ -118,6 +118,11 @@ and voice enrollment (step 4) are always manual.
   passage's five Claudes came through, how many turned up where none was said, and whether the
   look-alikes (Pink Floyd, clouds, Clyde, clawed) stayed themselves. Run it after any mic, gain or
   room change, and before switching `HotwordsEnabled` or `DenoiseSpeech` on.
+- `Listener.exe mic-test [seconds] [folder]` records one reading three ways at once, to hear what
+  each step between the mic and a saved clip does: `1-as-recorded-48k.wav` (the mic as any app
+  gets it), `2-listener-16k.wav` (converted to the 16 kHz the listener hears) and `3-lifted-16k.wav`
+  (with the quiet-speech lift, as clips are saved). It prints the speech and room levels before and
+  after the lift. Nothing is muted, so the daemon keeps its own clip of the reading to compare.
 
 ## Voice identification: clips and the labelling window
 
