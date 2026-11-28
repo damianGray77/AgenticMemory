@@ -20,6 +20,7 @@ const wchar_t kLiveModel[] = L"live";
 const wchar_t kOther[] = L"Other";
 const wchar_t kNotSpeech[] = L"Not speech";
 const wchar_t kSplit[] = L"Split";
+const wchar_t kUnclear[] = L"Unclear";
 
 namespace {
 
@@ -97,7 +98,7 @@ int32_t find_voice(const Profiles* p, const wchar_t* owner) {
 bool learn_one(Profiles* p, const wchar_t* owner, const void* blob, int bytes) {
     if (!owner || !owner[0] || !blob || bytes <= 0 || bytes % 4) return false;
     // Not a voice, or not one voice: no profile, and not a miss for any voice.
-    if (same_name(owner, kNotSpeech) || same_name(owner, kSplit)) return false;
+    if (same_name(owner, kNotSpeech) || same_name(owner, kSplit) || same_name(owner, kUnclear)) return false;
     int32_t dim = bytes / 4;
     if (dim > kMaxDim) return false;
     if (p->dim == 0) p->dim = dim;
@@ -452,7 +453,8 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
 
     at = swprintf(sql, 4096,
                   L"SELECT c.id, c.heard_at, c.duration_s, c.is_score_clip, c.identified_at IS NOT NULL, "
-                  L"c.voiceprint IS NOT NULL, c.wav_path, c.heard_text, c.corrected_text, c.owner");
+                  L"c.voiceprint IS NOT NULL, c.wav_path, c.heard_text, c.corrected_text, c.owner, %ls",
+                  has_unclear_text(db) ? L"EXISTS (SELECT 1 FROM voice_unclear_text u WHERE u.clip_id = c.id)" : L"0");
     for (int m = 0; m < out->models; ++m) at += swprintf(sql + at, 4096 - at, L", g%d.guess, g%d.score", m, m);
     at += swprintf(sql + at, 4096 - at, L" FROM voice_clips c");
     for (int m = 0; m < out->models; ++m)
@@ -475,7 +477,7 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
         r.score_clip = (uint8_t)sqlite3_column_int(st.s, 3);
         r.identified = (uint8_t)sqlite3_column_int(st.s, 4);
         r.has_print = (uint8_t)sqlite3_column_int(st.s, 5);
-        r.pad = 0;
+        r.words_unclear = (uint8_t)sqlite3_column_int(st.s, 10);
         r.path = st.null(6) ? -1 : intern(out, st.col_text(6));
         r.heard_text = intern(out, st.col_text(7));
         r.corrected = st.null(8) ? -1 : intern(out, st.col_text(8));
@@ -485,7 +487,7 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
             r.score[m] = 0;
         }
         for (int m = 0; m < out->models; ++m) {
-            int col = 10 + m * 2;
+            int col = 11 + m * 2;
             if (st.null(col)) continue;
             r.guess[m] = intern(out, st.col_text(col));
             r.score[m] = st.null(col + 1) ? 0.0f : (float)sqlite3_column_double(st.s, col + 1);
@@ -589,6 +591,12 @@ bool rebuild(sqlite3* db, wchar_t* err, int errn) {
 bool has_splits(sqlite3* db) {
     Stmt st;
     return st.prepare(db, L"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_splits'") &&
+           st.step() == SQLITE_ROW && sqlite3_column_int(st.s, 0) == 1;
+}
+
+bool has_unclear_text(sqlite3* db) {
+    Stmt st;
+    return st.prepare(db, L"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_unclear_text'") &&
            st.step() == SQLITE_ROW && sqlite3_column_int(st.s, 0) == 1;
 }
 
@@ -735,7 +743,7 @@ bool split(sqlite3* db, int64_t clip_id, const double* cuts, int32_t ncuts, int6
         ok = upd.step() == SQLITE_DONE;
     }
     // A clip that had taught a voice no longer does: rebuild without it.
-    bool unlearn = was && owner[0] && !same_name(owner, kNotSpeech);
+    bool unlearn = was && owner[0] && !same_name(owner, kNotSpeech) && !same_name(owner, kUnclear);
     if (ok && unlearn) {
         ok = rebuild_in(db, scratch_profiles());
         out->rebuilt = 1;
@@ -778,7 +786,13 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
     now_text(now);
 
     Stmt get, upd;
-    ok = ok && get.prepare(db, L"SELECT identified_at IS NOT NULL, owner, voiceprint FROM voice_clips WHERE id = ?1");
+    ok = ok && get.prepare(db, L"SELECT identified_at IS NOT NULL, owner, voiceprint, coalesce(corrected_text, heard_text) FROM voice_clips WHERE id = ?1");
+    // The "words unclear" mark (older schemas have no table for it: nothing to mark there).
+    bool unclear_table = has_unclear_text(db);
+    Stmt mark, unmark;
+    ok = ok && (!unclear_table ||
+                (mark.prepare(db, L"INSERT INTO voice_unclear_text (clip_id, marked_at) VALUES (?1, ?2) ON CONFLICT (clip_id) DO NOTHING") &&
+                 unmark.prepare(db, L"DELETE FROM voice_unclear_text WHERE clip_id = ?1")));
     const wchar_t* sql =
         action == kSave
             ? L"UPDATE voice_clips SET owner = coalesce(?2, owner), corrected_text = CASE WHEN ?3 IS NULL THEN corrected_text "
@@ -841,6 +855,7 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
                 ++out->learned;
         }
         if (was && (action == kUnidentify || !same_name(final_owner, old_owner))) need_rebuild = true;
+        bool text_changes = ch[i].text && !get.null(3) && wcscmp(ch[i].text, get.col_text(3)) != 0;
         upd.reset();
         upd.i64(1, ch[i].id);
         if (action != kUnidentify) {
@@ -851,6 +866,18 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
         if (upd.step() != SQLITE_DONE) {
             ok = false;
             break;
+        }
+        if (unclear_table) {
+            Stmt& m = action != kUnidentify && ch[i].words_unclear ? mark : unmark;
+            if (&m == &mark || action == kUnidentify || text_changes) {
+                m.reset();
+                m.i64(1, ch[i].id);
+                if (&m == &mark) m.text(2, now);
+                if (m.step() != SQLITE_DONE) {
+                    ok = false;
+                    break;
+                }
+            }
         }
         ++out->changed;
     }
@@ -897,33 +924,28 @@ int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max) {
     if (window > 100000) window = 100000;
     int32_t n = 0;
     Stmt st;
+    // Right: the guess is the label, or both are "not a known voice" (Other / Not speech, either way round).
     if (!st.prepare(db,
-            L"SELECT g.guess IS NULL, g.guess = c.owner COLLATE NOCASE FROM "
-            L"(SELECT id, owner, heard_at FROM voice_clips WHERE is_score_clip = 1 AND identified_at IS NOT NULL "
-            L"AND owner IS NOT NULL AND owner <> '' AND owner <> ?3 COLLATE NOCASE AND owner <> ?4 COLLATE NOCASE "
-            L"ORDER BY heard_at DESC, id DESC LIMIT ?1) c "
-            L"LEFT JOIN voice_guesses g ON g.clip_id = c.id AND g.model = ?2 ORDER BY c.heard_at DESC, c.id DESC"))
+            L"SELECT g.guess = c.owner OR (lower(g.guess) IN (lower(?3), lower(?4)) AND lower(c.owner) IN (lower(?3), lower(?4))) "
+            L"FROM voice_clips c JOIN voice_guesses g ON g.clip_id = c.id AND g.model = ?2 "
+            L"WHERE c.identified_at IS NOT NULL AND g.guessed_at < c.identified_at AND c.owner IS NOT NULL AND c.owner <> '' "
+            L"AND c.owner NOT IN (?5, ?6) ORDER BY c.heard_at DESC, c.id DESC LIMIT ?1"))
         return 0;
     for (int32_t i = 0; i < no && n < max; ++i) {
         st.reset();
         st.i64(1, window);
         st.text(2, order[i]);
-        st.text(3, kNotSpeech);
-        st.text(4, kSplit);
-        int32_t k = 0, abstained = 0, clips = 0;
-        while (st.step() == SQLITE_ROW) {
-            ++clips;
-            if (sqlite3_column_int(st.s, 0)) {
-                ++abstained;
-                continue;
-            }
-            outcomes[k++] = (uint8_t)(sqlite3_column_int(st.s, 1) != 0);
-        }
+        st.text(3, kOther);
+        st.text(4, kNotSpeech);
+        st.text(5, kSplit);
+        st.text(6, kUnclear);
+        int32_t k = 0;
+        while (st.step() == SQLITE_ROW && k < window) outcomes[k++] = (uint8_t)(sqlite3_column_int(st.s, 0) != 0);
         Rating& r = out[n++];
         copy_name(r.model, order[i]);
         vid_trust_rate(outcomes, k, window, &r.trust);
-        r.window_clips = clips;
-        r.abstained = abstained;
+        r.window_clips = k;
+        r.abstained = 0;
     }
     return n;
 }

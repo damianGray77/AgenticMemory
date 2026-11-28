@@ -2,8 +2,8 @@ namespace Listener;
 
 /// <summary>
 /// The trained candidate (wespeaker-trained): one softmax layer over the voiceprint, trained on every identified clip.
-/// Each owner with at least <see cref="MinClips"/> voiceprinted clips is a class, Not speech and Other included; Split
-/// never is. Every class is weighted equally, so the most-labelled voice does not drown the rest. It learns which
+/// Each owner with at least <see cref="MinClips"/> voiceprinted clips is a class, Not speech and Other included; Split and
+/// Unclear never are. Every class is weighted equally, so the most-labelled voice does not drown the rest. It learns which
 /// parts of the voiceprint tell these voices apart in this room, where the running averages weigh every part the same.
 /// On the labels of 2026-11-28 (each voice's later half guessed from its earlier half) it got 84% of voice clips right
 /// against 72% for the averages, and with Not speech as a class it named 33% of noise clips instead of nearly all.

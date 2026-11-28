@@ -82,6 +82,19 @@ and voice enrollment (step 4) are always manual.
 - `SpeakerThreshold` 0.72 is the match bar; `SpeakerStick*` keeps a far-field monologue from
   flip-flopping between named and `other`; `SpeakerSplit*` cuts a stretch where the voice changes
   mid-stretch.
+- `SpeakerDecider` says who names the voices in `percepts.speaker`: `"enrolled"` (the fingerprints
+  in `voices\`), `"trained"` (the trained candidate, below), or `"auto"` (the default): the trained
+  candidate once its trust rating clearly beats the fingerprints' on the same labelled clips (its
+  lower bound above their share, over at least 30 of the newest 200 clips both guessed before you
+  labelled them), and the fingerprints again if they clearly beat it. The log says each time it
+  changes hands. Claude's own voice is always the fingerprints' call. A trained guess under
+  `SpeakerTrainedBar` (0.70) is tagged `other`. The trained candidate's tags are its classes in
+  lower case: a name, `other`, or `not speech` (kept as a percept, never answered, no salience).
+  Only your own voice wakes the responder (with `ResponderRequireKnown`); every other name is
+  treated as `other` is. When the trained candidate is only unsure (under the bar), the
+  fingerprints' call stands for that gate: the tag says `other`, but your speech is still answered
+  if the fingerprints say it is you (at 0.70 the trained candidate names you on about a third of
+  your clips, and is almost never wrong when it does).
 - The self-hearing protections (it leaves the mic open while speaking, for barge-in) are not
   settings: while its TTS plays plus a 4 s echo tail (counted from when the speech was heard, not
   from when its transcription finished), anything scoring close to its own voiceprint is tagged
@@ -142,13 +155,16 @@ anyone labels it, a guess from each candidate in `voice_guesses`:
   and then guesses every open clip that has no trained guess yet. Tested on the first labels (each
   voice's later clips guessed from its earlier ones), it got 84% right against 72% for the averages,
   and named 33% of noise clips as a person where every other candidate named nearly all of them;
-- `live` -- what `percepts.speaker` actually got. That tag is unchanged by any of this.
+- `live` -- what `percepts.speaker` actually got: the enrolled match, or the trained candidate's
+  once it is trusted (`SpeakerDecider`), after the self/echo/stick rules.
 
-Clips under 1 s are kept but get no voiceprint and no guess. A random share of clips
-(`ClipScoreShare`, 1 in 10) are *score clips*: once identified, they rate each candidate (share
-right over the last 200, with a 95% lower bound). The averaging, the decision rule and the rating
-live in `voiceid\` (C++, plain C interface): `voiceid.dll` for the listener, statically linked into
-the window.
+Clips under 1 s are kept but get no voiceprint and no guess. Each candidate's trust rating is the
+share right over the newest 200 labelled clips it guessed before they were labelled (every guess is
+made before its label, so each is an honest test), with a 95% lower bound. `Other` and `Not
+speech` count as one answer, "not a known voice"; `Split` and `Unclear` clips are not counted. A
+random share of clips (`ClipScoreShare`, 1 in 10) are *score clips*, listed on their own in the
+window. The averaging, the decision rule and the rating live in `voiceid\` (C++, plain C
+interface): `voiceid.dll` for the listener, statically linked into the window.
 
 Unlabelled clips and their files expire with `RetentionDays`. Identified clips keep their audio
 unless `ClipDeleteLabelledAudio` is true, which deletes the WAV once learned and keeps the
@@ -159,7 +175,12 @@ guess and score, and the text. Nothing plays until you press **Play** (or `Ctrl+
 box offers the names already used and is prefilled from the label or the enrolled guess. Correct the
 text if speech-to-text got it wrong, then **Identified** (`Ctrl+Enter`); **Save** (`Ctrl+S`) keeps
 the change but leaves the clip open. **Not speech** (`Ctrl+N`) marks clips with no voice in them
-(music, TV, noise) as done: they are never learned and never count in the ratings. Select a run (shift/ctrl-click, or From/To times such as
+(music, TV, noise) as done: they teach the trained candidate what noise sounds like, and the
+averages nothing. **Unclear** (`Ctrl+U`) marks speech whose voice you cannot tell (too muddy, too far) as
+done: it teaches nothing and is never rated, so muddy speech does not teach that voices are noise.
+**Words unclear** (`Ctrl+W`) identifies the voice in the owner box but marks the words as not known
+(`voice_unclear_text`): the clip teaches the voice candidates, and its text is never taken as
+checked. Changing its text, or un-identifying it, takes the mark off. Select a run (shift/ctrl-click, or From/To times such as
 `21:10`) to identify several at once; with the owner box empty, each takes its own prefill. The
 *Identified* view lets you relabel or un-identify, and the averages are rebuilt exactly from the
 stored voiceprints. The ratings line at the bottom shows each candidate's trust and count.

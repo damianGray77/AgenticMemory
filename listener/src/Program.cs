@@ -493,6 +493,7 @@ if (config.ClipsEnabled)
             config.ClipScoreShare, config.ClipDeleteLabelledAudio, Log);
     }
     catch (Exception ex) { Log($"Clip store unavailable: {ex.Message}"); }
+clipStore?.ConfigureDecider(config.SpeakerDecider, config.SpeakerTrainedBar);
 clipStore?.StartTraining(CancellationToken.None);
 
 void Prune()
@@ -620,6 +621,18 @@ void Heard(string text, float[] speech)
     // The enrolled fingerprints' own call, before the self-bias, echo and continuity rules below adjust it: the
     // "wespeaker-enrolled" candidate's guess for the clip store. (Recording it changes nothing here.)
     (string Name, float Score)? enrolledGuess = speaker != null ? (speaker, score) : null;
+    // The self-bias below weighs Claude's fingerprint against the winner's: the enrolled cosine, whoever names the voice.
+    var enrolledScore = score;
+    // Once trusted (SpeakerDecider), the trained candidate names every voice but Claude's own, which only the enrolled
+    // fingerprint knows: a person, "not speech", or "other" when it is unsure (SpeakerTrainedBar).
+    var trainedNamed = false;
+    var trainedUnsure = false;   // its guess was under the bar: tagged "other", but it has not said this is anyone else
+    if (print != null && speaker != "claude" && clipStore?.TrainedDecides == true && clipStore.TrainedTag(print) is { } tag)
+    {
+        (speaker, score) = tag;
+        trainedNamed = true;
+        trainedUnsure = score < config.SpeakerTrainedBar;
+    }
     // Self-bias: while Claude's own TTS plays (and a breath after, for the echo tail), the mic is
     // mostly hearing Claude -- and its voice through cheap laptop speakers cross-matches humans
     // (measured: self-heard speech scored {{USER_NAME_LOWER}} 0.75 vs claude 0.73). No fingerprint can beat
@@ -638,7 +651,7 @@ void Heard(string text, float[] speech)
     if (!echo && selfTalk && speaker is not (null or "claude") && print != null && speakerId != null)
     {
         var self = speakerId.ScoreFor("claude", print);
-        if (self >= score - 0.08f && self >= 0.55f) { speaker = "claude"; score = self; selfBias = true; }
+        if (self >= enrolledScore - 0.08f && self >= 0.55f) { speaker = "claude"; score = self; selfBias = true; }
     }
     // Voice continuity: enrollment judges each fragment in isolation, and far-field fragments
     // straddle the bar at random (a monologue read as {{USER_NAME_LOWER}}/other/{{USER_NAME_LOWER}}). A fragment that missed
@@ -647,7 +660,7 @@ void Heard(string text, float[] speech)
     // upgrades "other" to a known name; a genuinely new voice won't match the last print anyway.
     var stuck = false;
     if (config.SpeakerStickEnabled && speaker == "other" && print != null
-        && lastPrint != null && lastVoice is not (null or "other")
+        && lastPrint != null && lastVoice is not (null or "other" or "not speech")
         // The speaker<->mic cross-match cuts both ways, so continuity follows the speaking window:
         // while the TTS plays (or just did), a near-bar fragment is most likely a garbled echo --
         // chain claude onto claude, never hand an echo to a person. Once the window closes there are
@@ -660,7 +673,7 @@ void Heard(string text, float[] speech)
         speaker = lastVoice;
         stuck = true;
     }
-    if (print != null && speaker != null)
+    if (print != null && speaker is not (null or "not speech"))
     {
         lastPrint = print;   // chain on the newest print, so slow drift (mic distance) is followed
         lastVoice = speaker;
@@ -682,10 +695,12 @@ void Heard(string text, float[] speech)
     }
     lastHeardAt = DateTime.Now;   // any voice, Claude's own included: the room is not quiet
     if (speaker == "{{USER_NAME_LOWER}}") lastOwnerAt = DateTime.Now;
-    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : "")}]" : "")}");
+    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : trainedNamed ? " trained" : "")}]" : "")}");
     // Claude's own voice, heard through the open mic while it speaks: an honest percept (what was
     // said aloud is part of the record), but never an addressee judgment and never answered.
     if (speaker == "claude") return;
+    // No voice in it (music, TV, noise the speech model turned into words): kept, but nobody's, and nothing to answer.
+    if (speaker == "not speech") return;
     // The day-mind's attention gate: every non-self percept adds its salience to the pot
     // (novelty, voice change, re-engagement after quiet); when the pot boils over, Notice fires.
     if (salience != null)
@@ -695,12 +710,16 @@ void Heard(string text, float[] speech)
         catch (Exception ex) { Log($"Salience embedding failed: {ex.Message}"); }
         Notice(salience.AddSpeech(emb, speaker, perceptId));
     }
-    // An unknown voice (a video, an audiobook) never wakes the responder -- until someone is
-    // enrolled, every voice is allowed so the responder works out of the box.
-    if (speaker == "other" && config.ResponderRequireKnown && speakerId?.Profiles > 0)
+    // Only {{USER_NAME}}'s voice wakes the responder: an unknown one (a video, an audiobook) never does, and nor does
+    // anyone else the trained candidate has learned to name -- until someone is enrolled, every voice is allowed so
+    // the responder works out of the box. (Unnamed speech, under 1 s, is still judged.) When the trained candidate was
+    // only unsure (under its bar, measured to name {{USER_NAME}} on just 37% of his clips at 0.70), the enrolled
+    // fingerprint's call stands for this gate, as it did before: the tag stays "other", the answer is not lost.
+    var ownerByFingerprint = trainedUnsure && !stuck && enrolledGuess?.Name == "{{USER_NAME_LOWER}}";
+    if (speaker is not (null or "{{USER_NAME_LOWER}}") && !ownerByFingerprint && config.ResponderRequireKnown && speakerId?.Profiles > 0)
     {
         if (responder != null && Responder.MentionsClaude(text))
-            Log("Wake word from an unenrolled voice; ignored.");
+            Log($"Wake word from a voice that is not {{USER_NAME}}'s [{speaker}]; ignored.");
         if (addressee != null)
         {
             addressee.OtherHeard();
@@ -835,8 +854,10 @@ const string NoticerInstructions =
     "You are the noticing half of a two-speed mind: a quiet observer over an ambient listener's percept log. " +
     "Each message you receive is a window of timestamped percepts: transcribed speech (expect Whisper " +
     "transcription noise) and sound-scene labels from the room. Speakers: [{{USER_NAME_LOWER}}] is {{USER_NAME}} (whose machine " +
-    "this is) speaking aloud; [claude] is the voice channel's own spoken replies; [other] is an unenrolled " +
-    "voice -- a call, a video, a visitor. Write ONE quiet observation about the window: one or two sentences " +
+    "this is) speaking aloud; [claude] is the voice channel's own spoken replies; any other name in brackets is " +
+    "a voice the listener has learned from his labels (someone in the house, a game, a show); [other] is a voice " +
+    "it does not know or is unsure of -- a call, a video, a visitor; [not speech] is music, TV or noise the speech " +
+    "model still turned into words (weigh it as noise). Write ONE quiet observation about the window: one or two sentences " +
     "of plain prose registering what happened or what changed. Never interpret motives, never advise, never " +
     "address anyone, never quote long passages. If nothing in the window is genuinely worth a line, reply " +
     "with a single hyphen: -. Never use tools. Reply only with the observation (or the hyphen), nothing else. " +
@@ -1392,6 +1413,14 @@ sealed class Config
     /// <summary>Cosine to the last named fragment at or above which the name is inherited. Above
     /// SpeakerSplitThreshold on purpose: inheriting a name should be harder than cutting a stretch.</summary>
     public float SpeakerStickThreshold { get; set; } = 0.70f;
+    /// <summary>Who names the voices in percepts.speaker: "enrolled" (the voices\*.json fingerprints at SpeakerThreshold),
+    /// "trained" (the trained candidate, ClipStore/VoiceHead.cs, learned from the labelling window), or "auto": the
+    /// trained candidate once its trust rating beats the enrolled fingerprints' on the same labelled clips, and the
+    /// fingerprints again if it falls behind. Claude's own voice is always the enrolled fingerprint's call.</summary>
+    public string SpeakerDecider { get; set; } = "auto";
+    /// <summary>The trained candidate's probability below which its guess is not trusted and the voice is "other".
+    /// Measured on the first 280 clips it guessed before they were labelled: 96% right at 0.7 and over, 65% below.</summary>
+    public float SpeakerTrainedBar { get; set; } = 0.70f;
     /// <summary>Kokoro v1.0 speaker id (the full 54-voice map prints in the harness/model log).
     /// Favorites: 3 af_heart, 10 af_sky, 16 am_michael, 24 bm_daniel, 25 bm_fable.</summary>
     public int TtsVoice { get; set; } = 3;

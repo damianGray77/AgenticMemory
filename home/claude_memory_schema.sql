@@ -654,7 +654,10 @@ CREATE TABLE IF NOT EXISTS percepts (
   content    TEXT    NOT NULL,                  -- transcribed text (or sound/scene labels later)
   source     TEXT    COLLATE NOCASE DEFAULT 'listener',
   created_at TEXT    NOT NULL DEFAULT (now()),
-  speaker    TEXT    COLLATE NOCASE             -- enrolled name (WeSpeaker match), 'other', or NULL (not computed)
+  speaker    TEXT    COLLATE NOCASE             -- whose voice, lower case: a name ('claude' = Claude's own voice), 'other'
+                                                -- (an unknown or unsure voice), 'not speech' (no voice: music, TV, noise),
+                                                -- or NULL (under 1 s: not computed). Decided by the enrolled prints or the
+                                                -- trained candidate, whichever is trusted (listener.json SpeakerDecider)
 );
 CREATE INDEX IF NOT EXISTS ix_percepts_heard ON percepts (heard_at);
 CREATE INDEX IF NOT EXISTS ix_percepts_kind  ON percepts (kind, heard_at);
@@ -680,8 +683,9 @@ CREATE TRIGGER IF NOT EXISTS percepts_fts_au AFTER UPDATE OF content ON percepts
 -- labelled clips are kept. Unlabelled clips (and their files) are pruned with
 -- the percepts; labelled ones keep their audio unless ClipDeleteLabelledAudio.
 -- is_score_clip: a random share (ClipScoreShare, provisionally 1 in 10) picked
--- at capture; every label trains, only score clips count toward a trust rating,
--- so the clips chosen for labelling cannot skew it.
+-- at capture, offered as its own list in the labelling window. Every label
+-- trains; a candidate's trust rating counts every labelled clip it guessed
+-- before the label existed (each such guess is an honest test).
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS voice_clips (
@@ -695,7 +699,8 @@ CREATE TABLE IF NOT EXISTS voice_clips (
   describer      TEXT    COLLATE NOCASE,        -- which describer made the voiceprint
   is_score_clip  INTEGER NOT NULL DEFAULT 0 CHECK (is_score_clip IN (0,1)),
   owner          TEXT    COLLATE NOCASE,        -- whose voice, as labelled: a name, or the reserved Other, Not speech
-                                                -- (no voice at all) or Split (cut into parts: voice_splits)
+                                                -- (no voice at all), Unclear (speech, but whose cannot be told) or
+                                                -- Split (cut into parts: voice_splits)
   corrected_text TEXT,                          -- the text as corrected; NULL = heard_text was right
   identified_at  TEXT,                          -- when marked identified; NULL = not yet
   identified_seq INTEGER,                       -- the order clips were identified in: a rebuild replays it exactly
@@ -708,9 +713,11 @@ CREATE INDEX IF NOT EXISTS ix_voice_clips_heard ON voice_clips (heard_at);
 -- One row per clip per candidate model, written when the clip arrives, before
 -- any label exists (test first, then train). Models: 'wespeaker-enrolled' (the
 -- enrolled fingerprints in voices\*.json, raw best match at SpeakerThreshold),
--- 'wespeaker-learned' (the same describer against voice_profiles), 'live' (the
--- tag actually stored in percepts.speaker, after the self-bias, echo and
--- voice-continuity rules). A guess is right when it equals the label, ignoring case.
+-- 'wespeaker-learned' (the same describer against voice_profiles),
+-- 'wespeaker-trained' (a softmax layer over the voiceprint, VoiceHead.cs), 'live'
+-- (the tag actually stored in percepts.speaker, after the self-bias, echo and
+-- voice-continuity rules). A guess is right when it equals the label, ignoring
+-- case; Other and Not speech count as one answer ("not a known voice").
 CREATE TABLE IF NOT EXISTS voice_guesses (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   clip_id    INTEGER NOT NULL REFERENCES voice_clips(id) ON DELETE CASCADE,
@@ -762,6 +769,15 @@ CREATE TABLE IF NOT EXISTS voice_splits (
   created_at TEXT    NOT NULL DEFAULT (now())
 );
 CREATE INDEX IF NOT EXISTS ix_voice_splits_parent ON voice_splits (parent_id);
+
+-- Clips whose voice is known but whose words are not (the labelling window's
+-- Words unclear): the clip is identified and teaches the voice candidates, but
+-- its text, heard or corrected, is never to be taken as checked. A row goes when
+-- the clip's text is changed or the clip is un-identified.
+CREATE TABLE IF NOT EXISTS voice_unclear_text (
+  clip_id    INTEGER PRIMARY KEY REFERENCES voice_clips(id) ON DELETE CASCADE,
+  marked_at  TEXT    NOT NULL
+);
 
 -- ---------------------------------------------------------------------------
 -- Addressee events: the continually-learning "was that said TO Claude?" detector

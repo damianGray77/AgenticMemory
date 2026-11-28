@@ -30,6 +30,8 @@ extern const wchar_t kNotSpeech[];       // L"Not speech": no voice at all (musi
                                          // (not even as Other) and never scored in the trust ratings.
 extern const wchar_t kSplit[];           // L"Split": cut into parts (voice_splits), each a clip of its own.
                                          // Never learned, never scored; only split() sets it.
+extern const wchar_t kUnclear[];         // L"Unclear": speech, but whose voice cannot be told (too muddy, too far).
+                                         // Never learned, never trained on, never scored.
 constexpr int kMaxCuts = 31;             // cut points one split takes (32 parts)
 
 enum Filter { kOpen = 0, kOpenScore = 1, kIdentified = 2, kAll = 3 };
@@ -48,7 +50,7 @@ struct Row {
     uint8_t score_clip;
     uint8_t identified;
     uint8_t has_print;
-    uint8_t pad;
+    uint8_t words_unclear;   // the speaker is known but the words are not (voice_unclear_text)
 };
 
 // UTF-16 strings, each NUL-terminated, packed end to end.
@@ -78,10 +80,13 @@ struct Profiles {
 };
 
 // What to do to one clip. owner null = keep the clip's owner; text null = keep its text.
+// words_unclear: Save or Identify marks the words as not known (the voice is; voice_unclear_text). Without it,
+// a text that changes the clip's words clears that mark, and Un-identify always does.
 struct Change {
     int64_t id;
     const wchar_t* owner;
     const wchar_t* text;
+    bool words_unclear;
 };
 
 enum Action { kSave = 0, kIdentify = 1, kUnidentify = 2 };
@@ -95,9 +100,9 @@ struct Outcome {
 
 struct Rating {
     wchar_t model[kNameChars];
-    vid_trust trust;      // over the score clips it guessed on
-    int32_t window_clips; // identified score clips in the window (scored + abstained)
-    int32_t abstained;    // of those, clips it made no guess on (under 1 s, or no profile yet)
+    vid_trust trust;      // over the labelled clips it guessed on before they were labelled
+    int32_t window_clips; // = trust.scored
+    int32_t abstained;    // always 0 (kept for the layout)
 };
 
 // Opens an existing database read-write with the busy timeout, foreign keys on, and memdb's now().
@@ -145,7 +150,13 @@ void free_wav(int16_t* samples);
 bool rebuild(sqlite3* db, wchar_t* err, int errn);
 
 bool load_profiles(sqlite3* db, const wchar_t* model, Profiles* p);
-// Trust ratings of every model with guesses, over the last `window` identified score clips.
+// True when the database has the voice_unclear_text table (older schemas do not: no Words unclear there).
+bool has_unclear_text(sqlite3* db);
+
+// Trust ratings of every model with guesses, each over the last `window` labelled clips it guessed on before
+// they were labelled (every guess is made before its label, so each one is an honest test). Split and Unclear
+// clips are not counted. Other and Not speech count as one answer, "not a known voice": either guess is right
+// for either label.
 int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max);
 
 // Local time as 'YYYY-MM-DD HH:MM:SS'.

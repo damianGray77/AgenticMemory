@@ -102,5 +102,5 @@
     )
 
     # What a complete install contains, checked at the end of install.ps1.
-    Expect = @{ Tables = 36; FtsIndexes = 9; Views = 14; Procedures = 21 }
+    Expect = @{ Tables = 37; FtsIndexes = 9; Views = 14; Procedures = 21 }
 }

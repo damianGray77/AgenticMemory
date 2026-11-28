@@ -14,7 +14,8 @@ namespace Listener;
 ///   wespeaker-trained   a softmax layer over the voiceprint trained on every identified clip, Not speech included
 ///                       (VoiceHead.cs), retrained as the labels change; open clips without its guess get one then;
 ///   live                the tag actually stored in percepts.speaker.
-/// Clips under one second are stored with no voiceprint and no describer guesses. Nothing here changes the live tag.
+/// Clips under one second are stored with no voiceprint and no describer guesses. The trained candidate also names the
+/// voices in percepts.speaker once it is trusted (SpeakerDecider; UpdateDecider weighs it against the fingerprints).
 /// Labelling happens in VoiceLabeller.exe. Unlabelled clips and their files go at the retention age (Prune).
 /// </summary>
 public sealed class ClipStore
@@ -29,6 +30,17 @@ public sealed class ClipStore
 
     readonly VoiceHead _head = new();
     string? _headLabels;   // the labels the trained candidate last trained on (count, newest, checksum)
+
+    // Who names the voices in percepts.speaker (listener.json SpeakerDecider): the trained candidate once it is trusted.
+    // "auto" compares it with the enrolled fingerprints on the newest DeciderWindow labelled clips both guessed before
+    // they were labelled, scoring each as it would actually tag (the trained guess under the bar is "other"). It takes
+    // over when its lower bound clears the fingerprints' share on at least DeciderMinClips clips, and hands back when
+    // the fingerprints' lower bound clears its share: either way only on a clear lead, so it does not flap.
+    public const int DeciderWindow = 200, DeciderMinClips = 30;
+    string _decider = "enrolled";
+    float _trainedBar = 0.7f;
+    volatile bool _trainedDecides;
+    string? _deciderNote;   // the last comparison logged
 
     readonly SqliteConnection _db;
     readonly object _gate;
@@ -199,16 +211,102 @@ public sealed class ClipStore
         return described;
     }
 
-    /// <summary>Keeps the trained candidate current in the daemon: retrains a minute after the labels change.</summary>
+    /// <summary>Keeps the trained candidate current in the daemon: retrains a minute after the labels change, and
+    /// re-weighs who names the voices (UpdateDecider) every minute.</summary>
     public void StartTraining(CancellationToken ct) => _ = Task.Run(async () =>
     {
         while (!ct.IsCancellationRequested)
         {
             try { RefreshHead(backfill: true); }
             catch (Exception ex) { _log($"Clip store: trained candidate not retrained: {ex.Message}"); }
+            try { UpdateDecider(); }
+            catch (Exception ex) { _log($"Clip store: speaker decider not weighed: {ex.Message}"); }
             try { await Task.Delay(HeadCheck, ct); } catch (OperationCanceledException) { return; }
         }
     }, ct);
+
+    /// <summary>Sets SpeakerDecider ("enrolled", "trained" or "auto") and SpeakerTrainedBar. Anything but "trained"
+    /// or "auto" is "enrolled".</summary>
+    public void ConfigureDecider(string? mode, float trainedBar)
+    {
+        var m = (mode ?? "").Trim().ToLowerInvariant();
+        _decider = m is "trained" or "auto" ? m : "enrolled";
+        _trainedBar = trainedBar;
+        _trainedDecides = _decider == "trained";
+        _log($"Clip store: speaker decider {_decider}{(_decider == "enrolled" ? "" : $", trained guesses under {trainedBar:0.00} are \"other\"")}.");
+    }
+
+    /// <summary>True when the trained candidate names the voices now (and has been trained).</summary>
+    public bool TrainedDecides => _trainedDecides && _head.Classes.Count > 0;
+
+    /// <summary>The voice the trained candidate gives a voiceprint, as percepts.speaker takes it: its class in lower
+    /// case, "other" under SpeakerTrainedBar; null when it has no classes yet.</summary>
+    public (string Name, float Score)? TrainedTag(float[] print) =>
+        _head.Guess(print) is { } g ? (g.Score >= _trainedBar ? g.Name.ToLowerInvariant() : "other", g.Score) : null;
+
+    /// <summary>
+    /// "auto": weighs the trained candidate against the enrolled fingerprints on the same labelled clips (see
+    /// DeciderWindow) and hands the naming to whichever has a clear lead. Logs the comparison when the decision
+    /// changes, and the first time.
+    /// </summary>
+    public void UpdateDecider()
+    {
+        if (_decider != "auto") return;
+        // Right: the tag is the label, or both are "not a known voice" (Other / Not speech, either way round).
+        const string Right = "({0} = c.owner OR (lower({0}) IN ('other','not speech') AND lower(c.owner) IN ('other','not speech')))";
+        var enrolledRight = string.Format(Right, "e.guess");
+        var trainedRight = string.Format(Right, "(CASE WHEN t.score < @bar THEN 'other' ELSE t.guess END)");
+        var e = new List<byte>();
+        var t = new List<byte>();
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = $"SELECT {enrolledRight}, {trainedRight} FROM voice_clips c " +
+                              "JOIN voice_guesses e ON e.clip_id = c.id AND e.model = @enrolled " +
+                              "JOIN voice_guesses t ON t.clip_id = c.id AND t.model = @trained " +
+                              "WHERE c.identified_at IS NOT NULL AND e.guessed_at < c.identified_at AND t.guessed_at < c.identified_at " +
+                              "AND c.owner IS NOT NULL AND c.owner <> '' AND c.owner NOT IN ('Split', 'Unclear') " +
+                              "ORDER BY c.heard_at DESC, c.id DESC LIMIT @n";
+            cmd.Parameters.AddWithValue("@enrolled", EnrolledModel);
+            cmd.Parameters.AddWithValue("@trained", TrainedModel);
+            cmd.Parameters.AddWithValue("@bar", (double)_trainedBar);
+            cmd.Parameters.AddWithValue("@n", DeciderWindow);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                e.Add((byte)(r.GetInt64(0) != 0 ? 1 : 0));
+                t.Add((byte)(r.GetInt64(1) != 0 ? 1 : 0));
+            }
+        }
+        var en = Rate(e);
+        var tr = Rate(t);
+        var was = _trainedDecides;
+        if (_head.Classes.Count == 0) _trainedDecides = false;
+        else if (!was && tr.Scored >= DeciderMinClips && tr.Low > en.Share) _trainedDecides = true;
+        else if (was && en.Low > tr.Share) _trainedDecides = false;
+        var note = $"trained {100 * tr.Share:0}% (at least {100 * tr.Low:0}%) against enrolled {100 * en.Share:0}% " +
+                   $"(at least {100 * en.Low:0}%) on the same {tr.Scored} labelled clip(s)";
+        if (_deciderNote == null || was != _trainedDecides)
+            _log($"Clip store: speaker decider auto: {note}: the {(_trainedDecides ? "trained candidate names" : "enrolled fingerprints name")} the voices" +
+                 (_trainedDecides || tr.Scored >= DeciderMinClips ? "." : $" (the trained candidate needs {DeciderMinClips} clips to take over)."));
+        _deciderNote = note;
+    }
+
+    /// <summary>A trust rating over outcomes (newest first), by voiceid.dll's rule when it is there.</summary>
+    VoiceId.Trust Rate(List<byte> outcomes)
+    {
+        if (_learned)
+        {
+            VoiceId.vid_trust_rate(outcomes.ToArray(), outcomes.Count, DeciderWindow, out var trust);
+            return trust;
+        }
+        // The same Wilson lower bound, without the dll.
+        int n = outcomes.Count, k = outcomes.Count(o => o != 0);
+        if (n == 0) return default;
+        double p = (double)k / n, z = 1.96, z2 = z * z;
+        var low = (p + z2 / (2.0 * n) - z * Math.Sqrt(p * (1 - p) / n + z2 / (4.0 * n * n))) / (1 + z2 / n);
+        return new VoiceId.Trust { Scored = n, Correct = k, Share = (float)p, Low = (float)Math.Max(0, low) };
+    }
 
     /// <summary>
     /// Retrains the trained candidate when the identified clips changed since it last trained (added, relabelled or
@@ -218,7 +316,7 @@ public sealed class ClipStore
     public bool RefreshHead(bool backfill)
     {
         const string Labelled = "FROM voice_clips WHERE identified_at IS NOT NULL AND voiceprint IS NOT NULL AND owner IS NOT NULL " +
-                                "AND owner <> 'Split' COLLATE NOCASE";
+                                "AND owner NOT IN ('Split', 'Unclear')";   // owner is NOCASE: a cut clip, and speech nobody could place, teach nothing
         var rows = new List<(string Owner, float[] Print)>();
         lock (_gate)
         {
@@ -352,6 +450,12 @@ public sealed class ClipStore
                 cmd.CommandText = "DELETE FROM voice_splits WHERE part_id IN (SELECT id FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff)";
                 cmd.ExecuteNonQuery();
             }
+            cmd.CommandText = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_unclear_text'";
+            if (Convert.ToInt32(cmd.ExecuteScalar()) == 1)
+            {
+                cmd.CommandText = "DELETE FROM voice_unclear_text WHERE clip_id IN (SELECT id FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff)";
+                cmd.ExecuteNonQuery();
+            }
             cmd.CommandText = "DELETE FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff";
             dropped = cmd.ExecuteNonQuery();
             if (_deleteLabelledAudio)
@@ -451,6 +555,16 @@ static class VoiceId
         public float FallbackBar, SpreadK, SpreadFloor, BarMin, BarMax;
         public int MinStats;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Trust
+    {
+        public int Scored, Correct;
+        public float Share, Low;
+    }
+
+    [DllImport("voiceid", CallingConvention = CallingConvention.Cdecl)]
+    public static extern void vid_trust_rate(byte[] outcomes, int n, int window, out Trust trust);
 
     [DllImport("voiceid", CallingConvention = CallingConvention.Cdecl)]
     public static extern int vid_version();

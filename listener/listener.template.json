@@ -33,6 +33,8 @@
   "SpeakerStickEnabled": true,
   "SpeakerStickSeconds": 30,
   "SpeakerStickThreshold": 0.70,
+  "SpeakerDecider": "auto",
+  "SpeakerTrainedBar": 0.70,
   "PauseMilliseconds": 800,
   "RetentionDays": 14,
   "ClipsEnabled": true,
