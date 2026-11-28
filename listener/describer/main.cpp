@@ -8,7 +8,7 @@
 //   noise-prep <list> <out>      a noise store from WAV clips (list as for prints), for training to mix in
 //   train <store> <model> [key value]...
 //       steps, batch, frames, lr, wd, channels, speakers, utterances, cpu (1 = train on the CPU),
-//       pause-for <program.exe> (another game that pauses training while its window is in front; League of Legends and WoW always do),
+//       pause-for <program.exe> (another game that pauses training while its window is in front; League of Legends always does),
 //       noise <noise store> (mix it under the speech), noise-prob (share of crops mixed, default 0.7)
 #include "prep.h"
 #include "train.h"
