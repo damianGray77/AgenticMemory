@@ -1,16 +1,19 @@
 <#
 .SYNOPSIS
-    Build describer.exe, the home-built voice describer's tools (FLAC decoding, feature preparation, training),
+    Build describer.dll (the home-built voice describer for the listener, CPU only) and describer.exe (its tools:
+    FLAC decoding, feature preparation, training),
     with MSVC and, for the graphics card backend, the CUDA toolkit (nvcc, static runtime). Nothing else beyond
     Windows itself (bcrypt for the MD5 check, user32 to see which window is in front).
     Keep this file ASCII-only (Windows PowerShell 5.1 reads BOM-less scripts as ANSI).
 .PARAMETER NoCuda
     Leave out the graphics card backend (CUDA). Without it, or without nvcc on the path, training runs on the CPU.
+.PARAMETER DllOnly
+    Build only describer.dll (what the listener loads); needs no CUDA toolkit.
 .PARAMETER OutDir
     Where describer.exe goes. Default: .\bin beside this script.
 #>
 [CmdletBinding()]
-param([string] $OutDir, [switch] $NoCuda)
+param([string] $OutDir, [switch] $NoCuda, [switch] $DllOnly)
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -42,7 +45,18 @@ function Invoke-Tool([string] $Exe, [string[]] $ToolArgs) {
 }
 
 try {
-    $sources = Get-ChildItem -LiteralPath $here -Filter *.cpp | ForEach-Object { $_.FullName }
+    # describer.dll, for the listener: the network on the CPU, one thread (no OpenMP runtime to ship), no CUDA.
+    $dllObj = Join-Path $obj 'dll'
+    New-Item -ItemType Directory -Force -Path $dllObj | Out-Null
+    $dllFlags = @($cflags | Where-Object { $_ -ne '/openmp:llvm' -and $_ -notlike '/Fo*' }) + "/Fo$dllObj\"
+    $dllSources = @('api.cpp', 'net.cpp', 'cpu_backend.cpp', 'features.cpp', 'cuda_stub.cpp') | ForEach-Object { Join-Path $here $_ }
+    Invoke-Tool 'cl.exe' ($dllFlags + $dllSources)
+    $dllObjs = Get-ChildItem -LiteralPath $dllObj -Filter *.obj | ForEach-Object { $_.FullName }
+    Invoke-Tool 'link.exe' (@('/nologo', '/DLL', '/INCREMENTAL:NO', '/OPT:REF', '/OPT:ICF', "/OUT:$OutDir\describer.dll", "/IMPLIB:$dllObj\describer.lib") + $dllObjs)
+    Write-Host "built $OutDir\describer.dll"
+    if ($DllOnly) { return }
+
+    $sources = Get-ChildItem -LiteralPath $here -Filter *.cpp | Where-Object { $_.Name -ne 'api.cpp' } | ForEach-Object { $_.FullName }
     $libs = @('bcrypt.lib', 'user32.lib')
     $useCuda = -not $NoCuda -and $env:CUDA_PATH -and (Get-Command nvcc.exe -ErrorAction SilentlyContinue)
     if ($useCuda) {

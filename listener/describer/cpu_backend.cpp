@@ -5,9 +5,79 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
+#include <intrin.h>
 #include <vector>
 
 namespace {
+
+// AVX2 and FMA, and the operating system saving the wide registers (XGETBV), checked once.
+bool has_avx2() {
+    static const bool yes = [] {
+        int r[4];
+        __cpuid(r, 0);
+        if (r[0] < 7) return false;
+        __cpuid(r, 1);
+        bool fma = (r[2] >> 12) & 1, osxsave = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1;
+        if (!fma || !osxsave || !avx || (_xgetbv(0) & 6) != 6) return false;
+        __cpuidex(r, 7, 0);
+        return ((r[1] >> 5) & 1) != 0;
+    }();
+    return yes;
+}
+
+inline float hsum(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+// C[i][j] = alpha * (row i of A . row j of B) + beta * C[i][j], A M x K, B N x K. Blocks of 64 rows of A stay in L2
+// while two rows of B at a time stay in L1; each step is four rows of A against those two.
+void gemm_nt_avx2(int M, int N, int K, float alpha, const float* A, const float* B, float beta, float* C) {
+    const int K8 = K & ~7;
+    auto put = [&](int i, int j, float dot) {
+        float& c = C[(size_t)i * N + j];
+        c = alpha * dot + (beta == 0 ? 0.0f : beta * c);
+    };
+    auto one = [&](int i, int j) {
+        const float *a = A + (size_t)i * K, *b = B + (size_t)j * K;
+        __m256 s = _mm256_setzero_ps();
+        for (int k = 0; k < K8; k += 8) s = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), s);
+        float d = hsum(s);
+        for (int k = K8; k < K; k++) d += a[k] * b[k];
+        put(i, j, d);
+    };
+#pragma omp parallel for schedule(dynamic)
+    for (int i0 = 0; i0 < M; i0 += 64) {
+        int i1 = i0 + 64 < M ? i0 + 64 : M;
+        int j = 0;
+        for (; j + 1 < N; j += 2) {
+            const float *b0 = B + (size_t)j * K, *b1 = b0 + K;
+            int i = i0;
+            for (; i + 3 < i1; i += 4) {
+                const float *a0 = A + (size_t)i * K, *a1 = a0 + K, *a2 = a1 + K, *a3 = a2 + K;
+                __m256 s00 = _mm256_setzero_ps(), s01 = s00, s10 = s00, s11 = s00, s20 = s00, s21 = s00, s30 = s00, s31 = s00;
+                for (int k = 0; k < K8; k += 8) {
+                    __m256 x0 = _mm256_loadu_ps(b0 + k), x1 = _mm256_loadu_ps(b1 + k), a;
+                    a = _mm256_loadu_ps(a0 + k); s00 = _mm256_fmadd_ps(a, x0, s00); s01 = _mm256_fmadd_ps(a, x1, s01);
+                    a = _mm256_loadu_ps(a1 + k); s10 = _mm256_fmadd_ps(a, x0, s10); s11 = _mm256_fmadd_ps(a, x1, s11);
+                    a = _mm256_loadu_ps(a2 + k); s20 = _mm256_fmadd_ps(a, x0, s20); s21 = _mm256_fmadd_ps(a, x1, s21);
+                    a = _mm256_loadu_ps(a3 + k); s30 = _mm256_fmadd_ps(a, x0, s30); s31 = _mm256_fmadd_ps(a, x1, s31);
+                }
+                float d[8] = {hsum(s00), hsum(s01), hsum(s10), hsum(s11), hsum(s20), hsum(s21), hsum(s30), hsum(s31)};
+                for (int k = K8; k < K; k++) {
+                    d[0] += a0[k] * b0[k]; d[1] += a0[k] * b1[k]; d[2] += a1[k] * b0[k]; d[3] += a1[k] * b1[k];
+                    d[4] += a2[k] * b0[k]; d[5] += a2[k] * b1[k]; d[6] += a3[k] * b0[k]; d[7] += a3[k] * b1[k];
+                }
+                for (int r = 0; r < 4; r++) { put(i + r, j, d[2 * r]); put(i + r, j + 1, d[2 * r + 1]); }
+            }
+            for (; i < i1; i++) { one(i, j); one(i, j + 1); }
+        }
+        if (j < N) for (int i = i0; i < i1; i++) one(i, j);
+    }
+}
 
 struct Cpu : Backend {
     const char* name() const override { return "cpu"; }
@@ -18,6 +88,9 @@ struct Cpu : Backend {
     void zero(float* p, size_t n) override { memset(p, 0, n * sizeof(float)); }
 
     void gemm(bool ta, bool tb, int M, int N, int K, float alpha, const float* A, const float* B, float beta, float* C) override {
+        // C = A B^T is every layer's forward pass, and the one a listener clip runs: rows of A and of B are both
+        // contiguous there, so it gets a vector kernel when the processor has one.
+        if (!ta && tb && has_avx2()) { gemm_nt_avx2(M, N, K, alpha, A, B, beta, C); return; }
 #pragma omp parallel for schedule(static)
         for (int i = 0; i < M; i++) {
             float* c = C + (size_t)i * N;

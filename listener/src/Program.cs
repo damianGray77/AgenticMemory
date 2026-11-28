@@ -171,6 +171,7 @@ if (args.Length >= 3 && args[0].Equals("clip-prints", StringComparison.OrdinalIg
     var store = ClipStore.Open(printsDb, new object(), string.IsNullOrWhiteSpace(config.ClipFolder) ? Path.Combine(Root, "clips") : config.ClipFolder,
         0, false, Console.Error.WriteLine);
     if (store == null) { Environment.ExitCode = 2; return; }
+    if (!string.IsNullOrWhiteSpace(config.HomeDescriber)) store.OpenHome(Path.Combine(Root, "models", config.HomeDescriber));
     using var printer = new SpeakerId(Path.Combine(Root, "models", config.SpeakerModel), Path.Combine(Root, "voices"), config.SpeakerThreshold, null);
     Console.WriteLine(store.Describe(args.Skip(2).Select(long.Parse), printer));
     return;
@@ -493,6 +494,7 @@ if (config.ClipsEnabled)
             config.ClipScoreShare, config.ClipDeleteLabelledAudio, Log);
     }
     catch (Exception ex) { Log($"Clip store unavailable: {ex.Message}"); }
+if (clipStore != null && !string.IsNullOrWhiteSpace(config.HomeDescriber)) clipStore.OpenHome(Path.Combine(Root, "models", config.HomeDescriber));
 clipStore?.ConfigureDecider(config.SpeakerDecider, config.SpeakerTrainedBar);
 clipStore?.StartTraining(CancellationToken.None);
 
@@ -623,14 +625,18 @@ void Heard(string text, float[] speech)
     (string Name, float Score)? enrolledGuess = speaker != null ? (speaker, score) : null;
     // The self-bias below weighs Claude's fingerprint against the winner's: the enrolled cosine, whoever names the voice.
     var enrolledScore = score;
-    // Once trusted (SpeakerDecider), the trained candidate names every voice but Claude's own, which only the enrolled
+    // The home-built describer's voiceprint (null when it is off or the clip is under a second), for its candidate.
+    float[]? homePrint = null;
+    try { homePrint = clipStore?.HomePrint(speech); }
+    catch (Exception ex) { Log($"Home-built voiceprint failed: {ex.Message}"); }
+    // Once trusted (SpeakerDecider), a trained candidate names every voice but Claude's own, which only the enrolled
     // fingerprint knows: a person, "not speech", or "other" when it is unsure (SpeakerTrainedBar).
-    var trainedNamed = false;
+    string? trainedNamed = null;   // which: " trained" (over WeSpeaker's print) or " home" (over the home-built one)
     var trainedUnsure = false;   // its guess was under the bar: tagged "other", but it has not said this is anyone else
-    if (print != null && speaker != "claude" && clipStore?.TrainedDecides == true && clipStore.TrainedTag(print) is { } tag)
+    if (speaker != "claude" && clipStore?.DeciderTag(print, homePrint) is { } tag)
     {
-        (speaker, score) = tag;
-        trainedNamed = true;
+        (speaker, score) = (tag.Name, tag.Score);
+        trainedNamed = tag.Model == ClipStore.HomeModel ? " home" : " trained";
         trainedUnsure = score < config.SpeakerTrainedBar;
     }
     // Self-bias: while Claude's own TTS plays (and a breath after, for the echo tail), the mic is
@@ -691,11 +697,11 @@ void Heard(string text, float[] speech)
         if (clipPrint == null && speakerId != null && speech.Length >= Transcriber.SampleRate)
             try { clipPrint = speakerId.Voiceprint(speech); }
             catch (Exception ex) { Log($"Clip voiceprint failed: {ex.Message}"); }
-        clipStore.Save(perceptId, now, text, speech, clipPrint, enrolledGuess, speaker != null ? (speaker, score) : null);
+        clipStore.Save(perceptId, now, text, speech, clipPrint, homePrint, enrolledGuess, speaker != null ? (speaker, score) : null);
     }
     lastHeardAt = DateTime.Now;   // any voice, Claude's own included: the room is not quiet
     if (speaker == "{{USER_NAME_LOWER}}") lastOwnerAt = DateTime.Now;
-    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : trainedNamed ? " trained" : "")}]" : "")}");
+    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : trainedNamed ?? "")}]" : "")}");
     // Claude's own voice, heard through the open mic while it speaks: an honest percept (what was
     // said aloud is part of the record), but never an addressee judgment and never answered.
     if (speaker == "claude") return;
@@ -1414,13 +1420,16 @@ sealed class Config
     /// SpeakerSplitThreshold on purpose: inheriting a name should be harder than cutting a stretch.</summary>
     public float SpeakerStickThreshold { get; set; } = 0.70f;
     /// <summary>Who names the voices in percepts.speaker: "enrolled" (the voices\*.json fingerprints at SpeakerThreshold),
-    /// "trained" (the trained candidate, ClipStore/VoiceHead.cs, learned from the labelling window), or "auto": the
-    /// trained candidate once its trust rating beats the enrolled fingerprints' on the same labelled clips, and the
-    /// fingerprints again if it falls behind. Claude's own voice is always the enrolled fingerprint's call.</summary>
+    /// "trained" (the trained candidate, ClipStore/VoiceHead.cs, learned from the labelling window), "home" (the same
+    /// layer over the home-built describer's voiceprints), or "auto": whichever of them leads clearly on the same
+    /// labelled clips, starting from the fingerprints. Claude's own voice is always the enrolled fingerprint's call.</summary>
     public string SpeakerDecider { get; set; } = "auto";
-    /// <summary>The trained candidate's probability below which its guess is not trusted and the voice is "other".
+    /// <summary>A trained candidate's probability below which its guess is not trusted and the voice is "other".
     /// Measured on the first 280 clips it guessed before they were labelled: 96% right at 0.7 and over, 65% below.</summary>
     public float SpeakerTrainedBar { get; set; } = 0.70f;
+    /// <summary>The home-built describer's model (listener\describer, loaded by describer.dll), under models\; empty or
+    /// missing: the home-trained candidate is off.</summary>
+    public string HomeDescriber { get; set; } = "describer.model";
     /// <summary>Kokoro v1.0 speaker id (the full 54-voice map prints in the harness/model log).
     /// Favorites: 3 af_heart, 10 af_sky, 16 am_michael, 24 bm_daniel, 25 bm_fable.</summary>
     public int TtsVoice { get; set; } = 3;

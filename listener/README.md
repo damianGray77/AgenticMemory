@@ -83,11 +83,11 @@ and voice enrollment (step 4) are always manual.
   flip-flopping between named and `other`; `SpeakerSplit*` cuts a stretch where the voice changes
   mid-stretch.
 - `SpeakerDecider` says who names the voices in `percepts.speaker`: `"enrolled"` (the fingerprints
-  in `voices\`), `"trained"` (the trained candidate, below), or `"auto"` (the default): the trained
-  candidate once its trust rating clearly beats the fingerprints' on the same labelled clips (its
-  lower bound above their share, over at least 30 of the newest 200 clips both guessed before you
-  labelled them), and the fingerprints again if they clearly beat it. The log says each time it
-  changes hands. Claude's own voice is always the fingerprints' call. A trained guess under
+  in `voices\`), `"trained"` or `"home"` (that trained candidate, below), or `"auto"` (the default):
+  whichever candidate clearly beats the one naming the voices now on the same labelled clips (its
+  trust's lower bound above the other's share, over at least 30 of the newest 200 clips both guessed
+  before you labelled them; the largest lead wins when two do). The fingerprints come back the same
+  way if they clearly beat it. The log says each time it changes hands. Claude's own voice is always the fingerprints' call. A trained guess under
   `SpeakerTrainedBar` (0.70) is tagged `other`. The trained candidate's tags are its classes in
   lower case: a name, `other`, or `not speech` (kept as a percept, never answered, no salience).
   Only your own voice wakes the responder (with `ResponderRequireKnown`); every other name is
@@ -155,7 +155,9 @@ anyone labels it, a guess from each candidate in `voice_guesses`:
   and then guesses every open clip that has no trained guess yet. Tested on the first labels (each
   voice's later clips guessed from its earlier ones), it got 84% right against 72% for the averages,
   and named 33% of noise clips as a person where every other candidate named nearly all of them;
-- `live` -- what `percepts.speaker` actually got: the enrolled match, or the trained candidate's
+- `home-trained` -- the same softmax layer over the home-built describer's voiceprint (below), kept
+  in `voice_prints` per model, so it is trained and rated on its own;
+- `live` -- what `percepts.speaker` actually got: the enrolled match, or a trained candidate's
   once it is trusted (`SpeakerDecider`), after the self/echo/stick rules.
 
 Clips under 1 s are kept but get no voiceprint and no guess. Each candidate's trust rating is the
@@ -210,13 +212,33 @@ and worker act on them as usual, so run it from a copy of the listener folder wh
 All the defaults here (the 1-in-10 share, the 200-clip window, the 0.72 fallback bar and spread
 rule) are provisional, to be settled by measurement on real voices.
 
-## The home-built describer (in progress)
+## The home-built describer
 
 The installed describer (WeSpeaker, through sherpa-onnx) turns a clip into a 256-number voiceprint
 and was trained by someone else on other people's audio. `describer\` is its home-built
 replacement, written from scratch with no dependency beyond Windows and, for training on the
-graphics card, the CUDA toolkit. It is not wired into the listener yet. It will join as one more
-candidate with its own trust rating, and take over only if it earns it.
+graphics card, the CUDA toolkit. It joins the listener as one more candidate, `home-trained`, with
+its own trust rating, and names the voices only if it earns it (`SpeakerDecider`).
+
+In the listener:
+
+- `describer.dll` (built by `describer\build.ps1 -DllOnly`, CPU only, needs nothing but Windows)
+  sits in `bin\`. `HomeDescriber` in `listener.json` names the model under `models\` (default
+  `describer.model`); with no model there, the candidate is simply off.
+- Each clip of a second or more gets a home-built print beside the WeSpeaker one, in
+  `voice_prints` (clip, model tag, print), made on one CPU core in about 25 ms for a few seconds
+  of speech (an AVX2 kernel for the layers' matrix products; older processors fall back to plain
+  loops). The tag is `home-` and the start of the model file's
+  SHA-256, so a retrained model never mixes with an old one's prints.
+- In the background the daemon gives earlier clips their prints from their WAVs (newest first, up
+  to 50 s a minute), then trains `home-trained` on them as it does `wespeaker-trained`.
+- Clips heard before it was installed are already labelled, so their guesses would not be honest
+  tests: its rating, and any hand-over to it, build from the clips you label after.
+
+Scored the same way as WeSpeaker on 1,191 labelled clips (same head, three splits, a quarter held
+out), on one machine the first full model got the top guess right more often for every voice (the
+owner 89% vs 83%, a second regular voice 87% vs 71%, Not speech 83% vs 73%) and, at the 0.70 bar,
+named far more of them.
 
 - `flac.cpp`: a FLAC decoder for the public speech collection (LibriSpeech). Every FLAC file
   stores the MD5 of its own audio, so `describer flac-test <dir>` proves each decode exact.

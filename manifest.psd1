@@ -79,6 +79,27 @@
         'voiceid\labels_store.cpp'
         'voiceid\labeller.cpp'
         'voiceid\voiceid_test.cpp'
+        # The home-built describer (C++, CUDA for training): describer\build.ps1 -DllOnly builds
+        # describer.dll into bin\, which Listener.exe loads with models\describer.model (trained with
+        # describer.exe, kept outside the repo). No tokens in these.
+        'describer\build.ps1'
+        'describer\api.cpp'
+        'describer\backend.h'
+        'describer\clips.cpp'
+        'describer\cpu_backend.cpp'
+        'describer\cuda_backend.cu'
+        'describer\cuda_stub.cpp'
+        'describer\features.h'
+        'describer\features.cpp'
+        'describer\flac.h'
+        'describer\flac.cpp'
+        'describer\main.cpp'
+        'describer\net.h'
+        'describer\net.cpp'
+        'describer\prep.h'
+        'describer\prep.cpp'
+        'describer\train.h'
+        'describer\train.cpp'
     )
 
     # Database build order, all run through memdb. 'db:' paths are under db\ in the repo,
@@ -102,5 +123,5 @@
     )
 
     # What a complete install contains, checked at the end of install.ps1.
-    Expect = @{ Tables = 37; FtsIndexes = 9; Views = 14; Procedures = 21 }
+    Expect = @{ Tables = 38; FtsIndexes = 9; Views = 14; Procedures = 21 }
 }

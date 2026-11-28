@@ -24,6 +24,7 @@ constexpr int kMaxRows = 200000;   // rows one list load takes at most
 extern const wchar_t kEnrolledModel[];   // L"wespeaker-enrolled"
 extern const wchar_t kLearnedModel[];    // L"wespeaker-learned"
 extern const wchar_t kTrainedModel[];    // L"wespeaker-trained" (Listener: VoiceHead.cs)
+extern const wchar_t kHomeModel[];       // L"home-trained" (the same layer over the home-built describer's voiceprints)
 extern const wchar_t kLiveModel[];       // L"live"
 extern const wchar_t kOther[];           // L"Other": the label with no profile of its own
 extern const wchar_t kNotSpeech[];       // L"Not speech": no voice at all (music, TV, noise). Never learned

@@ -714,7 +714,8 @@ CREATE INDEX IF NOT EXISTS ix_voice_clips_heard ON voice_clips (heard_at);
 -- any label exists (test first, then train). Models: 'wespeaker-enrolled' (the
 -- enrolled fingerprints in voices\*.json, raw best match at SpeakerThreshold),
 -- 'wespeaker-learned' (the same describer against voice_profiles),
--- 'wespeaker-trained' (a softmax layer over the voiceprint, VoiceHead.cs), 'live'
+-- 'wespeaker-trained' (a softmax layer over the voiceprint, VoiceHead.cs),
+-- 'home-trained' (the same layer over the home-built describer's voice_prints), 'live'
 -- (the tag actually stored in percepts.speaker, after the self-bias, echo and
 -- voice-continuity rules). A guess is right when it equals the label, ignoring
 -- case; Other and Not speech count as one answer ("not a known voice").
@@ -777,6 +778,20 @@ CREATE INDEX IF NOT EXISTS ix_voice_splits_parent ON voice_splits (parent_id);
 CREATE TABLE IF NOT EXISTS voice_unclear_text (
   clip_id    INTEGER PRIMARY KEY REFERENCES voice_clips(id) ON DELETE CASCADE,
   marked_at  TEXT    NOT NULL
+);
+
+-- Voiceprints from describers other than the installed one (voice_clips.voiceprint):
+-- the home-built describer (listener\describer, describer.dll) gives each clip of a
+-- second or more its own print, made live or backfilled from the clip's audio. The
+-- "home-trained" candidate learns over these. describer names the model file that
+-- made the print ('home-' + the start of its SHA-256), so a retrained model's prints
+-- never mix with an older one's: prints of a model no longer installed are ignored.
+CREATE TABLE IF NOT EXISTS voice_prints (
+  clip_id    INTEGER NOT NULL REFERENCES voice_clips(id) ON DELETE CASCADE,
+  describer  TEXT    NOT NULL COLLATE NOCASE,
+  voiceprint BLOB    NOT NULL,                  -- float32[] unit vector
+  made_at    TEXT    NOT NULL,
+  PRIMARY KEY (clip_id, describer)
 );
 
 -- ---------------------------------------------------------------------------

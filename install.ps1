@@ -300,6 +300,13 @@ if (-not $SkipFiles -and -not $SkipListener) {
             if ($LASTEXITCODE -ne 0) {
                 Write-Warning "voiceid build failed (is VoiceLabeller.exe open?); the listener still runs. Retry: powershell -File $vidBuild -OutDir $ListenerRoot\bin -Test"
             } else { Write-Item 'built' 'bin\voiceid.dll, bin\VoiceLabeller.exe' }
+            # The home-built describer's dll (CPU only, no CUDA needed). It runs only once a trained model is put at
+            # models\describer.model (HomeDescriber); until then the home-trained candidate is off.
+            $desBuild = Join-Path $ListenerRoot 'describer\build.ps1'
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $desBuild -OutDir (Join-Path $ListenerRoot 'bin') -DllOnly | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "describer.dll build failed; the listener still runs (home-trained candidate off). Retry: powershell -File $desBuild -OutDir $ListenerRoot\bin -DllOnly"
+            } else { Write-Item 'built' 'bin\describer.dll' }
         }
         if ($RegisterListenerTask) {
             schtasks /create /tn $ListenerTaskName /tr (Join-Path $ListenerRoot 'bin\Listener.exe') /sc onlogon /rl limited /f | Out-Null

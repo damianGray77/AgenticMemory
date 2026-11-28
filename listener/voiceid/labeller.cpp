@@ -82,6 +82,7 @@ const wchar_t* short_model(const wchar_t* m) {
     if (labels::same_name(m, labels::kEnrolledModel)) return L"Enrolled";
     if (labels::same_name(m, labels::kLearnedModel)) return L"Learned";
     if (labels::same_name(m, labels::kTrainedModel)) return L"Trained";
+    if (labels::same_name(m, labels::kHomeModel)) return L"Home-built";
     if (labels::same_name(m, labels::kLiveModel)) return L"Live tag";
     return m;
 }
