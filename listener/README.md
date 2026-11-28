@@ -210,6 +210,40 @@ and worker act on them as usual, so run it from a copy of the listener folder wh
 All the defaults here (the 1-in-10 share, the 200-clip window, the 0.72 fallback bar and spread
 rule) are provisional, to be settled by measurement on real voices.
 
+## The home-built describer (in progress)
+
+The installed describer (WeSpeaker, through sherpa-onnx) turns a clip into a 256-number voiceprint
+and was trained by someone else on other people's audio. `describer\` is its home-built
+replacement, written from scratch with no dependency beyond Windows and, for training on the
+graphics card, the CUDA toolkit. It is not wired into the listener yet. It will join as one more
+candidate with its own trust rating, and take over only if it earns it.
+
+- `flac.cpp`: a FLAC decoder for the public speech collection (LibriSpeech). Every FLAC file
+  stores the MD5 of its own audio, so `describer flac-test <dir>` proves each decode exact.
+- `features.cpp`: 80 log mel-band energies every 10 ms over 25 ms windows. The same code
+  prepares the collection and the listener's clips. `describer prep <dir> <out>` writes a
+  collection once, one byte per value (`<out>.feat`, indexed by `<out>.tsv`), so training never
+  touches audio again.
+- `net.cpp`: a time-delay network. Each layer is one matrix multiply over spliced neighbouring
+  frames, followed by ReLU and batch normalisation. Mean-and-spread pooling over time and one
+  layer give the voiceprint, trained with an additive-margin softmax over the collection's
+  readers, so prints compare by cosine.
+- `cpu_backend.cpp` / `cuda_backend.cu`: the same operations on the CPU (the reference) and on the
+  graphics card. Checks to run before any long training:
+  - `describer gradcheck` tests every gradient against finite differences;
+  - `describer compare` tests one GPU training step against the CPU.
+- `train.cpp`: `describer train <store> <model> [key value]...`.
+  - Each step takes random 2-second crops, a random reader each time.
+  - It can mix the room's own sounds under the speech (`noise <store>`), using a noise store
+    made by `describer noise-prep` from clips labelled Not speech.
+  - It runs below normal priority and pauses (with a checkpoint) while a League of Legends match
+    is running.
+- `clips.cpp`: `describer prints <model> <list> <out>` makes voiceprints for the listener's WAV
+  clips, so both describers can be scored on the same labelled clips.
+
+Build: `describer\build.ps1 -OutDir <dir>` (MSVC, plus nvcc for the graphics card backend unless
+`-NoCuda`). Collections, feature stores and models are large and stay outside the repo (on F:).
+
 ## The task worker
 
 A spoken work request (the voice brain's `[TASK]` hand-off) is not just queued on `voice_tasks` --
