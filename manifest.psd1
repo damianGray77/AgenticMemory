@@ -66,6 +66,7 @@
         'src\SoundTagger.cs'
         'src\SpeakerId.cs'
         'src\Transcriber.cs'
+        'src\VoiceHead.cs'
         'src\Worker.cs'
         # Voice identification, native (C++, built with MSVC by voiceid\build.ps1 into bin\ beside
         # Listener.exe): voiceid.dll, the candidates' arithmetic Listener.exe calls, and

@@ -493,6 +493,7 @@ if (config.ClipsEnabled)
             config.ClipScoreShare, config.ClipDeleteLabelledAudio, Log);
     }
     catch (Exception ex) { Log($"Clip store unavailable: {ex.Message}"); }
+clipStore?.StartTraining(CancellationToken.None);
 
 void Prune()
 {

@@ -136,6 +136,12 @@ anyone labels it, a guess from each candidate in `voice_guesses`:
 - `wespeaker-learned` -- one running average voiceprint per owner (`voice_profiles`), learned from the
   clips you identify, with a bar per voice set from how its own and other voices' clips have scored;
   anything below every bar is `Other`;
+- `wespeaker-trained` -- one softmax layer over the voiceprint (`VoiceHead.cs`), trained on every
+  identified clip, with each owner of 5+ clips a class (`Not speech` and `Other` included), all
+  classes weighted equally. It retrains within a minute of the labels changing (in under a second),
+  and then guesses every open clip that has no trained guess yet. Tested on the first labels (each
+  voice's later clips guessed from its earlier ones), it got 84% right against 72% for the averages,
+  and named 33% of noise clips as a person where every other candidate named nearly all of them;
 - `live` -- what `percepts.speaker` actually got. That tag is unchanged by any of this.
 
 Clips under 1 s are kept but get no voiceprint and no guess. A random share of clips

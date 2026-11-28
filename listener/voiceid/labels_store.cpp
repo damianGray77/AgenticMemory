@@ -15,6 +15,7 @@ namespace labels {
 
 const wchar_t kEnrolledModel[] = L"wespeaker-enrolled";
 const wchar_t kLearnedModel[] = L"wespeaker-learned";
+const wchar_t kTrainedModel[] = L"wespeaker-trained";
 const wchar_t kLiveModel[] = L"live";
 const wchar_t kOther[] = L"Other";
 const wchar_t kNotSpeech[] = L"Not speech";
@@ -400,7 +401,7 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
 
     // The guess columns: the known candidates first, then any other model, alphabetically.
     {
-        const wchar_t* known[3] = {kEnrolledModel, kLearnedModel, kLiveModel};
+        const wchar_t* known[4] = {kEnrolledModel, kLearnedModel, kTrainedModel, kLiveModel};
         Stmt st;
         if (!st.prepare(db, L"SELECT DISTINCT model FROM voice_guesses ORDER BY model")) {
             set_err(db, err, errn, L"Reading the models");
@@ -409,7 +410,7 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
         wchar_t found[kMaxModels * 2][kNameChars];
         int nfound = 0;
         while (st.step() == SQLITE_ROW && nfound < kMaxModels * 2) copy_name(found[nfound++], st.col_text(0));
-        for (int k = 0; k < 3; ++k) copy_name(out->model[out->models++], known[k]);
+        for (int k = 0; k < 4; ++k) copy_name(out->model[out->models++], known[k]);
         for (int i = 0; i < nfound && out->models < kMaxModels; ++i) {
             bool dup = false;
             for (int k = 0; k < out->models; ++k) dup = dup || same_name(found[i], out->model[k]);
@@ -880,10 +881,10 @@ int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max) {
         while (st.step() == SQLITE_ROW && nm < kMaxModels * 2) copy_name(models[nm++], st.col_text(0));
     }
     // Known candidates first, in the list's order.
-    const wchar_t* known[3] = {kEnrolledModel, kLearnedModel, kLiveModel};
+    const wchar_t* known[4] = {kEnrolledModel, kLearnedModel, kTrainedModel, kLiveModel};
     wchar_t order[kMaxModels * 2][kNameChars];
     int32_t no = 0;
-    for (int k = 0; k < 3; ++k)
+    for (int k = 0; k < 4; ++k)
         for (int32_t i = 0; i < nm; ++i)
             if (same_name(models[i], known[k])) copy_name(order[no++], models[i]);
     for (int32_t i = 0; i < nm; ++i) {

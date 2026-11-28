@@ -11,6 +11,8 @@ namespace Listener;
 ///   wespeaker-enrolled  the enrolled fingerprints (voices\*.json), raw best match at SpeakerThreshold;
 ///   wespeaker-learned   the same voiceprint against the running averages the labelling window keeps in
 ///                       voice_profiles (voiceid.dll decides);
+///   wespeaker-trained   a softmax layer over the voiceprint trained on every identified clip, Not speech included
+///                       (VoiceHead.cs), retrained as the labels change; open clips without its guess get one then;
 ///   live                the tag actually stored in percepts.speaker.
 /// Clips under one second are stored with no voiceprint and no describer guesses. Nothing here changes the live tag.
 /// Labelling happens in VoiceLabeller.exe. Unlabelled clips and their files go at the retention age (Prune).
@@ -19,8 +21,14 @@ public sealed class ClipStore
 {
     public const string EnrolledModel = "wespeaker-enrolled";
     public const string LearnedModel = "wespeaker-learned";
+    public const string TrainedModel = "wespeaker-trained";
     public const string LiveModel = "live";
     const string Describer = "wespeaker-resnet34";
+    // How often the daemon looks for new labels to retrain the trained candidate on.
+    static readonly TimeSpan HeadCheck = TimeSpan.FromMinutes(1);
+
+    readonly VoiceHead _head = new();
+    string? _headLabels;   // the labels the trained candidate last trained on (count, newest, checksum)
 
     readonly SqliteConnection _db;
     readonly object _gate;
@@ -87,6 +95,7 @@ public sealed class ClipStore
             path = Path.Combine(day, $"{perceptId}.wav");
             WriteWav(path, speech);
             (string Name, float Score)? learned = print != null && _learned ? Decide(print) : null;
+            var trained = print != null ? _head.Guess(print) : null;
             var isScore = Random.Shared.NextDouble() < _scoreShare;
             lock (_gate)
             {
@@ -107,7 +116,7 @@ public sealed class ClipStore
                 var clipId = (long)(cmd.ExecuteScalar() ?? 0L);
                 cmd.Parameters.Clear();
                 cmd.CommandText = "INSERT INTO voice_guesses (clip_id, model, guess, score, guessed_at) VALUES (@clip, @model, @guess, @score, @at)";
-                foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned), (LiveModel, live) })
+                foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned), (TrainedModel, trained), (LiveModel, live) })
                 {
                     if (guess is not { } g) continue;
                     cmd.Parameters.Clear();
@@ -136,6 +145,7 @@ public sealed class ClipStore
     public int Describe(IEnumerable<long> clipIds, SpeakerId speakerId)
     {
         var described = 0;
+        if (_head.Classes.Count == 0) RefreshHead(backfill: false);
         foreach (var clipId in clipIds)
         {
             string? path = null;
@@ -155,6 +165,7 @@ public sealed class ClipStore
                 var print = match?.Print ?? speakerId.Voiceprint(speech);
                 (string Name, float Score)? enrolled = match is { } m ? (m.Name, m.Score) : null;
                 var learned = _learned ? Decide(print) : null;
+                var trained = _head.Guess(print);
                 var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 lock (_gate)
                 {
@@ -168,7 +179,7 @@ public sealed class ClipStore
                     cmd.ExecuteNonQuery();
                     cmd.CommandText = "INSERT INTO voice_guesses (clip_id, model, guess, score, guessed_at) VALUES (@id, @model, @guess, @score, @at) " +
                                       "ON CONFLICT (clip_id, model) DO UPDATE SET guess = excluded.guess, score = excluded.score, guessed_at = excluded.guessed_at";
-                    foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned) })
+                    foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned), (TrainedModel, trained) })
                     {
                         if (guess is not { } g) continue;
                         cmd.Parameters.Clear();
@@ -186,6 +197,96 @@ public sealed class ClipStore
             catch (Exception ex) { _log($"Clip store: clip {clipId} not described: {ex.Message}"); }
         }
         return described;
+    }
+
+    /// <summary>Keeps the trained candidate current in the daemon: retrains a minute after the labels change.</summary>
+    public void StartTraining(CancellationToken ct) => _ = Task.Run(async () =>
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try { RefreshHead(backfill: true); }
+            catch (Exception ex) { _log($"Clip store: trained candidate not retrained: {ex.Message}"); }
+            try { await Task.Delay(HeadCheck, ct); } catch (OperationCanceledException) { return; }
+        }
+    }, ct);
+
+    /// <summary>
+    /// Retrains the trained candidate when the identified clips changed since it last trained (added, relabelled or
+    /// un-identified). With backfill, open clips with a voiceprint and no trained guess then get one, made before any
+    /// label of theirs exists, as every guess is. Returns whether it retrained.
+    /// </summary>
+    public bool RefreshHead(bool backfill)
+    {
+        const string Labelled = "FROM voice_clips WHERE identified_at IS NOT NULL AND voiceprint IS NOT NULL AND owner IS NOT NULL " +
+                                "AND owner <> 'Split' COLLATE NOCASE";
+        var rows = new List<(string Owner, float[] Print)>();
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "SELECT count(*) || '|' || coalesce(max(identified_at), '') || '|' || " +
+                              "coalesce(sum((id % 9973) * (length(owner) * 131 + unicode(lower(owner)))), 0) " + Labelled;
+            var labels = (string)cmd.ExecuteScalar()!;
+            if (labels == _headLabels) return false;
+            _headLabels = labels;
+            cmd.CommandText = "SELECT owner, voiceprint " + Labelled;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var blob = (byte[])r[1];
+                var print = new float[blob.Length / 4];
+                Buffer.BlockCopy(blob, 0, print, 0, blob.Length);
+                rows.Add((r.GetString(0), print));
+            }
+        }
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        if (!_head.Train(rows)) return false;
+        var guessed = 0;
+        if (backfill)
+        {
+            var open = new List<(long Id, float[] Print)>();
+            lock (_gate)
+            {
+                using var cmd = _db.CreateCommand();
+                cmd.CommandText = "SELECT c.id, c.voiceprint FROM voice_clips c WHERE c.identified_at IS NULL AND c.voiceprint IS NOT NULL " +
+                                  "AND NOT EXISTS (SELECT 1 FROM voice_guesses g WHERE g.clip_id = c.id AND g.model = @model)";
+                cmd.Parameters.AddWithValue("@model", TrainedModel);
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var blob = (byte[])r[1];
+                    var print = new float[blob.Length / 4];
+                    Buffer.BlockCopy(blob, 0, print, 0, blob.Length);
+                    open.Add((r.GetInt64(0), print));
+                }
+            }
+            if (open.Count > 0)
+            {
+                var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                lock (_gate)
+                {
+                    using var tx = _db.BeginTransaction();
+                    using var cmd = _db.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "INSERT INTO voice_guesses (clip_id, model, guess, score, guessed_at) VALUES (@id, @model, @guess, @score, @at) " +
+                                      "ON CONFLICT (clip_id, model) DO NOTHING";
+                    foreach (var (id, print) in open)
+                    {
+                        if (_head.Guess(print) is not { } g) continue;
+                        cmd.Parameters.Clear();
+                        cmd.Parameters.AddWithValue("@id", id);
+                        cmd.Parameters.AddWithValue("@model", TrainedModel);
+                        cmd.Parameters.AddWithValue("@guess", g.Name);
+                        cmd.Parameters.AddWithValue("@score", g.Score);
+                        cmd.Parameters.AddWithValue("@at", now);
+                        guessed += cmd.ExecuteNonQuery();
+                    }
+                    tx.Commit();
+                }
+            }
+        }
+        _log($"Clip store: trained candidate on {rows.Count} labelled clips ({string.Join(", ", _head.Classes)}) in " +
+             $"{clock.Elapsed.TotalSeconds:0.0}s{(guessed > 0 ? $"; guessed {guessed} open clip(s)" : "")}.");
+        return true;
     }
 
     /// <summary>The learned candidate's guess: the voice whose running average this print clears by the widest margin,
