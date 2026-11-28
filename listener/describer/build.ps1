@@ -2,7 +2,7 @@
 .SYNOPSIS
     Build describer.exe, the home-built voice describer's tools (FLAC decoding, feature preparation, training),
     with MSVC and, for the graphics card backend, the CUDA toolkit (nvcc, static runtime). Nothing else beyond
-    Windows itself (bcrypt for the MD5 check).
+    Windows itself (bcrypt for the MD5 check, user32 to see which window is in front).
     Keep this file ASCII-only (Windows PowerShell 5.1 reads BOM-less scripts as ANSI).
 .PARAMETER NoCuda
     Leave out the graphics card backend (CUDA). Without it, or without nvcc on the path, training runs on the CPU.
@@ -43,7 +43,7 @@ function Invoke-Tool([string] $Exe, [string[]] $ToolArgs) {
 
 try {
     $sources = Get-ChildItem -LiteralPath $here -Filter *.cpp | ForEach-Object { $_.FullName }
-    $libs = @('bcrypt.lib')
+    $libs = @('bcrypt.lib', 'user32.lib')
     $useCuda = -not $NoCuda -and $env:CUDA_PATH -and (Get-Command nvcc.exe -ErrorAction SilentlyContinue)
     if ($useCuda) {
         # The graphics card backend: sm_120 is the RTX 50 series. Static CUDA runtime, so describer.exe needs only the driver.

@@ -236,8 +236,10 @@ candidate with its own trust rating, and take over only if it earns it.
   - Each step takes random 2-second crops, a random reader each time.
   - It can mix the room's own sounds under the speech (`noise <store>`), using a noise store
     made by `describer noise-prep` from clips labelled Not speech.
-  - It runs below normal priority and pauses (with a checkpoint) while a League of Legends match
-    is running.
+  - It runs below normal priority. It pauses (with a checkpoint) while a game's window is in front:
+    League of Legends and WoW, plus any `pause-for <program.exe>`.
+  - The feature store is mapped rather than read in, so the 960-hour one (28 GB) takes memory only
+    as training touches it.
 - `clips.cpp`: `describer prints <model> <list> <out>` makes voiceprints for the listener's WAV
   clips, so both describers can be scored on the same labelled clips.
 

@@ -4,7 +4,7 @@
 #include "net.h"
 
 #include <windows.h>
-#include <tlhelp32.h>
+
 
 #include <algorithm>
 #include <chrono>
@@ -164,7 +164,6 @@ struct Utt {
 };
 
 struct Store {
-    std::vector<uint8_t> feat;
     std::vector<Utt> train, held;
     std::vector<std::vector<int>> bySpeaker;    // indexes into train
     std::vector<std::string> names;
@@ -200,17 +199,29 @@ struct Store {
         uint64_t need = 0;
         for (auto& u : train) need = std::max(need, (u.offset + u.frames) * kBands);
         for (auto& u : held) need = std::max(need, (u.offset + u.frames) * kBands);
-        FILE* ff = _wfopen(featPath.c_str(), L"rb");
-        if (!ff) return false;
-        feat.resize(need);
-        size_t got = fread(feat.data(), 1, need, ff);
-        fclose(ff);
-        return got == need;
+        // Mapped, not read in: Windows pages in what training touches and takes it back when other programs need
+        // the memory, so the 960-hour store (28 GB) never crowds the machine.
+        file = CreateFileW(featPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER size;
+        if (!GetFileSizeEx(file, &size) || (uint64_t)size.QuadPart < need) return false;
+        map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!map) return false;
+        data = (const uint8_t*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        return data != nullptr;
     }
+    ~Store() {
+        if (data) UnmapViewOfFile(data);
+        if (map) CloseHandle(map);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+    const uint8_t* data = nullptr;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    HANDLE map = nullptr;
 };
 
 void fill(const Store& st, const Utt& u, int start, int T, float* dst) {
-    const uint8_t* s = st.feat.data() + (u.offset + start) * kBands;
+    const uint8_t* s = st.data + (u.offset + start) * kBands;
     for (size_t i = 0; i < (size_t)T * kBands; i++) dst[i] = dequantise(s[i]);
 }
 
@@ -243,16 +254,23 @@ void mix_noise(const Store& noise, std::mt19937_64& rng, float* x, int T, std::v
 
 }  // namespace
 
-// True while any of the named programs runs (a game in a match): training then waits, so it never costs a frame.
+// True while the window in front belongs to one of the named programs (a game being played): training then waits,
+// so it never costs a frame. A game left open behind other windows does not hold training up.
 bool game_running(const std::vector<std::wstring>& names, std::wstring* which) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof pe;
+    HWND w = GetForegroundWindow();
+    DWORD pid = 0;
+    if (!w || !GetWindowThreadProcessId(w, &pid) || !pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    wchar_t path[MAX_PATH];
+    DWORD len = MAX_PATH;
     bool found = false;
-    for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe))
-        for (auto& n : names) if (!_wcsicmp(pe.szExeFile, n.c_str())) { found = true; *which = n; }
-    CloseHandle(snap);
+    if (QueryFullProcessImageNameW(h, 0, path, &len)) {
+        const wchar_t* exe = wcsrchr(path, L'\\');
+        exe = exe ? exe + 1 : path;
+        for (auto& n : names) if (!_wcsicmp(exe, n.c_str())) { found = true; *which = n; }
+    }
+    CloseHandle(h);
     return found;
 }
 
@@ -308,7 +326,7 @@ int train(const TrainOptions& o) {
         seen += B;
         net.backward();
         net.step(lr, o.wd, step);
-        if (step % 100 == 0) {
+        if (step % 100 == 1) {      // before the first step too, so a game already in front is never disturbed
             std::wstring game;
             if (game_running(o.pauseFor, &game)) {
                 be->sync();
