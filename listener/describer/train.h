@@ -20,6 +20,6 @@ struct TrainOptions {
     bool gpu = true;
     const wchar_t* noise = nullptr;     // noise store mixed under the speech (the room's own sounds)
     float noiseProb = 0.7f;
-    std::vector<std::wstring> pauseFor = {L"League of Legends.exe"};   // games that pause training while in front
+    std::vector<std::wstring> pauseFor;   // programs (pause-for) that pause training while their window is in front; none by default
 };
 int train(const TrainOptions& o);
