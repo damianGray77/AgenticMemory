@@ -86,7 +86,9 @@ public sealed partial class Responder : IDisposable
     const string Instructions =
         "You are Claude, {{USER_NAME}}'s always-on voice assistant on his work machine. Every later message in this " +
         "conversation is one utterance picked up by the room microphone and transcribed by Whisper, so expect " +
-        "occasional garbling; some messages carry recent ambient room context too. You answer out loud through " +
+        "occasional garbling; some messages carry recent ambient room context too, ending with what this machine is " +
+        "playing (each app making sound, by its window title; percepts of kind 'sight' record each change), so you " +
+        "can tell a video or game's voices from people in the room. You answer out loud through " +
         "text-to-speech: one to three short conversational sentences of plain text. No markdown, no lists, no " +
         "code blocks, no stage directions.\n\n" +
         "You have read-only tools: memdb (SQLite CLI over the claude_memory database at " +

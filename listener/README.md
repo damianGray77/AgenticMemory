@@ -121,6 +121,24 @@ and voice enrollment (step 4) are always manual.
   same sound again adds none. On one machine, 200 such clips from a day came out 40% "Speech", 30%
   "Music", the rest animals, a heartbeat, a car and the like. Separately, the sound tagger still
   writes one `sound` percept per change of the room's scene, held `SoundHoldSeconds` (10 s).
+- `Playing*`: what this machine is playing. The microphone hears a video's narrator and a person
+  in the room the same way, so the listener also watches its own speakers. Windows keeps a level meter
+  for each app's sound on each output device. Every half second the listener reads them all; an app
+  counts as playing once it has been audible for `PlayingMinSeconds` (2 s: a notification ping is not
+  a film) and until `PlayingHoldSeconds` (10 s) after it last was. Each change of what is playing, or
+  of a playing window's title, writes a `sight` percept ("Playing: Firefox: Human evolution
+  documentary - YouTube; World of Warcraft", or "Nothing playing") and counts as a change of scene
+  for noticing. The noticer gets the last one before its window. The voice brain's room context ends
+  with what is playing now. Both are told that voices matching a playing video or game most likely
+  come from it, whatever name they are tagged with. Only meters and window titles are read: no
+  audio, no pictures. Browsers and chat apps play sound from a helper process; the title comes from
+  the parent process of the same name, and for a browser it is the front tab, usually but not always
+  the one playing. The listener's own voice and Windows' system sounds are never counted, and it
+  keeps to the MUTE file like the microphone does. `PlayingIgnore` names apps never reported: by
+  default the audio mixers that re-play every other app's sound (Elgato Wave Link, VoiceMeeter).
+  Add any app whose titles should stay off the log. On one machine it costs about 0.5% of one
+  CPU core. `Listener.exe playing [seconds]` prints every app's meter and the name it would get,
+  then each change for the seconds given, and writes nothing.
 - The self-hearing protections (it leaves the mic open while speaking, for barge-in) are not
   settings: while its TTS plays plus a 4 s echo tail (counted from when the speech was heard, not
   from when its transcription finished), anything scoring close to its own voiceprint is tagged

@@ -20,7 +20,7 @@ Database CLI: `"{{MEMDB_POSIX}}" -e "<SQL>"`. Start with `SELECT now();` and rem
 - **What the room has been like.**
   `SELECT heard_at, kind, speaker, LEFT(content, 200) FROM percepts WHERE heard_at > '<last look>' ORDER BY heard_at DESC LIMIT 60;`
   `SELECT noticed_at, content FROM noticings WHERE noticed_at > '<last look>' ORDER BY noticed_at;`
-  Speech is transcribed roughly, so read it as an impression, never as quotes. Rows with `kind = 'sound'` are what the room sounded like when nobody spoke.
+  Speech is transcribed roughly, so read it as an impression, never as quotes. Rows with `kind = 'sound'` are what the room sounded like when nobody spoke. Rows with `kind = 'sight'` say what this machine was playing from then on (each app making sound, by its window title, or 'Nothing playing'): voices heard while a video or game plays are most likely its, whatever name they carry.
 - **What was worked on.**
   `SELECT n.id, n.session_id, n.note_type, n.created_at, n.title FROM session_notes n WHERE n.created_at > datetime(now(), '-1 day') ORDER BY n.created_at;`
   then `SELECT content FROM session_notes WHERE id = <id>;` for one that catches you. Other sessions wrote these while working; they are the day's record.

@@ -640,8 +640,8 @@ CREATE TRIGGER IF NOT EXISTS reflections_fts_au AFTER UPDATE OF title, content O
 -- A continuous local pipeline (WASAPI mic -> Silero VAD -> Whisper, reused from
 -- EmailTodo's Transcriber) writes what it hears as timestamped rows; sessions and
 -- the nightly reflection pass read them. The text is here; each speech clip's
--- audio is kept on disk for voice identification (voice_clips, below). kind 'sound' is reserved for a future audio-tagging fork (YAMNet) and
--- 'sight' for a future webcam v2. A MUTE file in {{LISTENER_ROOT_WIN}} silences capture.
+-- audio is kept on disk for voice identification (voice_clips, below). kind 'sound' is what the room sounded like (YAMNet labels), and
+-- 'sight' for what this machine is playing (NowPlaying: one row per change, by app and window title, or 'Nothing playing'; no pictures). A MUTE file in {{LISTENER_ROOT_WIN}} silences capture.
 -- Retention: the listener prunes rows older than percept_retention_days
 -- (consolidation_config, default 14) on start and daily.
 -- ---------------------------------------------------------------------------

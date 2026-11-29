@@ -62,6 +62,21 @@ if (args.Length >= 1 && args[0].Equals("asr-test", StringComparison.OrdinalIgnor
     return;
 }
 
+// "Listener.exe playing [seconds]" shows what the now-playing watcher sees: each app's meter once, then every change
+// of what is playing for the seconds given (default 60), with the listener's own settings. Reads only meters and
+// window titles; writes nothing.
+if (args.Length >= 1 && args[0].Equals("playing", StringComparison.OrdinalIgnoreCase))
+{
+    foreach (var (pid, process, peak, name) in NowPlaying.Sample())
+        Console.WriteLine($"  {process,-20} pid {pid,-7} peak {peak:0.0000}  {name}");
+    var watchFor = args.Length > 1 && int.TryParse(args[1], out var playingSeconds) ? playingSeconds : 60;
+    Console.WriteLine($"Watching for {watchFor} s (hold {config.PlayingHoldSeconds:0.#} s, at least {config.PlayingMinSeconds:0.#} s to count)...");
+    using (new NowPlaying(config.PlayingHoldSeconds, config.PlayingMinSeconds, config.PlayingIgnore, () => false,
+        d => Console.WriteLine($"{DateTime.Now:HH:mm:ss} {d}"), Console.WriteLine))
+        await Task.Delay(TimeSpan.FromSeconds(watchFor));
+    return;
+}
+
 // "Listener.exe mic-test [seconds] [folder]" records one reading three ways at once, to hear what each step between
 // the mic and a saved clip does to it: 1-as-recorded-48k.wav (the mic as Windows gives it to any app, OBS included),
 // 2-listener-16k.wav (Windows' conversion to the 16 kHz the listener hears), and 3-lifted-16k.wav (that with the
@@ -525,6 +540,7 @@ Embedder? embedder = null;     // one MiniLM instance shared by the addressee de
 Salience? salience = null;     // the day-mind's attention gate: local, per-percept, free
 Brain? noticer = null;         // the small persistent model the gate wakes to write a noticing
 SoundTagger? soundTagger = null;   // YAMNet: the room's scenes, and the sound of each clip that was not speech
+NowPlaying? nowPlaying = null;     // which apps on this machine are playing sound, by window title
 var clipSoundIgnore = new HashSet<string>(config.ClipSoundIgnore, StringComparer.OrdinalIgnoreCase);
 var lastHeardAt = DateTime.MinValue;     // when speech was last transcribed: "quiet" means a lull here
 var speaking = false;                    // true while Claude's own TTS is playing (set by the responder)
@@ -918,6 +934,22 @@ void Scene(string labels)
     if (salience != null) Notice(salience.AddScene(perceptId));
 }
 
+// What this machine is playing changed (NowPlaying): one 'sight' row, so every reader of the log can tell a video's
+// voices from the room's. It counts as a change of scene for the salience gate.
+void Playing(string description)
+{
+    var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+    var perceptId = Insert("INSERT INTO percepts (kind, heard_at, content, source, created_at) VALUES ('sight', @at, @text, 'listener', @at)",
+        ("@at", now), ("@text", description));
+    Log(description);
+    if (salience != null) Notice(salience.AddScene(perceptId));
+}
+
+// The newest 'sight' row at or before a percept: what was playing then, for a window that starts after it was written.
+string? PlayingAt(long perceptId)
+    => Scalar("SELECT heard_at || ' [sight] ' || content FROM percepts WHERE kind = 'sight' AND id <= @id ORDER BY id DESC LIMIT 1",
+        ("@id", perceptId)) as string;
+
 // The noticer's standing orders: register, never interpret. Interpretation (connecting days,
 // opening questions) belongs to the reflection pass; the noticer is a journal, not a judge.
 const string NoticerInstructions =
@@ -929,7 +961,12 @@ const string NoticerInstructions =
     "it does not know or is unsure of -- a call, a video, a visitor; [sound] is what the room sounded like when no " +
     "words were heard: a sound classifier's labels, for the room's scene as it changes, and for each stretch of sound " +
     "the listener took for speech until it found no voice in it (several in a row with the same label are one sound " +
-    "going on; 'Speech' there means voices too faint or muddy to make out). Write ONE quiet observation about the window: one or two sentences " +
+    "going on; 'Speech' there means voices too faint or muddy to make out); [sight] is what this machine was playing " +
+    "from then on: each app whose sound was coming out of the speakers, with its window's title ('Playing: Google " +
+    "Chrome: <video title> - YouTube'), or 'Nothing playing'. A window may open with the last [sight] line from " +
+    "before it. While something is playing, voices that match it (a narrator, a film's dialogue, a streamer, a game) " +
+    "are most likely coming from it, whatever name they are tagged with, [claude] and [{{USER_NAME_LOWER}}] included; " +
+    "a browser's title is its front tab, which is usually but not always the one playing. Write ONE quiet observation about the window: one or two sentences " +
     "of plain prose registering what happened or what changed. Never interpret motives, never advise, never " +
     "address anyone, never quote long passages. If nothing in the window is genuinely worth a line, reply " +
     "with a single hyphen: -. Never use tools. Reply only with the observation (or the hyphen), nothing else. " +
@@ -1032,6 +1069,9 @@ async Task NoticeAsync(long from, long to, float score)
             while (reader.Read()) lines.Add(reader.GetString(0));
         }
         if (lines.Count == 0) return;
+        // What was playing when the window opened, if the window itself does not say: the row that says so may be
+        // hours older than the window.
+        if (!lines[0].Contains(" [sight] ") && PlayingAt(from) is { } before) lines.Insert(0, before);
         var reply = (await noticer!.AskAsync(string.Join("\n", lines), TimeSpan.FromSeconds(90)))?.Trim();
         if (string.IsNullOrEmpty(reply) || reply == "-") return;
         // A truly puzzling window may carry an [ASK] line: a short question the noticer wants to put
@@ -1095,6 +1135,7 @@ string RecentContext()
         using var reader = cmd.ExecuteReader();
         while (reader.Read()) lines.Add(reader.GetString(0));
         lines.Reverse();
+        if (nowPlaying?.Current is { Length: > 0 } current) lines.Add($"Now, on this machine: {current}");
         return lines.Count > 0 ? string.Join("\n", lines) : "(nothing yet)";
     }
 }
@@ -1290,6 +1331,15 @@ if (args.Length >= 2 && args[0].Equals("replay", StringComparison.OrdinalIgnoreC
     Log("Replay done.");
     return;
 }
+
+// What this machine is playing, by app and window title: only the output meters and the titles are read. It keeps
+// to the mute flag like the microphone does.
+using var playing = config.PlayingEnabled
+    ? new NowPlaying(config.PlayingHoldSeconds, config.PlayingMinSeconds, config.PlayingIgnore, () => Volatile.Read(ref muted),
+        Playing, Log, Scalar("SELECT content FROM percepts WHERE kind = 'sight' ORDER BY id DESC LIMIT 1") as string)
+    : null;
+nowPlaying = playing;
+if (playing != null) Log($"Now playing: watching each app's output (hold {config.PlayingHoldSeconds:0.#} s, at least {config.PlayingMinSeconds:0.#} s to count).");
 
 while (true)
 {
@@ -1525,6 +1575,20 @@ sealed class Config
         "thank you", "thanks", "thank you for watching", "thanks for watching",
         "you", "bye", "bye-bye", "goodbye", "the end", "so", "woo", "oh",
     ];
+
+    // ---- What the machine is playing (NowPlaying: each app's output meter and its window title) ----
+    /// <summary>Write a 'sight' percept each time the set of apps playing sound, or one of their window titles,
+    /// changes ("Playing: Google Chrome: Human evolution documentary - YouTube"), so a narrator reads as a video.</summary>
+    public bool PlayingEnabled { get; set; } = true;
+    /// <summary>An app stops counting as playing this long after it was last audible (pauses in speech are not the end).</summary>
+    public double PlayingHoldSeconds { get; set; } = 10;
+    /// <summary>An app counts as playing once it has been audible this long (a notification ping is not a film).</summary>
+    public double PlayingMinSeconds { get; set; } = 2;
+    /// <summary>Process names (with or without .exe) never reported, whatever they play. Audio mixers that re-play
+    /// every other app's sound (and the microphone's monitor) would otherwise always be "playing"; add any app whose
+    /// titles should stay off the log.</summary>
+    public string[] PlayingIgnore { get; set; } =
+        ["Elgato.WaveLink", "voicemeeter", "voicemeeterpro", "voicemeeter8", "voicemeeter8x64"];
 
     // ---- Non-speech sound labelling (YAMNet in .\models\yamnet) ----
     public bool EnableSoundTags { get; set; } = true;

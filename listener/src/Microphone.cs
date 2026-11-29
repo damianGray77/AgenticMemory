@@ -143,7 +143,7 @@ public sealed class Microphone : IDisposable
 
     // ---- WASAPI, the parts used here (mmdeviceapi.h, audioclient.h and propsys.h) ----
 
-    static readonly Guid EnumeratorId = new("BCDE0395-E52F-467C-8E3D-C4579291692E");   // CLSID_MMDeviceEnumerator
+    internal static readonly Guid EnumeratorId = new("BCDE0395-E52F-467C-8E3D-C4579291692E");   // CLSID_MMDeviceEnumerator
     static readonly PropertyKey FriendlyName = new() { FormatId = new("A45C254E-DF1C-4EFD-8020-67D146A850E0"), PropertyId = 14 };   // PKEY_Device_FriendlyName
     const int CaptureFlow = 1;                  // eCapture
     const int ConsoleRole = 0;                  // eConsole
@@ -174,7 +174,7 @@ public sealed class Microphone : IDisposable
         public ushort ExtraSize;
     }
 
-    struct PropertyKey
+    internal struct PropertyKey
     {
         public Guid FormatId;
         public int PropertyId;
@@ -182,7 +182,7 @@ public sealed class Microphone : IDisposable
 
     // PROPVARIANT: a type tag, then the value (here, a pointer to a string) in a union as wide as two pointers.
     [StructLayout(LayoutKind.Sequential)]
-    struct PropVariant
+    internal struct PropVariant
     {
         public ushort Type;
         ushort _reserved1, _reserved2, _reserved3;
@@ -195,7 +195,7 @@ public sealed class Microphone : IDisposable
 
     // The methods in the order of the vtable; the ones not called are declared only to keep their place.
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IMMDeviceEnumerator
+    internal interface IMMDeviceEnumerator
     {
         IMMDeviceCollection EnumAudioEndpoints(int dataFlow, int stateMask);
         IMMDevice GetDefaultAudioEndpoint(int dataFlow, int role);
@@ -203,14 +203,14 @@ public sealed class Microphone : IDisposable
     }
 
     [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IMMDeviceCollection
+    internal interface IMMDeviceCollection
     {
         uint GetCount();
         IMMDevice Item(uint index);
     }
 
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IMMDevice
+    internal interface IMMDevice
     {
         [return: MarshalAs(UnmanagedType.IUnknown)]
         object Activate(ref Guid iid, int clsCtx, IntPtr activationParams);
@@ -220,7 +220,7 @@ public sealed class Microphone : IDisposable
     }
 
     [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IPropertyStore
+    internal interface IPropertyStore
     {
         uint GetCount();
         void GetAt(uint index, out PropertyKey key);

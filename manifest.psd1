@@ -59,6 +59,7 @@
         'src\ClipStore.cs'
         'src\Embedder.cs'
         'src\Microphone.cs'
+        'src\NowPlaying.cs'
         'src\Program.cs'
         'src\PronunciationLexicon.cs'
         'src\Responder.cs'
