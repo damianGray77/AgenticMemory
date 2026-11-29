@@ -635,11 +635,13 @@ void Heard(string text, float[] speech)
     // fingerprint knows: a person, "not speech", or "other" when it is unsure (SpeakerTrainedBar).
     string? trainedNamed = null;   // which: " trained" (over WeSpeaker's print) or " home" (over the home-built one)
     var trainedUnsure = false;   // its guess was under the bar: tagged "other", but it has not said this is anyone else
+    string? trainedGuess = null;   // its top guess, under the bar or not (lower case)
     if (speaker != "claude" && clipStore?.DeciderTag(print, homePrint) is { } tag)
     {
         (speaker, score) = (tag.Name, tag.Score);
         trainedNamed = tag.Model == ClipStore.HomeModel ? " home" : " trained";
         trainedUnsure = score < config.SpeakerTrainedBar;
+        trainedGuess = tag.Guess;
     }
     // Self-bias: while Claude's own TTS plays (and a breath after, for the echo tail), the mic is
     // mostly hearing Claude -- and its voice through cheap laptop speakers cross-matches humans
@@ -675,6 +677,11 @@ void Heard(string text, float[] speech)
         // no echoes left to chain, and a fragment matching the stale claude print is the room or the
         // human -- never upgrade it to claude, or a real "Claude, do X" gets eaten as self-speech.
         && (selfTalk == (lastVoice == "claude"))
+        // When a trained candidate names the voices, its own top guess must be that voice too: under its bar it is
+        // unsure, not silent, and a clip it leaned towards someone else (the game, a second person) or confidently
+        // called Other must not become the last voice just by sounding near it (measured after 2026-11-28 10:16: 11
+        // of 50 such upgrades went against the candidate's guess, 4 of them League of Legends turned into the owner).
+        && (trainedNamed == null || trainedGuess == lastVoice)
         && (DateTime.Now - lastVoiceAt).TotalSeconds <= config.SpeakerStickSeconds
         && SpeakerId.Cosine(print, lastPrint) >= config.SpeakerStickThreshold)
     {

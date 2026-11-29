@@ -25,6 +25,8 @@ public sealed class Brain : IDisposable
     Process? _proc;
     TaskCompletionSource<string>? _turn;
     Action<string>? _onText;                 // live text deltas for the current turn (streamed TTS)
+    Action? _onTextEnd;                      // a text block ended (a tool call may follow)
+    readonly HashSet<int> _textBlocks = [];  // the current message's content blocks that are text, by index
     readonly StringBuilder _texts = new();   // assistant text accumulated for the current turn
     int _turns;
     DateTime _born;
@@ -49,15 +51,16 @@ public sealed class Brain : IDisposable
     }
 
     /// <summary>One spoken turn: send the utterance, get the reply text. onText receives the raw
-    /// text deltas as the model produces them (for speaking sentences before the turn finishes).
-    /// Null on timeout/failure (the session is recycled, so the next ask starts clean).</summary>
-    public async Task<string?> AskAsync(string message, TimeSpan patience, Action<string>? onText = null)
+    /// text deltas as the model produces them (for speaking sentences before the turn finishes), and onTextEnd the
+    /// end of each text block: the sentence before a tool call ends its block with nothing after it, and would
+    /// otherwise wait for the tool. Null on timeout/failure (the session is recycled, so the next ask starts clean).</summary>
+    public async Task<string?> AskAsync(string message, TimeSpan patience, Action<string>? onText = null, Action? onTextEnd = null)
     {
         try
         {
             await EnsureStartedAsync();
             var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            lock (_gate) { _turn = tcs; _texts.Clear(); _onText = onText; }
+            lock (_gate) { _turn = tcs; _texts.Clear(); _onText = onText; _onTextEnd = onTextEnd; }
             await SendAsync(message);
             var done = await Task.WhenAny(tcs.Task, Task.Delay(patience));
             if (done != tcs.Task)
@@ -75,7 +78,7 @@ public sealed class Brain : IDisposable
             Kill();
             return null;
         }
-        finally { lock (_gate) { _turn = null; _onText = null; } }
+        finally { lock (_gate) { _turn = null; _onText = null; _onTextEnd = null; } }
     }
 
     async Task EnsureStartedAsync()
@@ -146,14 +149,29 @@ public sealed class Brain : IDisposable
         {
             // A raw API delta: the text arrives word-by-word, which is what lets the mouth start
             // speaking sentence one while sentence three is still being thought up.
-            if (root.TryGetProperty("event", out var ev)
-                && ev.TryGetProperty("type", out var et) && et.GetString() == "content_block_delta"
+            if (!root.TryGetProperty("event", out var ev) || !ev.TryGetProperty("type", out var et)) return;
+            var evType = et.GetString();
+            var index = ev.TryGetProperty("index", out var ix) && ix.ValueKind == JsonValueKind.Number ? ix.GetInt32() : -1;
+            if (evType == "message_start")
+                lock (_gate) _textBlocks.Clear();
+            else if (evType == "content_block_start")
+            {
+                if (ev.TryGetProperty("content_block", out var cb) && cb.TryGetProperty("type", out var cbt) && cbt.GetString() == "text")
+                    lock (_gate) _textBlocks.Add(index);
+            }
+            else if (evType == "content_block_delta"
                 && ev.TryGetProperty("delta", out var delta)
                 && delta.TryGetProperty("type", out var dt) && dt.GetString() == "text_delta")
             {
                 Action<string>? onText;
                 lock (_gate) onText = _onText;
                 onText?.Invoke(delta.GetProperty("text").GetString() ?? "");
+            }
+            else if (evType == "content_block_stop")
+            {
+                Action? onTextEnd = null;
+                lock (_gate) if (_textBlocks.Remove(index)) onTextEnd = _onTextEnd;
+                onTextEnd?.Invoke();
             }
         }
         else if (type == "assistant")
@@ -164,7 +182,10 @@ public sealed class Brain : IDisposable
                 lock (_gate)
                     foreach (var block in content.EnumerateArray())
                         if (block.TryGetProperty("type", out var bt) && bt.GetString() == "text")
+                        {
+                            if (_texts.Length > 0 && !char.IsWhiteSpace(_texts[^1])) _texts.Append(' ');
                             _texts.Append(block.GetProperty("text").GetString());
+                        }
         }
         else if (type == "result")
         {

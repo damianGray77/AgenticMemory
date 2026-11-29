@@ -287,7 +287,7 @@ public sealed partial class Responder : IDisposable
         var clock = Stopwatch.StartNew();
         // Speech streams: the mouth starts on sentence one while the brain is still writing.
         var stream = new SpokenStream(this);
-        var reply = await _brain.AskAsync(message, TimeSpan.FromSeconds(60), stream.OnText);
+        var reply = await _brain.AskAsync(message, TimeSpan.FromSeconds(60), stream.OnText, stream.OnTextEnd);
         await stream.FinishAsync();
         // Taken only by a reply the brain accepts: an overheard line (or Claude's own echo) declined
         // with [NOT_FOR_ME] leaves the question waiting for the real answer.
@@ -311,7 +311,7 @@ public sealed partial class Responder : IDisposable
             stream = new SpokenStream(this);
             reply = await _brain.AskAsync(
                 "That message WAS addressed to you -- {{USER_NAME}} used your wake word. Answer it now, with no control marker.",
-                TimeSpan.FromSeconds(60), stream.OnText);
+                TimeSpan.FromSeconds(60), stream.OnText, stream.OnTextEnd);
             await stream.FinishAsync();
             if (stream.NotForMe || (!stream.SpokeAnything && string.IsNullOrEmpty(reply)))
             {
@@ -532,6 +532,19 @@ public sealed partial class Responder : IDisposable
                     _decided = true;
                 }
                 if (!_silent) EmitSentences(final: false);
+            }
+        }
+
+        /// <summary>A text block ended. The brain says a short sentence before it uses a tool ("Let me check..."), and
+        /// that sentence ends its block with nothing after it, so it is spoken now, whatever its length, instead of
+        /// waiting for the tool and the next block. The next block starts a new sentence.</summary>
+        public void OnTextEnd()
+        {
+            lock (_gate)
+            {
+                if (_buf.Length == 0) return;
+                if (!_decided || _silent) { _buf.Append(' '); return; }   // a marker, or a [TASK] kept whole
+                EmitSentences(final: true);
             }
         }
 

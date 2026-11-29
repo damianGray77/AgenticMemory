@@ -397,15 +397,18 @@ public sealed class ClipStore
     /// <summary>
     /// The tag a trained candidate gives a clip when one names the voices now (null when the enrolled fingerprints do,
     /// or that candidate has no classes or no print for this clip): its class in lower case, "other" under
-    /// SpeakerTrainedBar, and which candidate it was.
+    /// SpeakerTrainedBar, which candidate it was, and its top guess in lower case whatever the bar (under the bar,
+    /// who it leaned towards).
     /// </summary>
-    public (string Name, float Score, string Model)? DeciderTag(float[]? print, float[]? homePrint)
+    public (string Name, float Score, string Model, string Guess)? DeciderTag(float[]? print, float[]? homePrint)
     {
         var model = _deciding;
         var g = model == TrainedModel && print != null ? _head.Guess(print)
               : model == HomeModel && homePrint != null ? _homeHead.Guess(homePrint)
               : null;
-        return g is { } x ? (x.Score >= _trainedBar ? x.Name.ToLowerInvariant() : "other", x.Score, model) : null;
+        if (g is not { } x) return null;
+        var guess = x.Name.ToLowerInvariant();
+        return (x.Score >= _trainedBar ? guess : "other", x.Score, model, guess);
     }
 
     bool Ready(string model) => model == EnrolledModel ||
