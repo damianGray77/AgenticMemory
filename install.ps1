@@ -272,6 +272,16 @@ if (-not $SkipFiles -and -not $SkipListener) {
         Write-Item 'created' 'listener.json (from listener.template.json -- put your names/jargon in Prompt)'
     }
     foreach ($d in @('logs', 'voices', 'models')) { New-Item -ItemType Directory -Force -Path (Join-Path $ListenerRoot $d) | Out-Null }
+    # The home-built describer's model is the one model the repo carries (it is ours; the others are
+    # downloads). Copied when missing; one already there is kept, as a model trained on this machine may be.
+    $desModel = Join-Path $ListenerRoot 'models\describer.model'
+    $repoModel = Join-Path $repo 'listener\describer\describer.model'
+    if (-not (Test-Path -LiteralPath $desModel)) {
+        Copy-Item -LiteralPath $repoModel -Destination $desModel
+        Write-Item 'copied' 'models\describer.model'
+    } elseif ((Get-FileHash -LiteralPath $desModel).Hash -ne (Get-FileHash -LiteralPath $repoModel).Hash) {
+        Write-Item 'kept' 'models\describer.model (differs from the repo''s)'
+    }
 
     if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
         Write-Warning "dotnet SDK not found: listener source installed but not built. Install the .NET 10 SDK, then: dotnet publish $ListenerRoot\src -c Release -o $ListenerRoot\bin"

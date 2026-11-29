@@ -10,3 +10,6 @@
 *.sql  text eol=lf
 *.md   text eol=lf
 *.json text eol=lf
+
+# Trained model weights: never touch line endings (the file hash names its voiceprints).
+*.model binary

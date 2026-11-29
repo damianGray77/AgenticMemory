@@ -18,7 +18,9 @@ and voice enrollment (step 4) are always manual.
 ## What is deliberately NOT in the repo
 
 - **`models\`** (~1.9 GB of ONNX/GGML binaries) -- fetch per the table below, or copy the folder
-  from a machine that already runs the listener.
+  from a machine that already runs the listener. The one exception is the home-built describer's
+  `describer.model`, which is ours: it is in the repo (`describer\describer.model`), and
+  `install.ps1` copies it into `models\` when none is there.
 - **`voices\`** (enrolled voiceprints) -- personal biometrics, and they encode each machine's own
   microphone anyway. Re-enroll on every machine.
 - **`listener.json`** -- its `Prompt` carries personal names and project jargon. Start from
@@ -44,7 +46,7 @@ and voice enrollment (step 4) are always manual.
    | `kokoro\` (384 MB) | Text-to-speech (Kokoro v1.0, 54 voices) | [sherpa-onnx TTS models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) (kokoro-en-v1.0) |
    | `minilm\` (87 MB) | Sentence embeddings (salience novelty + addressee) | all-MiniLM-L6-v2 ONNX export + `vocab.txt` |
    | `yamnet\` (16 MB) | Non-speech sound labels | YAMNet ONNX export + `yamnet_class_map.csv` |
-   | `describer.model` (17 MB) | The home-built describer: the `home-trained` candidate and the speech gate (both off without it) | Trained on your own machine with `describer.exe` (below), or copied from one that has it; not downloadable |
+   | `describer.model` (17 MB) | The home-built describer: the `home-trained` candidate and the speech gate (both off without it) | In the repo (`describer\describer.model`); `install.ps1` copies it here. Or train your own with `describer.exe` (below) |
    | `gtcrn\` (0.5 MB) | Optional speech-only denoiser (`DenoiseSpeech`) | sherpa-onnx `speech-enhancement-models` release (`gtcrn_simple.onnx`) |
 
 3. Build and install:
@@ -273,6 +275,11 @@ In the listener:
 - `describer.dll` (built by `describer\build.ps1 -DllOnly`, needs nothing but Windows and an AVX2
   processor) sits in `bin\`. `HomeDescriber` in `listener.json` names the model under `models\`
   (default `describer.model`); with no model there, the candidate is simply off.
+- `describer\describer.model` (17 MB, tag `home-459c1cd1f696`) is the trained model, and
+  `install.ps1` puts it in `models\`. It was trained on LibriSpeech's 960 hours (2,338 readers),
+  with one machine's room noise mixed under the speech. LibriSpeech is by Panayotov, Chen, Povey
+  and Khudanpur (ICASSP 2015), from LibriVox audiobooks, under CC BY 4.0
+  ([openslr.org/12](https://www.openslr.org/12)). The model holds weights only, no audio.
 - It runs on the NPU when the machine has one that takes it (`HomeDescriberOnNpu`, on by
   default; the log's "home-built describer" line says where it runs), else on one CPU core.
 - Each clip gets a home-built print beside the WeSpeaker one, in `voice_prints` (clip, model tag,
