@@ -19,36 +19,6 @@ var config = File.Exists(configPath)
     ? JsonSerializer.Deserialize<Config>(File.ReadAllText(configPath)) ?? new Config()
     : new Config();
 
-// "Listener.exe enroll <name> [variant]" records ~25s of the named person reading aloud and saves
-// their voice fingerprint; the always-on daemon then tags their percepts by name. Run it in a visible
-// terminal while the daemon keeps running (capture is shared); the daemon is muted meanwhile.
-// A variant ("laptop", "headset") saves an EXTRA fingerprint for the same person under
-// voices\<name>-<variant>.json -- one per microphone/condition. Identify scores against every
-// fingerprint and takes the best, so a mic-matched profile wins without diluting the others;
-// strictly better than averaging two mics' colorings into one blurred vector. Without a variant,
-// the base <name>.json is replaced, as before.
-if (args.Length >= 1 && args[0].Equals("enroll", StringComparison.OrdinalIgnoreCase))
-{
-    await Enroll(args.Length > 1 ? args[1].ToLowerInvariant() : "{{USER_NAME_LOWER}}",
-        args.Length > 2 ? args[2].ToLowerInvariant() : "");
-    return;
-}
-
-// "Listener.exe enroll-tts [name] [variant]" fingerprints Claude's OWN Kokoro voice (config.TtsVoice)
-// as the profile "claude", so the daemon can leave the mic open while speaking: self-heard replies tag
-// [claude] and are stored but never answered -- no feedback loop, no deaf window. Re-run this
-// after changing TtsVoice so the profile matches the voice actually coming out of the speaker.
-// With a variant ("laptop"), the sentences are PLAYED through the speakers and the fingerprint is
-// taken from what the microphone hears back -- speaker coloring, room and mic chain included --
-// saved alongside as voices\<name>-<variant>.json. The digital fingerprint alone missed by a whisker
-// on the laptop chain (own speech at 0.73 self vs 0.75 against {{USER_NAME_LOWER}}: feedback). Runs unattended.
-if (args.Length >= 1 && args[0].Equals("enroll-tts", StringComparison.OrdinalIgnoreCase))
-{
-    await EnrollTts(args.Length > 1 ? args[1].ToLowerInvariant() : "claude",
-        args.Length > 2 ? args[2].ToLowerInvariant() : "");
-    return;
-}
-
 // "Listener.exe asr-test [seconds]" scores the speech path on a read-aloud passage: it records the reading
 // (in memory only -- raw audio never touches disk), then runs that SAME recording through the live
 // transcriber several ways -- as heard, with Hotwords, denoised, and half-and-half -- and reports each one's
@@ -175,8 +145,8 @@ async Task MicTest(int seconds, string folder)
 }
 
 // "Listener.exe clip-prints <database> <clip id> [...]" gives clips cut by hand in VoiceLabeller.exe (the parts of a
-// clip with two voices in it) the voiceprint and describer guesses a live clip gets (ClipStore.Describe): the window
-// holds no speaker model, so it runs this right after a split. Prints how many clips it described. It touches only
+// clip with two voices in it) the home-built print a live clip gets (ClipStore.Describe): the window holds no
+// describer, so it runs this right after a split. Prints how many clips it printed. It touches only
 // those clips, so it runs alongside the daemon.
 if (args.Length >= 3 && args[0].Equals("clip-prints", StringComparison.OrdinalIgnoreCase))
 {
@@ -184,12 +154,11 @@ if (args.Length >= 3 && args[0].Equals("clip-prints", StringComparison.OrdinalIg
     printsDb.Open();
     using (var pragma = printsDb.CreateCommand()) { pragma.CommandText = "PRAGMA busy_timeout = 5000;"; pragma.ExecuteNonQuery(); }
     var store = ClipStore.Open(printsDb, new object(), string.IsNullOrWhiteSpace(config.ClipFolder) ? Path.Combine(Root, "clips") : config.ClipFolder,
-        0, false, Console.Error.WriteLine);
+        0, -1, Console.Error.WriteLine);
     if (store == null) { Environment.ExitCode = 2; return; }
     // A few clips: the CPU, which needs no graphs compiled (and leaves the NPU to the daemon).
     if (!string.IsNullOrWhiteSpace(config.HomeDescriber)) store.OpenHome(Path.Combine(Root, "models", config.HomeDescriber), onNpu: false);
-    using var printer = new SpeakerId(Path.Combine(Root, "models", config.SpeakerModel), Path.Combine(Root, "voices"), config.SpeakerThreshold, null);
-    Console.WriteLine(store.Describe(args.Skip(2).Select(long.Parse), printer));
+    Console.WriteLine(store.Describe(args.Skip(2).Select(long.Parse)));
     return;
 }
 
@@ -330,148 +299,6 @@ static (int Said, int Heard, int Invented) WordTally(string reference, string hy
     return (r.Count(w => w == word), heard, invented);
 }
 
-async Task EnrollTts(string name, string variant = "")
-{
-    var dir = Path.Combine(Root, "models", "kokoro");
-    var tts = new SherpaOnnx.OfflineTtsConfig();
-    tts.Model.Kokoro.Model = Path.Combine(dir, "model.onnx");
-    tts.Model.Kokoro.Voices = Path.Combine(dir, "voices.bin");
-    tts.Model.Kokoro.Tokens = Path.Combine(dir, "tokens.txt");
-    tts.Model.Kokoro.DataDir = Path.Combine(dir, "espeak-ng-data");
-    var lexicons = new[] { "lexicon-us-en.txt", "lexicon-gb-en.txt" }
-        .Select(f => Path.Combine(dir, f)).Where(File.Exists).ToArray();
-    if (lexicons.Length > 0) tts.Model.Kokoro.Lexicon = string.Join(",", lexicons);
-    var dict = Path.Combine(dir, "dict");
-    if (Directory.Exists(dict)) tts.Model.Kokoro.DictDir = dict;
-    tts.Model.NumThreads = 4;
-    using var kokoro = new SherpaOnnx.OfflineTts(tts);
-    // Sentence-sized Generate calls, like the responder makes: one long paragraph stalled it.
-    string[] sample =
-    [
-        "Hello, this is the sound of my own voice, recorded so the listener can recognize me.",
-        "When I answer out loud, the microphone stays open, and anything matching this fingerprint is me talking.",
-        "That way you can interrupt me mid-sentence and still be heard.",
-        "The quick brown fox jumps over the lazy dog, while the five boxing wizards jump quickly.",
-        "She sells seashells by the seashore, and the rain in Spain stays mainly on the plain.",
-    ];
-    if (variant.Length > 0)
-    {
-        // Mic-heard: speak the sentences into the room and fingerprint what comes back. The daemon
-        // is muted meanwhile (same trick as human enrollment), so the playback stays out of percepts.
-        var hadMute = File.Exists(mutePath);
-        if (!hadMute) File.Create(mutePath).Dispose();
-        var wav = Path.Combine(Root, "enroll-tts-heard.wav");
-        try
-        {
-            var heard = new List<float>();
-            Console.WriteLine($"Playing {sample.Length} sentences through the speakers and listening back...");
-            using (var mic = await Microphone.StartAsync(config.Microphone, s => { lock (heard) heard.AddRange(s); }))
-            {
-                await Task.Delay(500);
-                foreach (var sentence in sample)
-                {
-                    var spoken = kokoro.Generate(sentence, config.TtsSpeed, config.TtsVoice);
-                    if (spoken.Samples.Length == 0 || !spoken.SaveToWaveFile(wav)) { Console.WriteLine($"  Kokoro produced nothing for: {sentence[..Math.Min(40, sentence.Length)]}..."); continue; }
-                    Console.WriteLine($"  Speaking: {sentence[..Math.Min(40, sentence.Length)]}...");
-                    using (var player = new System.Media.SoundPlayer(wav)) player.PlaySync();
-                    await Task.Delay(400);   // let the room's tail reach the mic before the next line
-                }
-                await Task.Delay(500);
-            }
-            float[] captured;
-            lock (heard) captured = heard.ToArray();
-            Console.WriteLine($"Heard {captured.Length / (double)Transcriber.SampleRate:0.0}s back. Computing fingerprint...");
-            using var voiceId = new SpeakerId(Path.Combine(Root, "models", config.SpeakerModel), Path.Combine(Root, "voices"),
-                config.SpeakerThreshold, null);
-            var piece = 8 * Transcriber.SampleRate;
-            var pieces = new List<float[]>();
-            for (var at = 0; at + piece <= captured.Length; at += piece / 2)
-                pieces.Add(captured[at..(at + piece)]);
-            if (pieces.Count == 0) { Console.WriteLine("Not enough audio heard back; is the volume up?"); return; }
-            var heardProfile = new SpeakerId.Profile(name, voiceId.AverageEmbedding(pieces), DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-            Directory.CreateDirectory(Path.Combine(Root, "voices"));
-            File.WriteAllText(Path.Combine(Root, "voices", $"{name}-{variant}.json"), JsonSerializer.Serialize(heardProfile));
-            Console.WriteLine($"Saved voices\\{name}-{variant}.json from {pieces.Count} chunks. Restart the listener to load it.");
-        }
-        finally
-        {
-            if (!hadMute && File.Exists(mutePath)) File.Delete(mutePath);
-            if (File.Exists(wav)) File.Delete(wav);
-        }
-        return;
-    }
-
-    var samples = new List<float>();
-    var rate = 24000;
-    foreach (var sentence in sample)
-    {
-        var audio = kokoro.Generate(sentence, config.TtsSpeed, config.TtsVoice);
-        Console.WriteLine($"  {audio.Samples.Length} samples: {sentence[..Math.Min(40, sentence.Length)]}...");
-        if (audio.Samples.Length == 0) continue;
-        rate = audio.SampleRate;
-        samples.AddRange(audio.Samples);
-    }
-    if (samples.Count == 0) { Console.WriteLine("Kokoro produced no audio; aborting."); return; }
-    var raw = samples.ToArray();
-    // Kokoro speaks at its own rate (24 kHz); the speaker-ID model listens at 16 kHz.
-    var ratio = (double)rate / Transcriber.SampleRate;
-    var resampled = new float[(int)(raw.Length / ratio)];
-    for (var i = 0; i < resampled.Length; i++)
-    {
-        var at = i * ratio;
-        var lo = (int)at;
-        var hi = Math.Min(lo + 1, raw.Length - 1);
-        resampled[i] = (float)(raw[lo] + (raw[hi] - raw[lo]) * (at - lo));
-    }
-    using var id = new SpeakerId(Path.Combine(Root, "models", config.SpeakerModel), Path.Combine(Root, "voices"),
-        config.SpeakerThreshold, null);
-    var chunk = 8 * Transcriber.SampleRate;
-    var chunks = new List<float[]>();
-    for (var at = 0; at + chunk <= resampled.Length; at += chunk / 2)
-        chunks.Add(resampled[at..(at + chunk)]);
-    if (chunks.Count == 0) chunks.Add(resampled);
-    var profile = new SpeakerId.Profile(name, id.AverageEmbedding(chunks), DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-    Directory.CreateDirectory(Path.Combine(Root, "voices"));
-    File.WriteAllText(Path.Combine(Root, "voices", $"{name}.json"), JsonSerializer.Serialize(profile));
-    Console.WriteLine($"Saved voices\\{name}.json from {chunks.Count} chunks of Kokoro voice #{config.TtsVoice} " +
-                      $"({resampled.Length / (double)Transcriber.SampleRate:0.0}s). Restart the listener to load it.");
-}
-
-async Task Enroll(string name, string variant = "")
-{
-    const int seconds = 25;
-    var hadMute = File.Exists(mutePath);
-    if (!hadMute) File.Create(mutePath).Dispose();   // keep the reading out of percepts
-    try
-    {
-        using var id = new SpeakerId(Path.Combine(Root, "models", config.SpeakerModel), Path.Combine(Root, "voices"),
-            config.SpeakerThreshold, null);
-        Console.WriteLine($"Enrolling \"{name}\"{(variant.Length > 0 ? $" ({variant} fingerprint, kept alongside the others)" : "")}. " +
-                          "When recording starts, read anything aloud in your normal voice");
-        Console.WriteLine($"for {seconds} seconds -- a paragraph from any article works. Starting in 3 seconds...");
-        await Task.Delay(3000);
-        Console.WriteLine("RECORDING -- read now.");
-        var samples = new List<float>();
-        using (var mic = await Microphone.StartAsync(config.Microphone, s => { lock (samples) samples.AddRange(s); }))
-            await Task.Delay(TimeSpan.FromSeconds(seconds));
-        Console.WriteLine($"Done: {samples.Count / (double)Transcriber.SampleRate:0.0}s captured. Computing fingerprint...");
-        // Overlapping 8s chunks, averaged: steadier than any single stretch of reading.
-        var chunk = 8 * Transcriber.SampleRate;
-        var chunks = new List<float[]>();
-        for (var at = 0; at + chunk <= samples.Count; at += chunk / 2)
-            chunks.Add(samples.GetRange(at, chunk).ToArray());
-        if (chunks.Count == 0) { Console.WriteLine("Not enough audio captured; try again."); return; }
-        // The file carries the variant; the Name inside stays the person, so every fingerprint of
-        // theirs tags percepts identically and Identify simply takes whichever matches best.
-        var file = variant.Length > 0 ? $"{name}-{variant}.json" : $"{name}.json";
-        var profile = new SpeakerId.Profile(name, id.AverageEmbedding(chunks), DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-        Directory.CreateDirectory(Path.Combine(Root, "voices"));
-        File.WriteAllText(Path.Combine(Root, "voices", file), JsonSerializer.Serialize(profile));
-        Console.WriteLine($"Saved voices\\{file} from {chunks.Count} chunks. Restart the listener to load it.");
-    }
-    finally { if (!hadMute && File.Exists(mutePath)) File.Delete(mutePath); }
-}
-
 void Log(string line)
 {
     var stamped = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {line}";
@@ -507,12 +334,12 @@ if (config.ClipsEnabled)
     {
         clipStore = ClipStore.Open(db, dbGate,
             string.IsNullOrWhiteSpace(config.ClipFolder) ? Path.Combine(Root, "clips") : config.ClipFolder,
-            config.ClipScoreShare, config.ClipDeleteLabelledAudio, Log);
+            config.ClipScoreShare, config.ClipCheckedAudioHours, Log);
     }
     catch (Exception ex) { Log($"Clip store unavailable: {ex.Message}"); }
 if (clipStore != null && !string.IsNullOrWhiteSpace(config.HomeDescriber))
     clipStore.OpenHome(Path.Combine(Root, "models", config.HomeDescriber), config.HomeDescriberOnNpu);
-clipStore?.ConfigureDecider(config.SpeakerDecider, config.SpeakerTrainedBar);
+clipStore?.ConfigureNaming(config.SpeakerTrainedBar);
 clipStore?.StartTraining(CancellationToken.None);
 
 void Prune()
@@ -529,12 +356,12 @@ void Prune()
     var cutoff = DateTime.Now.AddDays(-days).ToString("yyyy-MM-dd HH:mm:ss");
     Exec("DELETE FROM percepts WHERE created_at < @cutoff", ("@cutoff", cutoff));
     Log($"Pruned percepts older than {days} days (before {cutoff})");
-    try { clipStore?.Prune(cutoff); }
+    // Unidentified clips have their own, longer window: they wait for the labelling window, not the percept age.
+    try { clipStore?.Prune(DateTime.Now.AddDays(-config.ClipRetentionDays).ToString("yyyy-MM-dd HH:mm:ss")); }
     catch (Exception ex) { Log($"Clip prune failed: {ex.Message}"); }
 }
 
 Responder? responder = null;   // assigned below, once config and context helpers exist
-SpeakerId? speakerId = null;
 Addressee? addressee = null;   // the learning "was that for me?" detector
 Embedder? embedder = null;     // one MiniLM instance shared by the addressee detector and the salience gate
 Salience? salience = null;     // the day-mind's attention gate: local, per-percept, free
@@ -579,7 +406,7 @@ long Insert(string sql, params (string Name, object Value)[] args)
 }
 
 // Voice continuity: the last named voice's print, so a fragment too far from the mic to clear the
-// enrollment bar can still be named by sounding like the voice heard moments ago. Transcriber emits
+// candidate's bar can still be named by sounding like the voice heard moments ago. Transcriber emits
 // percepts in order on one callback path, so no lock is needed.
 float[]? lastPrint = null;
 string? lastVoice = null;
@@ -684,37 +511,24 @@ void Heard(string text, float[] speech)
     }
     string? speaker = null;
     var score = 0f;
+    // The home-built describer's voiceprint (null when it is off or the clip is under a second). Who is speaking is the
+    // home-trained candidate's call on it once trained: a person, "not speech", or "other" when it is unsure
+    // (SpeakerTrainedBar). Until it has been trained, nobody is named.
     float[]? print = null;
-    try { if (speakerId?.Identify(speech) is { } match) (speaker, score, print) = match; }
-    catch (Exception ex) { Log($"Speaker ID failed: {ex.Message}"); }
-    // The enrolled fingerprints' own call, before the self-bias, echo and continuity rules below adjust it: the
-    // "wespeaker-enrolled" candidate's guess for the clip store. (Recording it changes nothing here.)
-    (string Name, float Score)? enrolledGuess = speaker != null ? (speaker, score) : null;
-    // The self-bias below weighs Claude's fingerprint against the winner's: the enrolled cosine, whoever names the voice.
-    var enrolledScore = score;
-    // The home-built describer's voiceprint (null when it is off or the clip is under a second), for its candidate.
-    float[]? homePrint = null;
-    try { homePrint = clipStore?.HomePrint(speech); }
+    try { print = clipStore?.HomePrint(speech); }
     catch (Exception ex) { Log($"Home-built voiceprint failed: {ex.Message}"); }
-    // Once trusted (SpeakerDecider), a trained candidate names every voice but Claude's own, which only the enrolled
-    // fingerprint knows: a person, "not speech", or "other" when it is unsure (SpeakerTrainedBar).
-    string? trainedNamed = null;   // which: " trained" (over WeSpeaker's print) or " home" (over the home-built one)
     var trainedUnsure = false;   // its guess was under the bar: tagged "other", but it has not said this is anyone else
     string? trainedGuess = null;   // its top guess, under the bar or not (lower case)
-    if (speaker != "claude" && clipStore?.DeciderTag(print, homePrint) is { } tag)
+    if (clipStore?.NameTag(print) is { } tag)
     {
         (speaker, score) = (tag.Name, tag.Score);
-        trainedNamed = tag.Model == ClipStore.HomeModel ? " home" : " trained";
         trainedUnsure = score < config.SpeakerTrainedBar;
         trainedGuess = tag.Guess;
     }
-    // Self-bias: while Claude's own TTS plays (and a breath after, for the echo tail), the mic is
-    // mostly hearing Claude -- and its voice through cheap laptop speakers cross-matches humans
-    // (measured: self-heard speech scored {{USER_NAME_LOWER}} 0.75 vs claude 0.73). No fingerprint can beat
-    // physics, but the daemon KNOWS when it is speaking: in that window, a percept that scores
-    // nearly as claude-like as the winner IS claude. A real barge-in survives, because a human
-    // voice scores high on its own profile and low on claude's, missing the margin.
-    var selfBias = false;
+    // Claude's own voice is the daemon's to know, not the voiceprint's: only the responder speaks it, so it is Claude
+    // while the TTS plays (and a breath after, for the echo tail) and never otherwise. No voiceprint could tell: the
+    // retired WeSpeaker fingerprint of Claude's voice called 158 labelled clips claude and every one was Other, and the
+    // home-trained Claude class (a handful of clips) took a documentary narrator for Claude.
     // The echo tail counts from when this speech was HEARD, not from when its transcription finished:
     // a 6 s utterance can finish transcribing 4+ s after its last sound, so the window has to reach
     // back at least its own length (measured: Claude's own 6.3 s question came back as {{USER_NAME_LOWER}} 0.83).
@@ -723,32 +537,31 @@ void Heard(string text, float[] speech)
     // Claude's own words coming back through the mic are Claude, whatever the voiceprint says.
     var echo = speaker != "claude" && responder?.IsEcho(text) == true;
     if (echo) speaker = "claude";
-    if (!echo && selfTalk && speaker is not (null or "claude") && print != null && speakerId != null)
-    {
-        var self = speakerId.ScoreFor("claude", print);
-        if (self >= enrolledScore - 0.08f && self >= 0.55f) { speaker = "claude"; score = self; selfBias = true; }
-    }
-    // Voice continuity: enrollment judges each fragment in isolation, and far-field fragments
-    // straddle the bar at random (a monologue read as {{USER_NAME_LOWER}}/other/{{USER_NAME_LOWER}}). A fragment that missed
-    // the bar but SOUNDS like the voice just named inherits that name -- hard to become {{USER_NAME_LOWER}}
-    // (profile match), easy to stay {{USER_NAME_LOWER}} (matching his own voice from seconds ago). Only ever
-    // upgrades "other" to a known name; a genuinely new voice won't match the last print anyway.
+    // Self-bias: in the speaking window, a voice the candidate cannot place is Claude's own through the speakers. A real
+    // barge-in survives: a person it names at its bar keeps the name, and so does an unsure clip it leaned towards
+    // {{USER_NAME}} with (the owner gate below lets that through).
+    var selfBias = false;
+    if (!echo && selfTalk && speaker == "other" && trainedGuess != "{{USER_NAME_LOWER}}") { speaker = "claude"; selfBias = true; }
+    // Outside the window, a voice it calls Claude is a recording or a narrator that sounds like it: someone else.
+    var notSelf = false;
+    if (!echo && !selfTalk && speaker == "claude") { speaker = "other"; notSelf = true; }
+    // Voice continuity: each fragment is judged in isolation, and far-field fragments straddle the bar at random (a
+    // monologue read as {{USER_NAME_LOWER}}/other/{{USER_NAME_LOWER}}). A fragment that missed the bar but SOUNDS like the voice just named
+    // inherits that name. Only ever upgrades "other" to a known name; a genuinely new voice won't match the last print.
     var stuck = false;
     if (config.SpeakerStickEnabled && speaker == "other" && print != null
         && lastPrint != null && lastVoice is not (null or "other" or "not speech")
-        // The speaker<->mic cross-match cuts both ways, so continuity follows the speaking window:
-        // while the TTS plays (or just did), a near-bar fragment is most likely a garbled echo --
-        // chain claude onto claude, never hand an echo to a person. Once the window closes there are
-        // no echoes left to chain, and a fragment matching the stale claude print is the room or the
-        // human -- never upgrade it to claude, or a real "Claude, do X" gets eaten as self-speech.
+        // Continuity follows the speaking window: while the TTS plays (or just did), chain claude onto claude, never
+        // hand an echo to a person. Once the window closes, never upgrade anything to claude, or a real "Claude, do X"
+        // gets eaten as self-speech.
         && (selfTalk == (lastVoice == "claude"))
-        // When a trained candidate names the voices, its own top guess must be that voice too: under its bar it is
-        // unsure, not silent, and a clip it leaned towards someone else (the game, a second person) or confidently
-        // called Other must not become the last voice just by sounding near it (measured after 2026-11-28 10:16: 11
-        // of 50 such upgrades went against the candidate's guess, 4 of them League of Legends turned into the owner).
-        && (trainedNamed == null || trainedGuess == lastVoice)
+        // The candidate's own top guess must be that voice too: under its bar it is unsure, not silent, and a clip it
+        // leaned towards someone else (the game, a second person) or confidently called Other must not become the last
+        // voice just by sounding near it (measured after 2026-11-28 10:16: 11 of 50 such upgrades went against the
+        // candidate's guess, 4 of them League of Legends turned into the owner).
+        && trainedGuess == lastVoice
         && (DateTime.Now - lastVoiceAt).TotalSeconds <= config.SpeakerStickSeconds
-        && SpeakerId.Cosine(print, lastPrint) >= config.SpeakerStickThreshold)
+        && ClipStore.Cosine(print, lastPrint) >= config.SpeakerStickCosine)
     {
         speaker = lastVoice;
         stuck = true;
@@ -769,18 +582,10 @@ void Heard(string text, float[] speech)
     else perceptId = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at, speaker) " +
                             "VALUES ('speech', @at, @dur, @text, 'listener', @at, @speaker)",
         ("@at", now), ("@dur", heardFor), ("@text", text), ("@speaker", (object?)speaker ?? DBNull.Value));
-    if (clipStore != null)
-    {
-        // The voiceprint is kept with the clip even when nobody is enrolled (Identify then makes none).
-        var clipPrint = print;
-        if (clipPrint == null && speakerId != null && speech.Length >= Transcriber.SampleRate)
-            try { clipPrint = speakerId.Voiceprint(speech); }
-            catch (Exception ex) { Log($"Clip voiceprint failed: {ex.Message}"); }
-        clipStore.Save(perceptId, now, text, speech, clipPrint, homePrint, enrolledGuess, speaker != null ? (speaker, score) : null);
-    }
+    clipStore?.Save(perceptId, now, text, speech, print, speaker != null ? (speaker, score) : null);
     lastHeardAt = DateTime.Now;   // any voice, Claude's own included: the room is not quiet
     if (speaker == "{{USER_NAME_LOWER}}") lastOwnerAt = DateTime.Now;
-    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : trainedNamed ?? "")}]" : "")}" +
+    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : notSelf ? " not self" : "")}]" : "")}" +
         (heardAsSound != null ? $": heard as {heardAsSound}" : ""));
     // Claude's own voice, heard through the open mic while it speaks: an honest percept (what was
     // said aloud is part of the record), but never an addressee judgment and never answered.
@@ -797,12 +602,12 @@ void Heard(string text, float[] speech)
         Notice(salience.AddSpeech(emb, speaker, perceptId));
     }
     // Only {{USER_NAME}}'s voice wakes the responder: an unknown one (a video, an audiobook) never does, and nor does
-    // anyone else the trained candidate has learned to name -- until someone is enrolled, every voice is allowed so
-    // the responder works out of the box. (Unnamed speech, under 1 s, is still judged.) When the trained candidate was
-    // only unsure (under its bar, measured to name {{USER_NAME}} on just 37% of his clips at 0.70), the enrolled
-    // fingerprint's call stands for this gate, as it did before: the tag stays "other", the answer is not lost.
-    var ownerByFingerprint = trainedUnsure && !stuck && enrolledGuess?.Name == "{{USER_NAME_LOWER}}";
-    if (speaker is not (null or "{{USER_NAME_LOWER}}") && !ownerByFingerprint && config.ResponderRequireKnown && speakerId?.Profiles > 0)
+    // anyone else the home-trained candidate has learned to name -- until it has been trained, every voice is allowed so
+    // the responder works out of the box. (Unnamed speech, under 1 s, is still judged.) When the candidate was only
+    // unsure but leaned towards {{USER_NAME}} (under its bar; on held-out clips 6 of 14 such were his, the rest not speech),
+    // this gate lets it through: the tag stays "other", and the addressee still judges it.
+    var ownerLeaning = trainedUnsure && !stuck && trainedGuess == "{{USER_NAME_LOWER}}";
+    if (speaker is not (null or "{{USER_NAME_LOWER}}") && !ownerLeaning && config.ResponderRequireKnown && clipStore?.Naming == true)
     {
         if (responder != null && Responder.MentionsClaude(text))
             Log($"Wake word from a voice that is not {{USER_NAME}}'s [{speaker}]; ignored.");
@@ -822,7 +627,7 @@ void Heard(string text, float[] speech)
     Judge(text, perceptId, now);
 }
 
-// The addressee loop for an utterance from {{USER_NAME}} (or an unjudged voice before anyone is enrolled):
+// The addressee loop for an utterance from {{USER_NAME}} (or an unjudged voice before the home-trained candidate is trained):
 // score it, let the responder take it (wake word / conversation window), harvest the label.
 void Judge(string text, long perceptId, string now)
 {
@@ -1102,22 +907,23 @@ async Task NoticeAsync(long from, long to, float score)
     catch (Exception ex) { Log($"Noticing failed: {ex.Message}"); }
 }
 
-// Diarization-lite for the transcriber: fingerprint each VAD piece of a stretch and cut wherever
-// adjacent pieces don't sound like the same person. Only the pauses the VAD already found can hide
-// a turn change, so this is a handful of cheap embeddings, not a scan. Pieces too short to judge
-// (< 1s; the voice model needs that much) ride along with whichever turn is open.
+// Diarization-lite for the transcriber: print each VAD piece of a stretch with the home-built describer and cut
+// wherever adjacent pieces don't sound like the same person. Only the pauses the VAD already found can hide a turn
+// change, so this is a handful of cheap prints, not a scan. Pieces too short to judge (< 1s) ride along with
+// whichever turn is open.
 int[] SplitTurns(float[] audio, IReadOnlyList<(int Start, int End)> pieces)
 {
-    if (speakerId == null || !config.SpeakerSplitEnabled) return [];
+    if (clipStore == null || !config.SpeakerSplitEnabled) return [];
     var cuts = new List<int>();
     float[]? prev = null;
     foreach (var (start, end) in pieces)
     {
         if (end - start < Transcriber.SampleRate) continue;
-        float[] print;
-        try { print = speakerId.Voiceprint(audio[start..end]); }
+        float[]? print;
+        try { print = clipStore.HomePrint(audio[start..end]); }
         catch { continue; }
-        if (prev != null && SpeakerId.Cosine(prev, print) < config.SpeakerSplitThreshold)
+        if (print == null) return [];   // the describer is off
+        if (prev != null && ClipStore.Cosine(prev, print) < config.SpeakerSplitCosine)
             cuts.Add(start);
         prev = print;
     }
@@ -1242,13 +1048,6 @@ if (worker != null)
     }
 }
 
-if (config.SpeakerIdEnabled)
-    try
-    {
-        speakerId = new SpeakerId(Path.Combine(Root, "models", config.SpeakerModel), Path.Combine(Root, "voices"),
-            config.SpeakerThreshold, Log);
-    }
-    catch (Exception ex) { Log($"Speaker ID unavailable: {ex.Message}"); }
 
 if (config.AddresseeEnabled || config.NoticingEnabled)
     try
@@ -1359,8 +1158,8 @@ while (true)
         using var microphone = await Microphone.StartAsync(config.Microphone, samples =>
         {
             if (Volatile.Read(ref muted)) return;
-            // The ears stay OPEN while Claude speaks: its own playback is recognized by voice
-            // (the enrolled "claude" profile from enroll-tts) and never answered, so {{USER_NAME}} can
+            // The ears stay OPEN while Claude speaks: its own playback is known by when it plays
+            // (and by its words coming back) and never answered, so {{USER_NAME}} can
             // talk over a reply instead of waiting out a deaf window. Only the sound tagger
             // pauses, so scenes aren't labeled with Claude's own speech-as-music.
             transcriber.Add(samples);
@@ -1462,9 +1261,14 @@ sealed class Config
     /// <summary>The share of clips picked at random as score clips, the only ones a trust rating counts
     /// (provisional: 1 in 10).</summary>
     public double ClipScoreShare { get; set; } = 0.1;
-    /// <summary>Delete a clip's audio once it is identified, keeping its voiceprint and label. Off: corrected text is
-    /// only worth something to a later speech-to-text model while the audio exists, and deleting cannot be undone.</summary>
-    public bool ClipDeleteLabelledAudio { get; set; } = false;
+    /// <summary>Hours after a clip is identified, with its text checked (not marked Words unclear), when its audio is
+    /// deleted; the label, text and prints stay, so training is unchanged. Negative: keep it. 24 by default: a speech
+    /// model of our own would need public data at a scale a household's clips could not add to, so the audio is only
+    /// worth a day to listen back to.</summary>
+    public double ClipCheckedAudioHours { get; set; } = 24;
+    /// <summary>Days an unidentified clip waits for the labelling window before it goes, row and file. Longer than the
+    /// percepts' retention: a clip is worth something until it is labelled.</summary>
+    public int ClipRetentionDays { get; set; } = 30;
 
     // ---- Voice responder (the mouth) ----
     // The wake word is matched by phonetic shape (cl~d: claude/claud/clawed/clod/clot/cloud), not a
@@ -1527,36 +1331,29 @@ sealed class Config
     /// <summary>Ask only when {{USER_NAME}}'s own voice was heard within this many minutes: someone to answer.</summary>
     public double ReflectionAskPresenceMinutes { get; set; } = 10;
 
-    // ---- Speaker ID (who is talking; models\<SpeakerModel> + voices\*.json profiles) ----
-    public bool SpeakerIdEnabled { get; set; } = true;
-    public string SpeakerModel { get; set; } = "wespeaker_en_voxceleb_resnet34_LM.onnx";
-    /// <summary>Cosine similarity an utterance must reach to count as an enrolled voice.
-    /// Measured: same voice ~0.83, a different voice through the same speaker ~0.64.</summary>
-    public float SpeakerThreshold { get; set; } = 0.72f;
-    /// <summary>Once anyone is enrolled, only enrolled voices can wake the responder (YouTube can't).</summary>
+    // ---- Speaker ID (who is talking: the home-trained candidate over HomeDescriber's prints, ClipStore.cs) ----
+    /// <summary>Once the home-trained candidate has been trained, only {{USER_NAME}}'s voice can wake the responder (YouTube can't).</summary>
     public bool ResponderRequireKnown { get; set; } = true;
     /// <summary>Cut a stretch where adjacent VAD pieces change voice, so a fast two-person exchange
     /// isn't glued into one percept under one name (diarization-lite).</summary>
     public bool SpeakerSplitEnabled { get; set; } = true;
-    /// <summary>Adjacent pieces below this cosine similarity are different voices. Piece-vs-piece on
-    /// short far-field audio is noisier than piece-vs-profile, so this sits below SpeakerThreshold;
-    /// oversplitting is benign (fragments still get named correctly), undersplitting is the bug.</summary>
-    public float SpeakerSplitThreshold { get; set; } = 0.60f;
-    /// <summary>Voice continuity: a fragment under the enrollment bar inherits the last named voice
+    /// <summary>Adjacent pieces whose home-built prints fall below this cosine are different voices. Measured on adjacent
+    /// labelled clips (2026-11-29): at 0.25, 9% of same-voice pairs fall below (a needless cut, benign: each part is
+    /// still named) and 23% of voice changes are caught; WeSpeaker at its 0.60 cut 2% and caught 18%. (A new name:
+    /// the home-built prints sit on another scale from WeSpeaker's, so an old SpeakerSplitThreshold must not carry over.)</summary>
+    public float SpeakerSplitCosine { get; set; } = 0.25f;
+    /// <summary>Voice continuity: a fragment under the candidate's bar inherits the last named voice
     /// when it sounds like it (fixes far-field monologues flip-flopping {{USER_NAME_LOWER}}/other per fragment).</summary>
     public bool SpeakerStickEnabled { get; set; } = true;
     /// <summary>How long a named voice lingers as the continuity candidate.</summary>
     public double SpeakerStickSeconds { get; set; } = 30;
-    /// <summary>Cosine to the last named fragment at or above which the name is inherited. Above
-    /// SpeakerSplitThreshold on purpose: inheriting a name should be harder than cutting a stretch.</summary>
-    public float SpeakerStickThreshold { get; set; } = 0.70f;
-    /// <summary>Who names the voices in percepts.speaker: "enrolled" (the voices\*.json fingerprints at SpeakerThreshold),
-    /// "trained" (the trained candidate, ClipStore/VoiceHead.cs, learned from the labelling window), "home" (the same
-    /// layer over the home-built describer's voiceprints), or "auto": whichever of them leads clearly on the same
-    /// labelled clips, starting from the fingerprints. Claude's own voice is always the enrolled fingerprint's call.</summary>
-    public string SpeakerDecider { get; set; } = "auto";
-    /// <summary>A trained candidate's probability below which its guess is not trusted and the voice is "other".
-    /// Measured on the first 280 clips it guessed before they were labelled: 96% right at 0.7 and over, 65% below.</summary>
+    /// <summary>Home-built print cosine to the last named fragment at or above which the name is inherited. Measured on
+    /// adjacent labelled clips (2026-11-29): at 0.40, 66% of same-voice pairs and 19% of different-voice pairs reach it;
+    /// WeSpeaker at its 0.70 let 94% and 58% through. Above SpeakerSplitCosine on purpose: inheriting a name should be
+    /// harder than cutting a stretch. (A new name, for the same reason as SpeakerSplitCosine.)</summary>
+    public float SpeakerStickCosine { get; set; } = 0.40f;
+    /// <summary>The home-trained candidate's probability below which its guess is not trusted and the voice is "other".
+    /// Measured on held-out labelled clips (2026-11-29): of 68 it named {{USER_NAME}} at 0.70 or more, 62 were his.</summary>
     public float SpeakerTrainedBar { get; set; } = 0.70f;
     /// <summary>The home-built describer's model (listener\describer, loaded by describer.dll), under models\; empty or
     /// missing: the home-trained candidate is off.</summary>

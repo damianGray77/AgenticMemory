@@ -43,12 +43,13 @@
     )
 
     # Relative to the voice listener folder (C:\Tools\listener by default). Stored in the repo
-    # under listener\. SOURCE ONLY: the speech/voice models (~1.9 GB of ONNX/GGML binaries) and the
-    # enrolled voiceprints in voices\ (personal biometrics) never enter the repo -- listener\README.md
-    # says where each model comes from and how to enroll. listener.json is not exported either (its
+    # under listener\. SOURCE ONLY: the downloaded speech models (~1.9 GB of ONNX/GGML binaries) and
+    # the clips and labels (personal biometrics, in the database and ClipFolder) never enter the repo --
+    # listener\README.md says where each model comes from. The one model the repo carries is our own
+    # describer\describer.model. listener.json is not exported either (its
     # Prompt carries personal names and project jargon); install.ps1 seeds it once from the
     # hand-written listener\listener.template.json and never overwrites it. install.ps1 renders and
-    # builds the listener (-SkipListener to leave it out); models and enrollment stay manual.
+    # builds the listener (-SkipListener to leave it out); the downloaded models stay manual.
     Listener = @(
         'voice-settings.json'
         'worker-settings.json'
@@ -65,13 +66,12 @@
         'src\Responder.cs'
         'src\Salience.cs'
         'src\SoundTagger.cs'
-        'src\SpeakerId.cs'
         'src\Transcriber.cs'
         'src\VoiceHead.cs'
         'src\Worker.cs'
         # Voice identification, native (C++, built with MSVC by voiceid\build.ps1 into bin\ beside
-        # Listener.exe): voiceid.dll, the candidates' arithmetic Listener.exe calls, and
-        # VoiceLabeller.exe, the labelling window. No tokens in these; install.ps1 copies them as is.
+        # Listener.exe): VoiceLabeller.exe, the labelling window, with voiceid.cpp's arithmetic (its trust
+        # ratings) linked in; voiceid.dll exports the same arithmetic. No tokens in these; copied as is.
         'voiceid\build.ps1'
         'voiceid\voiceid.h'
         'voiceid\voiceid.cpp'
@@ -82,7 +82,8 @@
         'voiceid\voiceid_test.cpp'
         # The home-built describer (C++, CUDA for training, DirectML for the NPU): describer\build.ps1
         # -DllOnly builds describer.dll into bin\, which Listener.exe loads with models\describer.model
-        # (trained with describer.exe, kept outside the repo). No tokens in these.
+        # (trained with describer.exe; the repo carries the trained one, describer\describer.model,
+        # which install.ps1 copies into models\ when missing). No tokens in these.
         'describer\build.ps1'
         'describer\api.cpp'
         'describer\backend.h'

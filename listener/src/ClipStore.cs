@@ -5,50 +5,40 @@ namespace Listener;
 
 /// <summary>
 /// Keeps every speech clip that becomes a percept, for teaching voice identification. The clip is saved as a 16 kHz
-/// mono 16-bit WAV under ClipFolder (one folder per day, named by percept id), with a voice_clips row holding its
-/// voiceprint (so learned profiles never need the audio again) and a random score-clip flag, and one voice_guesses
-/// row per candidate model, written now, before any label exists:
-///   wespeaker-enrolled  the enrolled fingerprints (voices\*.json), raw best match at SpeakerThreshold;
-///   wespeaker-learned   the same voiceprint against the running averages the labelling window keeps in
-///                       voice_profiles (voiceid.dll decides);
-///   wespeaker-trained   a softmax layer over the voiceprint trained on every identified clip, Not speech included
-///                       (VoiceHead.cs), retrained as the labels change; open clips without its guess get one then;
-///   home-trained        the same layer over the home-built describer's voiceprints (describer.dll, voice_prints),
-///                       when HomeDescriber's model is installed; clips heard before it get their print from their
-///                       audio in the background, and open ones a guess then;
-///   live                the tag actually stored in percepts.speaker;
-///   gate                the speech gate: "Speech" or "Not speech", a two-class layer over the home-built prints
-///                       trained on every identified clip but Unclear (Split is speech), short clips included.
+/// mono 16-bit WAV under ClipFolder (one folder per day, named by percept id), with a voice_clips row and a random
+/// score-clip flag, its home-built voiceprint in voice_prints (describer.dll, tagged by the model file's hash, so the
+/// trained layers never need the audio again), and one voice_guesses row per candidate, written now, before any label
+/// exists:
+///   home-trained  a softmax layer over the home-built print (VoiceHead.cs) trained on every identified clip of a second
+///                 or more, Not speech included, retrained as the labels change; it names the voices in percepts.speaker
+///                 (NameTag); clips heard before the describer was installed get their print from their audio in the
+///                 background, and open ones without its guess get one then;
+///   live          the tag actually stored in percepts.speaker;
+///   gate          the speech gate: "Speech" or "Not speech", a two-class layer over the same prints trained on every
+///                 identified clip but Unclear (Split is speech), short clips included.
 /// The gate stands behind the VAD (Gate): a clip it calls not speech becomes a sound percept (what the sound tagger names
 /// it) and is kept here with the speech model's text of it (SaveNotSpeech), so its label can still correct the gate and
 /// any words in it can be put right. A clip the voice candidate tags "not speech" also becomes a sound percept, with its
-/// live guess kept as "not speech". Clips under one second get a home-built
-/// print for the gate but no WeSpeaker voiceprint and no voice guesses. A trained candidate also names the
-/// voices in percepts.speaker once it is trusted (SpeakerDecider; UpdateDecider weighs the candidates on the same clips).
+/// live guess kept as "not speech". Clips under one second get a print for the gate but no voice guess.
+/// Older rows also hold the guesses of the retired WeSpeaker candidates (wespeaker-enrolled, -learned, -trained) and
+/// WeSpeaker's voiceprint in voice_clips.voiceprint; nothing reads or writes them any more.
 /// Labelling happens in VoiceLabeller.exe. Unlabelled clips and their files go at the retention age (Prune).
 /// </summary>
 public sealed class ClipStore
 {
-    public const string EnrolledModel = "wespeaker-enrolled";
-    public const string LearnedModel = "wespeaker-learned";
-    public const string TrainedModel = "wespeaker-trained";
     public const string HomeModel = "home-trained";
     public const string LiveModel = "live";
     public const string GateModel = "gate";
-    const string Describer = "wespeaker-resnet34";
     // The gate's two classes, and the shortest clip it prints (the describer needs 16 frames; the VAD's shortest is 0.29 s).
     const string Speech = "Speech", NotSpeech = "Not speech";
     const int ShortestGatePrint = Transcriber.SampleRate / 5;
-    // How often the daemon looks for new labels to retrain the trained candidates on.
+    // How often the daemon looks for new labels to retrain the trained layers on.
     static readonly TimeSpan HeadCheck = TimeSpan.FromMinutes(1);
-
-    readonly VoiceHead _head = new();
-    string? _headLabels;   // the labels the trained candidate last trained on (count, newest, checksum)
 
     // The home-built describer (describer.dll) and the trained layer over its prints. _homeTag names the model file
     // in voice_prints.describer; null: off.
     readonly VoiceHead _homeHead = new();
-    string? _homeLabels;
+    string? _homeLabels;   // the labels it last trained on (count, newest, checksum)
     IntPtr _home;
     string? _homeTag;
     int _homeDim;
@@ -59,48 +49,29 @@ public sealed class ClipStore
     string? _gateLabels;
     volatile Tuple<float[], float[]?>? _lastPrint;
 
-    // Who names the voices in percepts.speaker (listener.json SpeakerDecider). "auto" starts with the enrolled
-    // fingerprints and weighs whoever names the voices against each other candidate on the newest DeciderWindow
-    // labelled clips both guessed before they were labelled, scoring each as it would actually tag (a trained guess
-    // under the bar is "other"). A challenger takes over when its lower bound clears the current one's share on at
-    // least DeciderMinClips clips: only on a clear lead, so it does not flap.
-    public const int DeciderWindow = 200, DeciderMinClips = 30;
-    string _decider = "enrolled";
+    // Under this probability the home-trained candidate's guess is tagged "other" (listener.json SpeakerTrainedBar).
     float _trainedBar = 0.7f;
-    volatile string _deciding = EnrolledModel;
-    string? _deciderNote;   // the last comparison logged
 
     readonly SqliteConnection _db;
     readonly object _gate;
     readonly string _folder;
     readonly double _scoreShare;
-    readonly bool _deleteLabelledAudio;
+    readonly double _checkedAudioHours;   // < 0: identified clips keep their audio
+    DateTime _audioDroppedAt = DateTime.MinValue;   // DropCheckedAudio runs hourly in the training loop
     readonly Action<string> _log;
-    readonly bool _learned;
-    readonly VoiceId.Rules _rules;
 
-    ClipStore(SqliteConnection db, object gate, string folder, double scoreShare, bool deleteLabelledAudio, Action<string> log)
+    ClipStore(SqliteConnection db, object gate, string folder, double scoreShare, double checkedAudioHours, Action<string> log)
     {
         _db = db;
         _gate = gate;
         _folder = folder;
         _scoreShare = scoreShare;
-        _deleteLabelledAudio = deleteLabelledAudio;
+        _checkedAudioHours = checkedAudioHours;
         _log = log;
-        try
-        {
-            if (VoiceId.vid_version() < 1) throw new InvalidOperationException("too old");
-            VoiceId.vid_default_rules(out _rules);
-            _learned = true;
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or InvalidOperationException)
-        {
-            log($"Clip store: voiceid.dll unavailable ({ex.Message}); the learned candidate makes no guesses.");
-        }
     }
 
     /// <summary>The store, or null (logged) when the voice tables are not in the database yet.</summary>
-    public static ClipStore? Open(SqliteConnection db, object gate, string folder, double scoreShare, bool deleteLabelledAudio, Action<string> log)
+    public static ClipStore? Open(SqliteConnection db, object gate, string folder, double scoreShare, double checkedAudioHours, Action<string> log)
     {
         lock (gate)
         {
@@ -113,9 +84,9 @@ public sealed class ClipStore
             }
         }
         Directory.CreateDirectory(folder);
-        var store = new ClipStore(db, gate, folder, scoreShare, deleteLabelledAudio, log);
+        var store = new ClipStore(db, gate, folder, scoreShare, checkedAudioHours, log);
         log($"Clip store: clips to {folder}, 1 in {(scoreShare > 0 ? 1 / scoreShare : 0):0.#} a score clip" +
-            $"{(deleteLabelledAudio ? ", labelled audio deleted once learned" : "")}{(store._learned ? "" : ", learned candidate off")}.");
+            $"{(checkedAudioHours >= 0 ? $", audio deleted {checkedAudioHours:0.#} h after a clip is identified and its text checked" : "")}.");
         return store;
     }
 
@@ -203,22 +174,19 @@ public sealed class ClipStore
     }
 
     /// <summary>
-    /// Saves one clip and every candidate's guess. print: the describer's unit voiceprint (null under 1 s);
-    /// homePrint: the home-built describer's (HomePrint; null when off or under 1 s); enrolled: the raw enrolled match
-    /// (null when none was made); live: the stored percepts.speaker. Never throws: a failure is logged and the percept stands.
+    /// Saves one clip and every candidate's guess. homePrint: the home-built describer's unit voiceprint (HomePrint;
+    /// null when off or under 1 s); live: the stored percepts.speaker. Never throws: a failure is logged and the percept stands.
     /// </summary>
-    public void Save(long perceptId, string heardAt, string text, float[] speech, float[]? print, float[]? homePrint,
-        (string Name, float Score)? enrolled, (string Name, float Score)? live) =>
-        Save((long?)perceptId, heardAt, text, speech, print, homePrint, enrolled, live);
+    public void Save(long perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live) =>
+        Save((long?)perceptId, heardAt, text, speech, homePrint, live);
 
     /// <summary>Keeps a clip heard as a sound, not speech, before any voice was named for it (the speech gate turned it
     /// away, or its text was a known hallucination): its sound percept, the speech model's text (for labelling only), the
     /// home-built print, the home-trained guess and the gate's, so labelling it can still correct the gate.</summary>
     public void SaveNotSpeech(long perceptId, string heardAt, string text, float[] speech) =>
-        Save(perceptId, heardAt, text, speech, null, HomePrint(speech), null, null);
+        Save(perceptId, heardAt, text, speech, HomePrint(speech), null);
 
-    void Save(long? perceptId, string heardAt, string text, float[] speech, float[]? print, float[]? homePrint,
-        (string Name, float Score)? enrolled, (string Name, float Score)? live)
+    void Save(long? perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live)
     {
         string? path = null;
         try
@@ -229,8 +197,6 @@ public sealed class ClipStore
             var name = perceptId?.ToString() ?? $"n{DateTime.Now:HHmmssfff}-{Random.Shared.Next(1000):000}";
             path = Path.Combine(day, $"{name}.wav");
             WriteWav(path, speech);
-            (string Name, float Score)? learned = print != null && _learned ? Decide(print) : null;
-            var trained = print != null ? _head.Guess(print) : null;
             var home = homePrint != null ? _homeHead.Guess(homePrint) : null;
             // Under a second, homePrint is null (no voice guess), but the gate still has a print for the clip.
             var stored = homePrint ?? AnyPrint(speech);
@@ -241,16 +207,13 @@ public sealed class ClipStore
                 using var tx = _db.BeginTransaction();
                 using var cmd = _db.CreateCommand();
                 cmd.Transaction = tx;
-                cmd.CommandText = "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, voiceprint, describer, " +
-                                  "is_score_clip, created_at) VALUES (@pid, @at, @dur, @path, @text, @print, @desc, @score, @at); " +
-                                  "SELECT last_insert_rowid();";
+                cmd.CommandText = "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, created_at) " +
+                                  "VALUES (@pid, @at, @dur, @path, @text, @score, @at); SELECT last_insert_rowid();";
                 cmd.Parameters.AddWithValue("@pid", (object?)perceptId ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@at", heardAt);
                 cmd.Parameters.AddWithValue("@dur", speech.Length / (double)Transcriber.SampleRate);
                 cmd.Parameters.AddWithValue("@path", path);
                 cmd.Parameters.AddWithValue("@text", text);
-                cmd.Parameters.AddWithValue("@print", print != null ? ToBlob(print) : DBNull.Value);
-                cmd.Parameters.AddWithValue("@desc", print != null ? Describer : DBNull.Value);
                 cmd.Parameters.AddWithValue("@score", isScore ? 1 : 0);
                 var clipId = (long)(cmd.ExecuteScalar() ?? 0L);
                 if (stored != null && _homeTag != null)
@@ -265,7 +228,7 @@ public sealed class ClipStore
                 }
                 cmd.Parameters.Clear();
                 cmd.CommandText = "INSERT INTO voice_guesses (clip_id, model, guess, score, guessed_at) VALUES (@clip, @model, @guess, @score, @at)";
-                foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned), (TrainedModel, trained), (HomeModel, home), (LiveModel, live), (GateModel, gate) })
+                foreach (var (model, guess) in new[] { (HomeModel, home), (LiveModel, live), (GateModel, gate) })
                 {
                     if (guess is not { } g) continue;
                     cmd.Parameters.Clear();
@@ -287,63 +250,52 @@ public sealed class ClipStore
     }
 
     /// <summary>
-    /// Voiceprint and describer guesses (enrolled, learned) for clips that have audio but no voiceprint yet: the parts
-    /// the labelling window cuts from a clip with two voices in it (Listener.exe clip-prints). A part under one second
-    /// keeps no voiceprint, as a live clip would not. Returns how many clips got a voiceprint.
+    /// Home-built prints and guesses (home-trained for a second or more, the gate's for any part it can print) for clips
+    /// that have audio but no print from the installed describer yet: the parts the labelling window cuts from a clip with
+    /// two voices in it (Listener.exe clip-prints). Returns how many clips got a print (none when the describer is off).
+    /// It trains nothing, so in clip-prints' own process (untrained) it makes no guesses: the daemon's training loop
+    /// guesses every open clip that has none within a minute (training here once took 4.5 of the 5 seconds the window
+    /// waited after each split).
     /// </summary>
-    public int Describe(IEnumerable<long> clipIds, SpeakerId speakerId)
+    public int Describe(IEnumerable<long> clipIds)
     {
+        if (_homeTag == null) return 0;
         var described = 0;
-        if (_head.Classes.Count == 0) RefreshHead(backfill: false);
-        if (_homeTag != null && _homeHead.Classes.Count == 0) RefreshHomeHead(backfill: false);
         foreach (var clipId in clipIds)
         {
             string? path = null;
             lock (_gate)
             {
                 using var cmd = _db.CreateCommand();
-                cmd.CommandText = "SELECT wav_path FROM voice_clips WHERE id = @id AND voiceprint IS NULL";
+                cmd.CommandText = "SELECT c.wav_path FROM voice_clips c WHERE c.id = @id " +
+                                  "AND NOT EXISTS (SELECT 1 FROM voice_prints p WHERE p.clip_id = c.id AND p.describer = @desc)";
                 cmd.Parameters.AddWithValue("@id", clipId);
+                cmd.Parameters.AddWithValue("@desc", _homeTag);
                 path = cmd.ExecuteScalar() as string;
             }
             if (path == null) continue;
             try
             {
                 var pcm = ReadPcm(path);
-                var speech = FromPcm(pcm);
-                if (speech.Length < Transcriber.SampleRate) continue;
-                var match = speakerId.Identify(speech);
-                var print = match?.Print ?? speakerId.Voiceprint(speech);
-                (string Name, float Score)? enrolled = match is { } m ? (m.Name, m.Score) : null;
-                var learned = _learned ? Decide(print) : null;
-                var trained = _head.Guess(print);
-                var homePrint = HomePrint(pcm);
-                var home = homePrint != null ? _homeHead.Guess(homePrint) : null;
+                if (AnyPrint(pcm) is not { } print) continue;
+                var home = pcm.Length >= Transcriber.SampleRate ? _homeHead.Guess(print) : null;
+                var gate = _gateHead.Guess(print);
                 var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 lock (_gate)
                 {
                     using var tx = _db.BeginTransaction();
                     using var cmd = _db.CreateCommand();
                     cmd.Transaction = tx;
-                    cmd.CommandText = "UPDATE voice_clips SET voiceprint = @print, describer = @desc WHERE id = @id";
-                    cmd.Parameters.AddWithValue("@print", ToBlob(print));
-                    cmd.Parameters.AddWithValue("@desc", Describer);
+                    cmd.CommandText = "INSERT INTO voice_prints (clip_id, describer, voiceprint, made_at) VALUES (@id, @desc, @print, @at) " +
+                                      "ON CONFLICT (clip_id, describer) DO UPDATE SET voiceprint = excluded.voiceprint, made_at = excluded.made_at";
                     cmd.Parameters.AddWithValue("@id", clipId);
+                    cmd.Parameters.AddWithValue("@desc", _homeTag);
+                    cmd.Parameters.AddWithValue("@print", ToBlob(print));
+                    cmd.Parameters.AddWithValue("@at", now);
                     cmd.ExecuteNonQuery();
-                    if (homePrint != null)
-                    {
-                        cmd.Parameters.Clear();
-                        cmd.CommandText = "INSERT INTO voice_prints (clip_id, describer, voiceprint, made_at) VALUES (@id, @desc, @print, @at) " +
-                                          "ON CONFLICT (clip_id, describer) DO UPDATE SET voiceprint = excluded.voiceprint, made_at = excluded.made_at";
-                        cmd.Parameters.AddWithValue("@id", clipId);
-                        cmd.Parameters.AddWithValue("@desc", _homeTag);
-                        cmd.Parameters.AddWithValue("@print", ToBlob(homePrint));
-                        cmd.Parameters.AddWithValue("@at", now);
-                        cmd.ExecuteNonQuery();
-                    }
                     cmd.CommandText = "INSERT INTO voice_guesses (clip_id, model, guess, score, guessed_at) VALUES (@id, @model, @guess, @score, @at) " +
                                       "ON CONFLICT (clip_id, model) DO UPDATE SET guess = excluded.guess, score = excluded.score, guessed_at = excluded.guessed_at";
-                    foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned), (TrainedModel, trained), (HomeModel, home) })
+                    foreach (var (model, guess) in new[] { (HomeModel, home), (GateModel, gate) })
                     {
                         if (guess is not { } g) continue;
                         cmd.Parameters.Clear();
@@ -363,23 +315,22 @@ public sealed class ClipStore
         return described;
     }
 
-    /// <summary>Keeps the trained candidates current in the daemon: gives clips heard before the home-built describer
-    /// was installed their print from their audio, retrains a minute after the labels change, and re-weighs who names
-    /// the voices (UpdateDecider) every minute.</summary>
+    /// <summary>Keeps the trained layers current in the daemon: gives clips heard before the home-built describer
+    /// was installed their print from their audio, and retrains a minute after the labels change.</summary>
     public void StartTraining(CancellationToken ct) => _ = Task.Run(async () =>
     {
         while (!ct.IsCancellationRequested)
         {
             try { BackfillHomePrints(TimeSpan.FromSeconds(50), ct); }
             catch (Exception ex) { _log($"Clip store: home-built prints not backfilled: {ex.Message}"); }
-            try { RefreshHead(backfill: true); }
-            catch (Exception ex) { _log($"Clip store: trained candidate not retrained: {ex.Message}"); }
             try { if (_homeTag != null) RefreshHomeHead(backfill: true); }
             catch (Exception ex) { _log($"Clip store: home-trained candidate not retrained: {ex.Message}"); }
             try { if (_homeTag != null) RefreshGate(backfill: true); }
             catch (Exception ex) { _log($"Clip store: speech gate not retrained: {ex.Message}"); }
-            try { UpdateDecider(); }
-            catch (Exception ex) { _log($"Clip store: speaker decider not weighed: {ex.Message}"); }
+            // After the prints and retraining above, so a clip's audio never goes before its print is made.
+            if (DateTime.Now - _audioDroppedAt >= TimeSpan.FromHours(1))
+                try { DropCheckedAudio(); _audioDroppedAt = DateTime.Now; }
+                catch (Exception ex) { _log($"Clip store: checked clips' audio not deleted: {ex.Message}"); }
             try { await Task.Delay(HeadCheck, ct); } catch (OperationCanceledException) { return; }
         }
     }, ct);
@@ -438,129 +389,42 @@ public sealed class ClipStore
         return made.Count;
     }
 
-    /// <summary>Sets SpeakerDecider ("enrolled", "trained", "home" or "auto") and SpeakerTrainedBar. Anything else is
-    /// "enrolled"; "trained" and "home" make that candidate name the voices as soon as it has been trained.</summary>
-    public void ConfigureDecider(string? mode, float trainedBar)
+    /// <summary>Sets SpeakerTrainedBar: under it, the home-trained candidate's guess is tagged "other".</summary>
+    public void ConfigureNaming(float trainedBar)
     {
-        var m = (mode ?? "").Trim().ToLowerInvariant();
-        _decider = m is "trained" or "home" or "auto" ? m : "enrolled";
         _trainedBar = trainedBar;
-        _deciding = _decider switch { "trained" => TrainedModel, "home" => HomeModel, _ => EnrolledModel };
-        _log($"Clip store: speaker decider {_decider}{(_decider == "enrolled" ? "" : $", trained guesses under {trainedBar:0.00} are \"other\"")}.");
+        _log($"Clip store: the home-trained candidate names the voices once trained; its guesses under {trainedBar:0.00} are \"other\".");
     }
 
-    /// <summary>The candidate that names the voices now: EnrolledModel, TrainedModel or HomeModel.</summary>
-    public string Deciding => _deciding;
+    /// <summary>Whether the home-trained candidate can name voices now (the describer is on and it has been trained).</summary>
+    public bool Naming => _homeTag != null && _homeHead.Classes.Count > 0;
 
     /// <summary>
-    /// The tag a trained candidate gives a clip when one names the voices now (null when the enrolled fingerprints do,
-    /// or that candidate has no classes or no print for this clip): its class in lower case, "other" under
-    /// SpeakerTrainedBar, which candidate it was, and its top guess in lower case whatever the bar (under the bar,
-    /// who it leaned towards).
+    /// The home-trained candidate's tag for a clip (null when it cannot name voices yet, or the clip has no print): its
+    /// class in lower case, "other" under SpeakerTrainedBar, and its top guess in lower case whatever the bar (under the
+    /// bar, who it leaned towards).
     /// </summary>
-    public (string Name, float Score, string Model, string Guess)? DeciderTag(float[]? print, float[]? homePrint)
+    public (string Name, float Score, string Guess)? NameTag(float[]? homePrint)
     {
-        var model = _deciding;
-        var g = model == TrainedModel && print != null ? _head.Guess(print)
-              : model == HomeModel && homePrint != null ? _homeHead.Guess(homePrint)
-              : null;
-        if (g is not { } x) return null;
+        if (homePrint == null || !Naming || _homeHead.Guess(homePrint) is not { } x) return null;
         var guess = x.Name.ToLowerInvariant();
-        return (x.Score >= _trainedBar ? guess : "other", x.Score, model, guess);
+        return (x.Score >= _trainedBar ? guess : "other", x.Score, guess);
     }
 
-    bool Ready(string model) => model == EnrolledModel ||
-        (model == TrainedModel ? _head.Classes.Count > 0 : _homeTag != null && _homeHead.Classes.Count > 0);
-
-    /// <summary>
-    /// "auto": weighs the candidate that names the voices against each other trained one on the same labelled clips
-    /// (see DeciderWindow) and hands the naming to a challenger with a clear lead. Logs the comparisons when the
-    /// decision changes, and the first time.
-    /// </summary>
-    public void UpdateDecider()
+    /// <summary>Cosine of two voiceprints (1: the same direction).</summary>
+    public static float Cosine(float[] a, float[] b)
     {
-        if (_decider != "auto") return;
-        var current = Ready(_deciding) ? _deciding : EnrolledModel;
-        string? best = null;
-        var bestLead = 0f;
-        var notes = new List<string>();
-        foreach (var challenger in new[] { EnrolledModel, TrainedModel, HomeModel })
-        {
-            if (challenger == current || !Ready(challenger)) continue;
-            var (cur, ch) = Compare(current, challenger);
-            notes.Add($"{Short(challenger)} {100 * ch.Share:0}% (at least {100 * ch.Low:0}%) against {Short(current)} {100 * cur.Share:0}% " +
-                      $"(at least {100 * cur.Low:0}%) on the same {ch.Scored} labelled clip(s)");
-            if (ch.Scored >= DeciderMinClips && ch.Low > cur.Share && ch.Low - cur.Share > bestLead) { best = challenger; bestLead = ch.Low - cur.Share; }
-        }
-        var was = _deciding;
-        _deciding = best ?? current;
-        var note = string.Join("; ", notes);
-        if (_deciderNote == null || was != _deciding)
-            _log($"Clip store: speaker decider auto: {(notes.Count > 0 ? note : "no other candidate trained yet")}: the {Short(_deciding)} " +
-                 $"candidate names the voices{(best == null && notes.Count > 0 ? $" (a challenger takes over with {DeciderMinClips}+ clips and a clear lead)" : "")}.");
-        _deciderNote = note;
-    }
-
-    static string Short(string model) => model switch { EnrolledModel => "enrolled", TrainedModel => "trained", HomeModel => "home-built", _ => model };
-
-    /// <summary>Two candidates' trust on the newest labelled clips both guessed before they were labelled, each scored as
-    /// it would tag (a trained candidate's guess under the bar is "other").</summary>
-    (VoiceId.Trust A, VoiceId.Trust B) Compare(string a, string b)
-    {
-        // Right: the tag is the label, or both are "not a known voice" (Other / Not speech, either way round).
-        const string Right = "({0} = c.owner OR (lower({0}) IN ('other','not speech') AND lower(c.owner) IN ('other','not speech')))";
-        static string Tag(string alias, string model) =>
-            model == EnrolledModel ? $"{alias}.guess" : $"(CASE WHEN {alias}.score < @bar THEN 'other' ELSE {alias}.guess END)";
-        var ra = new List<byte>();
-        var rb = new List<byte>();
-        lock (_gate)
-        {
-            using var cmd = _db.CreateCommand();
-            cmd.CommandText = $"SELECT {string.Format(Right, Tag("a", a))}, {string.Format(Right, Tag("b", b))} FROM voice_clips c " +
-                              "JOIN voice_guesses a ON a.clip_id = c.id AND a.model = @a " +
-                              "JOIN voice_guesses b ON b.clip_id = c.id AND b.model = @b " +
-                              "WHERE c.identified_at IS NOT NULL AND a.guessed_at < c.identified_at AND b.guessed_at < c.identified_at " +
-                              "AND c.owner IS NOT NULL AND c.owner <> '' AND c.owner NOT IN ('Split', 'Unclear') " +
-                              "ORDER BY c.heard_at DESC, c.id DESC LIMIT @n";
-            cmd.Parameters.AddWithValue("@a", a);
-            cmd.Parameters.AddWithValue("@b", b);
-            cmd.Parameters.AddWithValue("@bar", (double)_trainedBar);
-            cmd.Parameters.AddWithValue("@n", DeciderWindow);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-            {
-                ra.Add((byte)(r.GetInt64(0) != 0 ? 1 : 0));
-                rb.Add((byte)(r.GetInt64(1) != 0 ? 1 : 0));
-            }
-        }
-        return (Rate(ra), Rate(rb));
-    }
-
-    /// <summary>A trust rating over outcomes (newest first), by voiceid.dll's rule when it is there.</summary>
-    VoiceId.Trust Rate(List<byte> outcomes)
-    {
-        if (_learned)
-        {
-            VoiceId.vid_trust_rate(outcomes.ToArray(), outcomes.Count, DeciderWindow, out var trust);
-            return trust;
-        }
-        // The same Wilson lower bound, without the dll.
-        int n = outcomes.Count, k = outcomes.Count(o => o != 0);
-        if (n == 0) return default;
-        double p = (double)k / n, z = 1.96, z2 = z * z;
-        var low = (p + z2 / (2.0 * n) - z * Math.Sqrt(p * (1 - p) / n + z2 / (4.0 * n * n))) / (1 + z2 / n);
-        return new VoiceId.Trust { Scored = n, Correct = k, Share = (float)p, Low = (float)Math.Max(0, low) };
+        double dot = 0, na = 0, nb = 0;
+        for (var i = 0; i < a.Length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+        return na > 0 && nb > 0 ? (float)(dot / Math.Sqrt(na * nb)) : 0f;
     }
 
     /// <summary>
-    /// Retrains the trained candidate when the identified clips changed since it last trained (added, relabelled or
-    /// un-identified). With backfill, open clips with a voiceprint and no trained guess then get one, made before any
-    /// label of theirs exists, as every guess is. Returns whether it retrained.
+    /// Retrains the home-trained candidate, over the installed home-built model's voice_prints, when the identified
+    /// clips changed since it last trained (added, relabelled or un-identified). With backfill, open clips with a print
+    /// and no guess of its own then get one, made before any label of theirs exists, as every guess is. Returns whether
+    /// it retrained.
     /// </summary>
-    public bool RefreshHead(bool backfill) =>
-        Retrain(_head, ref _headLabels, TrainedModel, "voice_clips c", "c.voiceprint", null, backfill, "trained candidate");
-
-    /// <summary>RefreshHead for the home-trained candidate, over the installed home-built model's voice_prints.</summary>
     public bool RefreshHomeHead(bool backfill) =>
         _homeTag != null && Retrain(_homeHead, ref _homeLabels, HomeModel,
             // Voices are told apart on a second or more: the shorter prints are the gate's.
@@ -581,6 +445,7 @@ public sealed class ClipStore
         var labelled = $"FROM {from} WHERE c.identified_at IS NOT NULL AND {printCol} IS NOT NULL AND c.owner IS NOT NULL " +
                        $"AND c.owner NOT IN ({teachNothing})";
         var rows = new List<(string Owner, float[] Print)>();
+        var changed = false;
         lock (_gate)
         {
             using var cmd = _db.CreateCommand();
@@ -588,14 +453,20 @@ public sealed class ClipStore
             cmd.CommandText = "SELECT count(*) || '|' || coalesce(max(c.identified_at), '') || '|' || " +
                               "coalesce(sum((c.id % 9973) * (length(c.owner) * 131 + unicode(lower(c.owner)))), 0) " + labelled;
             var labels = (string)cmd.ExecuteScalar()!;
-            if (labels == signature) return false;
-            signature = labels;
-            cmd.CommandText = $"SELECT {ownerAs}, {printCol} " + labelled;
-            using var r = cmd.ExecuteReader();
-            while (r.Read()) rows.Add((r.GetString(0), FromBlob((byte[])r[1])));
+            if (labels != signature)
+            {
+                changed = true;
+                signature = labels;
+                cmd.CommandText = $"SELECT {ownerAs}, {printCol} " + labelled;
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) rows.Add((r.GetString(0), FromBlob((byte[])r[1])));
+            }
         }
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        if (!head.Train(rows)) return false;
+        if (changed && !head.Train(rows)) return false;
+        // Labels unchanged: no retraining, but open clips that got their print since (the parts of a split, a backfilled
+        // print) are still guessed with the weights there are.
+        if (!changed && (!backfill || head.Classes.Count == 0)) return false;
         var guessed = 0;
         if (backfill)
         {
@@ -635,6 +506,11 @@ public sealed class ClipStore
                 }
             }
         }
+        if (!changed)
+        {
+            if (guessed > 0) _log($"Clip store: {what} guessed {guessed} open clip(s) printed since it trained.");
+            return false;
+        }
         _log($"Clip store: {what} on {rows.Count} labelled clips ({string.Join(", ", head.Classes)}) in " +
              $"{clock.Elapsed.TotalSeconds:0.0}s{(guessed > 0 ? $"; guessed {guessed} open clip(s)" : "")}.");
         return true;
@@ -647,52 +523,50 @@ public sealed class ClipStore
         return v;
     }
 
-    /// <summary>The learned candidate's guess: the voice whose running average this print clears by the widest margin,
-    /// "other" when it clears none, null when no voice has a profile yet.</summary>
-    (string Name, float Score)? Decide(float[] print)
+    /// <summary>
+    /// Deletes the audio of clips that were identified (voice named) with their text checked (not marked Words unclear)
+    /// at least ClipCheckedAudioHours ago, and that have every print training needs (the home-built one, when that
+    /// describer is on and the clip is long enough to print). The row, label, text and prints stay, so the trained
+    /// candidates and the gate learn from it as before; it can no longer be played, or printed by a new describer.
+    /// Returns how many clips lost their audio. Off (nothing deleted) when the hours are negative.
+    /// </summary>
+    public int DropCheckedAudio()
     {
-        var owners = new List<string>();
-        var means = new List<float>();
-        var stats = new List<VoiceId.Stats>();
+        if (_checkedAudioHours < 0) return 0;
+        var cutoff = DateTime.Now.AddHours(-_checkedAudioHours).ToString("yyyy-MM-dd HH:mm:ss");
+        var files = new List<string>();
+        int silenced;
         lock (_gate)
         {
+            using var tx = _db.BeginTransaction();
             using var cmd = _db.CreateCommand();
-            cmd.CommandText = "SELECT owner, clip_count, mean_vector, hit_count, hit_mean, hit_m2, miss_count, miss_mean, miss_m2 " +
-                              "FROM voice_profiles WHERE model = @model";
-            cmd.Parameters.AddWithValue("@model", LearnedModel);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-            {
-                var blob = (byte[])r["mean_vector"];
-                if (blob.Length != print.Length * 4) continue;   // made by another describer
-                owners.Add(r.GetString(0));
-                var row = new float[print.Length];
-                Buffer.BlockCopy(blob, 0, row, 0, blob.Length);
-                means.AddRange(row);
-                stats.Add(new VoiceId.Stats
-                {
-                    Count = r.GetInt32(1), HitCount = r.GetInt32(3), HitMean = r.GetDouble(4), HitM2 = r.GetDouble(5),
-                    MissCount = r.GetInt32(6), MissMean = r.GetDouble(7), MissM2 = r.GetDouble(8),
-                });
-            }
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_unclear_text'";
+            var unclear = Convert.ToInt32(cmd.ExecuteScalar()) == 1
+                ? "AND NOT EXISTS (SELECT 1 FROM voice_unclear_text u WHERE u.clip_id = c.id) " : "";
+            var printed = _homeTag != null
+                ? "AND (c.duration_s < 0.2 OR EXISTS (SELECT 1 FROM voice_prints p WHERE p.clip_id = c.id AND p.describer = @desc)) " : "";
+            var which = "FROM voice_clips c WHERE c.identified_at IS NOT NULL AND c.identified_at < @cutoff AND c.wav_path IS NOT NULL " +
+                        unclear + printed;
+            cmd.Parameters.AddWithValue("@cutoff", cutoff);
+            if (_homeTag != null) cmd.Parameters.AddWithValue("@desc", _homeTag);
+            cmd.CommandText = "SELECT c.wav_path " + which;
+            using (var r = cmd.ExecuteReader()) while (r.Read()) files.Add(r.GetString(0));
+            cmd.CommandText = $"UPDATE voice_clips SET wav_path = NULL WHERE id IN (SELECT c.id {which})";
+            silenced = cmd.ExecuteNonQuery();
+            tx.Commit();
         }
-        if (owners.Count == 0) return null;
-        var rules = _rules;
-        var best = VoiceId.vid_decide(print, print.Length, means.ToArray(), stats.ToArray(), owners.Count, ref rules, out var score, out _);
-        return best switch
-        {
-            >= 0 => (owners[best], score),
-            -1 => ("other", score),
-            _ => null,
-        };
+        foreach (var f in files) try { File.Delete(f); } catch { /* gone already */ }
+        if (silenced > 0) _log($"Clip store: deleted the audio of {silenced} clip(s) identified, with their text checked, before {cutoff}.");
+        return silenced;
     }
 
-    /// <summary>Retention: unlabelled clips heard before the cutoff go, rows and files. Labelled clips stay; with
-    /// ClipDeleteLabelledAudio their audio goes once they are identified (the voiceprint is kept).</summary>
+    /// <summary>Retention: unidentified clips heard before the cutoff (ClipRetentionDays) go, rows and files.
+    /// Identified clips stay, and lose their audio by DropCheckedAudio.</summary>
     public void Prune(string cutoff)
     {
         var files = new List<string>();
-        int dropped = 0, silenced = 0;
+        int dropped = 0;
         lock (_gate)
         {
             using var tx = _db.BeginTransaction();
@@ -719,17 +593,10 @@ public sealed class ClipStore
             }
             cmd.CommandText = "DELETE FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff";
             dropped = cmd.ExecuteNonQuery();
-            if (_deleteLabelledAudio)
-            {
-                cmd.Parameters.Clear();
-                cmd.CommandText = "SELECT wav_path FROM voice_clips WHERE identified_at IS NOT NULL AND wav_path IS NOT NULL";
-                using (var r = cmd.ExecuteReader()) while (r.Read()) files.Add(r.GetString(0));
-                cmd.CommandText = "UPDATE voice_clips SET wav_path = NULL WHERE identified_at IS NOT NULL AND wav_path IS NOT NULL";
-                silenced = cmd.ExecuteNonQuery();
-            }
             tx.Commit();
         }
         foreach (var f in files) try { File.Delete(f); } catch { /* gone already */ }
+        DropCheckedAudio();
         // Day folders the prune emptied.
         try
         {
@@ -737,7 +604,7 @@ public sealed class ClipStore
                 if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
         }
         catch { /* best effort */ }
-        _log($"Pruned {dropped} unlabelled clip(s) heard before {cutoff}" + (_deleteLabelledAudio ? $"; deleted the audio of {silenced} labelled clip(s)" : ""));
+        _log($"Pruned {dropped} unidentified clip(s) heard before {cutoff}.");
     }
 
     static byte[] ToBlob(float[] v)
@@ -810,46 +677,6 @@ public sealed class ClipStore
         }
         throw new InvalidDataException($"{path} has no audio data.");
     }
-}
-
-/// <summary>voiceid.dll (listener\voiceid, C++): the voice candidates' arithmetic, shared with VoiceLabeller.exe.</summary>
-static class VoiceId
-{
-    [StructLayout(LayoutKind.Sequential)]
-    public struct Stats
-    {
-        public int Count, HitCount;
-        public double HitMean, HitM2;
-        public int MissCount, Reserved;
-        public double MissMean, MissM2;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct Rules
-    {
-        public float FallbackBar, SpreadK, SpreadFloor, BarMin, BarMax;
-        public int MinStats;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct Trust
-    {
-        public int Scored, Correct;
-        public float Share, Low;
-    }
-
-    [DllImport("voiceid", CallingConvention = CallingConvention.Cdecl)]
-    public static extern void vid_trust_rate(byte[] outcomes, int n, int window, out Trust trust);
-
-    [DllImport("voiceid", CallingConvention = CallingConvention.Cdecl)]
-    public static extern int vid_version();
-
-    [DllImport("voiceid", CallingConvention = CallingConvention.Cdecl)]
-    public static extern void vid_default_rules(out Rules rules);
-
-    [DllImport("voiceid", CallingConvention = CallingConvention.Cdecl)]
-    public static extern int vid_decide(float[] print, int dim, float[] means, Stats[] stats, int voices, ref Rules rules,
-        out float score, out float bar);
 }
 
 /// <summary>describer.dll (listener\describer, C++): the home-built describer, on the NPU when the machine has one

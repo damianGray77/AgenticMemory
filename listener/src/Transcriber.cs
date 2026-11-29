@@ -67,7 +67,7 @@ public sealed class Transcriber
     /// </param>
     /// <param name="cleaner">
     /// Speech-only cleanup: each clip is denoised right before the speech model reads it. onText still gets the clip as
-    /// heard (speaker ID was enrolled on uncleaned audio), and nothing upstream changes. Null = off.
+    /// heard (speaker ID learns from uncleaned audio), and nothing upstream changes. Null = off.
     /// </param>
     /// <param name="hotwords">
     /// Words (or phrases) the Parakeet decoder is biased toward while it decodes -- not a find-and-replace on its

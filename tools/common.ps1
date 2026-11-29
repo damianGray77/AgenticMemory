@@ -35,7 +35,7 @@ function Get-TokenMap {
     $rfl   = Get-PathForms $ReflectorRoot
     $map = [ordered]@{
         USER_NAME               = $UserName
-        # The listener enrolls voices under the lowercase name ("damian.json", percepts tagged
+        # The listener tags voices under the lowercase name (percepts tagged
         # [damian]); its source and config refer to that spelling, so it tokenizes separately.
         USER_NAME_LOWER         = $UserName.ToLowerInvariant()
         MEMDB_WIN               = $memdb.Win

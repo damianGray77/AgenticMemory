@@ -13,9 +13,6 @@
 
 namespace labels {
 
-const wchar_t kEnrolledModel[] = L"wespeaker-enrolled";
-const wchar_t kLearnedModel[] = L"wespeaker-learned";
-const wchar_t kTrainedModel[] = L"wespeaker-trained";
 const wchar_t kHomeModel[] = L"home-trained";
 const wchar_t kLiveModel[] = L"live";
 const wchar_t kGateModel[] = L"gate";
@@ -23,6 +20,8 @@ const wchar_t kOther[] = L"Other";
 const wchar_t kNotSpeech[] = L"Not speech";
 const wchar_t kSplit[] = L"Split";
 const wchar_t kUnclear[] = L"Unclear";
+
+bool retired_model(const wchar_t* m) { return m && _wcsnicmp(m, L"wespeaker-", 10) == 0; }
 
 namespace {
 
@@ -90,99 +89,6 @@ bool grow_arena(Arena* a, int32_t need) {
     return true;
 }
 
-int32_t find_voice(const Profiles* p, const wchar_t* owner) {
-    for (int32_t v = 0; v < p->voices; ++v)
-        if (same_name(p->owner[v], owner)) return v;
-    return -1;
-}
-
-// Folds one labelled voiceprint into the profiles. Returns false when it cannot (wrong length, full).
-bool learn_one(Profiles* p, const wchar_t* owner, const void* blob, int bytes) {
-    if (!owner || !owner[0] || !blob || bytes <= 0 || bytes % 4) return false;
-    // Not a voice, or not one voice: no profile, and not a miss for any voice.
-    if (same_name(owner, kNotSpeech) || same_name(owner, kSplit) || same_name(owner, kUnclear)) return false;
-    int32_t dim = bytes / 4;
-    if (dim > kMaxDim) return false;
-    if (p->dim == 0) p->dim = dim;
-    if (dim != p->dim) return false;
-    float print[kMaxDim];
-    memcpy(print, blob, (size_t)bytes);
-    int32_t v = -1;
-    if (!same_name(owner, kOther)) {
-        v = find_voice(p, owner);
-        if (v < 0) {
-            if (p->voices >= kMaxVoices) return false;
-            v = p->voices++;
-            copy_name(p->owner[v], owner);
-            memset(&p->stats[v], 0, sizeof(vid_stats));
-            memset(p->means + (int64_t)v * dim, 0, sizeof(float) * dim);
-        }
-    }
-    vid_learn(print, dim, p->means, p->stats, p->voices, v);
-    return true;
-}
-
-bool save_profiles(sqlite3* db, const wchar_t* model, const Profiles* p) {
-    Stmt st;
-    if (!st.prepare(db,
-            L"INSERT INTO voice_profiles (model, owner, clip_count, mean_vector, hit_count, hit_mean, hit_m2, "
-            L"miss_count, miss_mean, miss_m2, spread, bar, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) "
-            L"ON CONFLICT (model, owner) DO UPDATE SET clip_count = excluded.clip_count, mean_vector = excluded.mean_vector, "
-            L"hit_count = excluded.hit_count, hit_mean = excluded.hit_mean, hit_m2 = excluded.hit_m2, "
-            L"miss_count = excluded.miss_count, miss_mean = excluded.miss_mean, miss_m2 = excluded.miss_m2, "
-            L"spread = excluded.spread, bar = excluded.bar, updated_at = excluded.updated_at"))
-        return false;
-    vid_rules rules;
-    vid_default_rules(&rules);
-    wchar_t now[20];
-    now_text(now);
-    for (int32_t v = 0; v < p->voices; ++v) {
-        const vid_stats& s = p->stats[v];
-        st.reset();
-        st.text(1, model);
-        st.text(2, p->owner[v]);
-        st.i64(3, s.count);
-        st.blob(4, p->means + (int64_t)v * p->dim, p->dim * 4);
-        st.i64(5, s.hit_count);
-        st.real(6, s.hit_mean);
-        st.real(7, s.hit_m2);
-        st.i64(8, s.miss_count);
-        st.real(9, s.miss_mean);
-        st.real(10, s.miss_m2);
-        st.real(11, vid_spread(s.hit_m2, s.hit_count));
-        st.real(12, vid_bar(&s, &rules));
-        st.text(13, now);
-        if (st.step() != SQLITE_DONE) return false;
-    }
-    return true;
-}
-
-// Rebuild inside an open transaction.
-bool rebuild_in(sqlite3* db, Profiles* p) {
-    Stmt del;
-    if (!del.prepare(db, L"DELETE FROM voice_profiles WHERE model = ?1")) return false;
-    del.text(1, kLearnedModel);
-    if (del.step() != SQLITE_DONE) return false;
-    p->voices = 0;
-    p->dim = 0;
-    Stmt st;
-    if (!st.prepare(db,
-            L"SELECT owner, voiceprint FROM voice_clips WHERE identified_at IS NOT NULL AND owner IS NOT NULL "
-            L"AND owner <> '' AND voiceprint IS NOT NULL ORDER BY identified_seq, identified_at, id"))
-        return false;
-    int rc;
-    while ((rc = st.step()) == SQLITE_ROW)
-        learn_one(p, st.col_text(0), sqlite3_column_blob(st.s, 1), sqlite3_column_bytes(st.s, 1));
-    if (rc != SQLITE_DONE) return false;
-    return save_profiles(db, kLearnedModel, p);
-}
-
-Profiles* scratch_profiles() {
-    static Profiles* p = nullptr;
-    if (!p) p = (Profiles*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Profiles));
-    return p;
-}
-
 constexpr int kRate = 16000;
 constexpr double kMinPart = 0.2;   // seconds: no part shorter than this
 
@@ -236,8 +142,8 @@ int32_t count_parts(sqlite3* db, int64_t clip_id) {
 
 // Inside an open transaction: deletes a split clip's parts, and theirs, with their guesses and links
 // (foreign keys cascade), queueing their audio for deletion, and leaves the clip itself unidentified with
-// no owner. *learned_gone is set when a deleted part had been identified (its voice must be unlearned).
-bool unsplit_in(sqlite3* db, int64_t clip_id, PathList* files, bool* learned_gone) {
+// no owner.
+bool unsplit_in(sqlite3* db, int64_t clip_id, PathList* files) {
     Stmt st;
     if (!st.prepare(db,
             L"WITH RECURSIVE d(id) AS (SELECT part_id FROM voice_splits WHERE parent_id = ?1 "
@@ -251,7 +157,6 @@ bool unsplit_in(sqlite3* db, int64_t clip_id, PathList* files, bool* learned_gon
     while ((rc = st.step()) == SQLITE_ROW && n < 512) {
         ids[n++] = sqlite3_column_int64(st.s, 0);
         if (!st.null(1)) files->add(st.col_text(1));
-        if (sqlite3_column_int(st.s, 2)) *learned_gone = true;
     }
     if (rc != SQLITE_ROW && rc != SQLITE_DONE) return false;
     Stmt del;
@@ -396,6 +301,13 @@ int32_t intern(Clips* c, const wchar_t* s) {
     return at;
 }
 
+// Whether the database has the home-built prints table (older schemas do not).
+static bool has_prints(sqlite3* db) {
+    Stmt st;
+    return st.prepare(db, L"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_prints'") &&
+           st.step() == SQLITE_ROW && sqlite3_column_int(st.s, 0) == 1;
+}
+
 bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* err, int errn) {
     out->count = 0;
     out->text.n = 0;
@@ -404,7 +316,7 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
 
     // The guess columns: the known candidates first, then any other model, alphabetically.
     {
-        const wchar_t* known[5] = {kEnrolledModel, kLearnedModel, kTrainedModel, kHomeModel, kLiveModel};
+        const wchar_t* known[3] = {kHomeModel, kLiveModel, kGateModel};
         Stmt st;
         if (!st.prepare(db, L"SELECT DISTINCT model FROM voice_guesses ORDER BY model")) {
             set_err(db, err, errn, L"Reading the models");
@@ -413,8 +325,9 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
         wchar_t found[kMaxModels * 2][kNameChars];
         int nfound = 0;
         while (st.step() == SQLITE_ROW && nfound < kMaxModels * 2) copy_name(found[nfound++], st.col_text(0));
-        for (int k = 0; k < 5; ++k) copy_name(out->model[out->models++], known[k]);
+        for (int k = 0; k < 3; ++k) copy_name(out->model[out->models++], known[k]);
         for (int i = 0; i < nfound && out->models < kMaxModels; ++i) {
+            if (retired_model(found[i])) continue;
             bool dup = false;
             for (int k = 0; k < out->models; ++k) dup = dup || same_name(found[i], out->model[k]);
             if (!dup) copy_name(out->model[out->models++], found[i]);
@@ -455,7 +368,8 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
 
     at = swprintf(sql, 4096,
                   L"SELECT c.id, c.heard_at, c.duration_s, c.is_score_clip, c.identified_at IS NOT NULL, "
-                  L"c.voiceprint IS NOT NULL, c.wav_path, c.heard_text, c.corrected_text, c.owner, %ls",
+                  L"%ls, c.wav_path, c.heard_text, c.corrected_text, c.owner, %ls",
+                  has_prints(db) ? L"(c.voiceprint IS NOT NULL OR EXISTS (SELECT 1 FROM voice_prints p WHERE p.clip_id = c.id))" : L"c.voiceprint IS NOT NULL",
                   has_unclear_text(db) ? L"EXISTS (SELECT 1 FROM voice_unclear_text u WHERE u.clip_id = c.id)" : L"0");
     for (int m = 0; m < out->models; ++m) at += swprintf(sql + at, 4096 - at, L", g%d.guess, g%d.score", m, m);
     at += swprintf(sql + at, 4096 - at, L" FROM voice_clips c");
@@ -541,55 +455,6 @@ int32_t names(sqlite3* db, wchar_t (*out)[kNameChars], int32_t max) {
     return n;
 }
 
-bool load_profiles(sqlite3* db, const wchar_t* model, Profiles* p) {
-    p->voices = 0;
-    p->dim = 0;
-    Stmt st;
-    if (!st.prepare(db, L"SELECT owner, clip_count, mean_vector, hit_count, hit_mean, hit_m2, miss_count, miss_mean, miss_m2 "
-                        L"FROM voice_profiles WHERE model = ?1 ORDER BY clip_count DESC, owner"))
-        return false;
-    st.text(1, model);
-    int rc;
-    while ((rc = st.step()) == SQLITE_ROW && p->voices < kMaxVoices) {
-        int bytes = sqlite3_column_bytes(st.s, 2);
-        int dim = bytes / 4;
-        if (bytes % 4 || dim <= 0 || dim > kMaxDim) continue;
-        if (p->dim == 0) p->dim = dim;
-        if (dim != p->dim) continue;
-        int32_t v = p->voices++;
-        copy_name(p->owner[v], st.col_text(0));
-        memcpy(p->means + (int64_t)v * dim, sqlite3_column_blob(st.s, 2), (size_t)bytes);
-        vid_stats& s = p->stats[v];
-        s.count = sqlite3_column_int(st.s, 1);
-        s.hit_count = sqlite3_column_int(st.s, 3);
-        s.hit_mean = sqlite3_column_double(st.s, 4);
-        s.hit_m2 = sqlite3_column_double(st.s, 5);
-        s.miss_count = sqlite3_column_int(st.s, 6);
-        s.reserved = 0;
-        s.miss_mean = sqlite3_column_double(st.s, 7);
-        s.miss_m2 = sqlite3_column_double(st.s, 8);
-    }
-    return rc == SQLITE_ROW || rc == SQLITE_DONE;
-}
-
-bool rebuild(sqlite3* db, wchar_t* err, int errn) {
-    Profiles* p = scratch_profiles();
-    if (!p) {
-        swprintf(err, errn, L"Out of memory for the profiles.");
-        return false;
-    }
-    if (!exec(db, "BEGIN IMMEDIATE;")) {
-        set_err(db, err, errn, L"Rebuilding the learned profiles");
-        return false;
-    }
-    if (!rebuild_in(db, p) || !exec(db, "COMMIT;")) {
-        set_err(db, err, errn, L"Rebuilding the learned profiles");
-        exec(db, "ROLLBACK;");
-        return false;
-    }
-    return true;
-}
-
 bool has_splits(sqlite3* db) {
     Stmt st;
     return st.prepare(db, L"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_splits'") &&
@@ -636,7 +501,7 @@ bool split(sqlite3* db, int64_t clip_id, const double* cuts, int32_t ncuts, int6
             return false;
         }
         if (get.null(0)) {
-            swprintf(err, errn, L"This clip's audio was deleted after it was learned: nothing to cut.");
+            swprintf(err, errn, L"This clip's audio was deleted after the clip was identified and its text checked: nothing to cut.");
             return false;
         }
         wcsncpy_s(path, MAX_PATH, get.col_text(0), _TRUNCATE);
@@ -744,12 +609,6 @@ bool split(sqlite3* db, int64_t clip_id, const double* cuts, int32_t ncuts, int6
         upd.text(2, kSplit);
         ok = upd.step() == SQLITE_DONE;
     }
-    // A clip that had taught a voice no longer does: rebuild without it.
-    bool unlearn = was && owner[0] && !same_name(owner, kNotSpeech) && !same_name(owner, kUnclear);
-    if (ok && unlearn) {
-        ok = rebuild_in(db, scratch_profiles());
-        out->rebuilt = 1;
-    }
     if (!ok || !exec(db, "COMMIT;")) {
         set_err(db, err, errn, L"Splitting");
         exec(db, "ROLLBACK;");
@@ -764,24 +623,18 @@ bool split(sqlite3* db, int64_t clip_id, const double* cuts, int32_t ncuts, int6
 
 bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wchar_t* err, int errn) {
     memset(out, 0, sizeof(*out));
-    // Ascending id, so a batch learns in the same order a rebuild would replay it.
+    // Ascending id, so a batch is applied in a fixed order.
     for (int32_t i = 1; i < n; ++i) {
         Change c = ch[i];
         int32_t j = i;
         for (; j > 0 && ch[j - 1].id > c.id; --j) ch[j] = ch[j - 1];
         ch[j] = c;
     }
-    Profiles* p = scratch_profiles();
-    if (!p) {
-        swprintf(err, errn, L"Out of memory for the profiles.");
-        return false;
-    }
     if (!exec(db, "BEGIN IMMEDIATE;")) {
         set_err(db, err, errn, L"Saving");
         return false;
     }
-    bool ok = action != kIdentify || load_profiles(db, kLearnedModel, p);
-    bool need_rebuild = false;
+    bool ok = true;
     bool splits = has_splits(db);
     PathList gone;   // audio of parts an un-split deleted, removed after the commit
     wchar_t now[20];
@@ -830,12 +683,10 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
                 continue;
             }
             get.reset();
-            bool unlearn = false;
-            if (!unsplit_in(db, ch[i].id, &gone, &unlearn)) {
+            if (!unsplit_in(db, ch[i].id, &gone)) {
                 ok = false;
                 break;
             }
-            if (unlearn) need_rebuild = true;
             ++out->changed;
             continue;
         }
@@ -851,12 +702,6 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
             ++out->skipped;
             continue;
         }
-        // Learn before the UPDATE moves the statement on (the blob belongs to `get`).
-        if (action == kIdentify && !was) {
-            if (!get.null(2) && learn_one(p, final_owner, sqlite3_column_blob(get.s, 2), sqlite3_column_bytes(get.s, 2)))
-                ++out->learned;
-        }
-        if (was && (action == kUnidentify || !same_name(final_owner, old_owner))) need_rebuild = true;
         bool text_changes = ch[i].text && !get.null(3) && wcscmp(ch[i].text, get.col_text(3)) != 0;
         upd.reset();
         upd.i64(1, ch[i].id);
@@ -883,14 +728,6 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
         }
         ++out->changed;
     }
-    if (ok) {
-        if (need_rebuild) {
-            ok = rebuild_in(db, p);
-            out->rebuilt = 1;
-        } else if (out->learned > 0) {
-            ok = save_profiles(db, kLearnedModel, p);
-        }
-    }
     if (!ok || !exec(db, "COMMIT;")) {
         set_err(db, err, errn, L"Saving");
         exec(db, "ROLLBACK;");
@@ -910,13 +747,14 @@ int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max) {
         while (st.step() == SQLITE_ROW && nm < kMaxModels * 2) copy_name(models[nm++], st.col_text(0));
     }
     // Known candidates first, in the list's order.
-    const wchar_t* known[5] = {kEnrolledModel, kLearnedModel, kTrainedModel, kHomeModel, kLiveModel};
+    const wchar_t* known[3] = {kHomeModel, kLiveModel, kGateModel};
     wchar_t order[kMaxModels * 2][kNameChars];
     int32_t no = 0;
-    for (int k = 0; k < 5; ++k)
+    for (int k = 0; k < 3; ++k)
         for (int32_t i = 0; i < nm; ++i)
             if (same_name(models[i], known[k])) copy_name(order[no++], models[i]);
     for (int32_t i = 0; i < nm; ++i) {
+        if (retired_model(models[i])) continue;
         bool dup = false;
         for (int32_t k = 0; k < no; ++k) dup = dup || same_name(models[i], order[k]);
         if (!dup) copy_name(order[no++], models[i]);

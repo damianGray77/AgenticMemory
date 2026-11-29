@@ -43,7 +43,7 @@ public sealed class Addressee : IDisposable
     public void OtherHeard() { lock (_gate) _lastOther = DateTime.Now; }
     public void ExchangeHappened() { lock (_gate) _lastExchange = DateTime.Now; }
 
-    /// <summary>Seconds since another (unenrolled) voice was last heard; big when never.</summary>
+    /// <summary>Seconds since another voice (not the owner's) was last heard; big when never.</summary>
     public double SecondsSinceOther { get { lock (_gate) return (DateTime.Now - _lastOther).TotalSeconds; } }
 
     /// <summary>Features for this utterance given the room's current state. Call before updating clocks.</summary>

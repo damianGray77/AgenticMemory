@@ -4,16 +4,16 @@
 // and score, the label and the text. Pick one clip, play it with the Play button (nothing plays on its
 // own: not on selecting, not on double-clicking), correct whose voice it is (the owner box
 // offers the names already used, and takes a new one) and correct its text; Identified marks it done,
-// teaching the learned candidate at once. Pick a run of clips (shift-click, or From/To + Select) to
+// so the voice candidates train on it within a minute. Pick a run of clips (shift-click, or From/To + Select) to
 // give them all one owner, or leave the owner box empty to identify each with its own guess.
 // The bottom lines show each candidate's trust rating over the last 200 clips it guessed before they were labelled.
 //
 //   VoiceLabeller.exe [--db <path>]   default: %CLAUDE_MEMORY_DB%, else the "Database" in the
 //                                     listener.json one folder up, else ~\.claude\claude_memory.db
 //
-// Not speech marks the selected clips as no voice at all (music, TV, noise): done, never learned, never
-// scored. Unclear marks speech whose voice cannot be told (too muddy, too far): done, and likewise never
-// learned or scored. Words unclear identifies the voice in the owner box but marks the words as not known, so
+// Not speech marks the selected clips as no voice at all (music, TV, noise): done, a class of its own. Unclear
+// marks speech whose voice cannot be told (too muddy, too far): done, but never trained on or
+// scored. Words unclear identifies the voice in the owner box but marks the words as not known, so
 // the clip teaches the voice candidates while its text is never taken as checked. Un-identify takes any of them back.
 //
 // Keys: Ctrl+Enter identified, Ctrl+N not speech, Ctrl+U unclear, Ctrl+W words unclear, Ctrl+S save, Ctrl+Space play, Esc stop, F5 refresh.
@@ -79,10 +79,8 @@ App app;
 int px(int dips) { return MulDiv(dips, app.dpi, 96); }
 
 const wchar_t* short_model(const wchar_t* m) {
-    if (labels::same_name(m, labels::kEnrolledModel)) return L"Enrolled";
-    if (labels::same_name(m, labels::kLearnedModel)) return L"Learned";
-    if (labels::same_name(m, labels::kTrainedModel)) return L"Trained";
     if (labels::same_name(m, labels::kHomeModel)) return L"Home-built";
+    if (labels::same_name(m, labels::kGateModel)) return L"Gate";
     if (labels::same_name(m, labels::kLiveModel)) return L"Live tag";
     return m;
 }
@@ -139,18 +137,19 @@ void cell(const labels::Row& r, int col, wchar_t* out, int n) {
         int i = 0;
         if (r.corrected >= 0 && n > 2) { out[0] = L'\x270E'; out[1] = L' '; i = 2; }   // pencil: text corrected
         if (r.words_unclear && n > i + 20) i += swprintf(out + i, n - i, L"[words unclear] ");
+        if (r.path < 0 && n > i + 20) i += swprintf(out + i, n - i, L"[no audio] ");   // deleted once identified and checked
         for (; *t && i < n - 1; ++t) out[i++] = (*t == L'\r' || *t == L'\n') ? L' ' : *t;
         out[i] = 0;
     }
 }
 
-// The owner a clip would be identified with if left unchanged: its label, else the enrolled guess
-// (capitalised, the way names are offered), else the live tag.
+// The owner a clip would be identified with if left unchanged: its label, else the live tag
+// (capitalised, the way names are offered), else the home-trained guess.
 void prefill(const labels::Row& r, wchar_t* out) {
     out[0] = 0;
     const wchar_t* s = r.owner >= 0 ? labels::str(&app.clips, r.owner) : nullptr;
     for (int m = 0; (!s || !s[0]) && m < app.clips.models; ++m)
-        if ((labels::same_name(app.clips.model[m], labels::kEnrolledModel) || labels::same_name(app.clips.model[m], labels::kLiveModel)) &&
+        if ((labels::same_name(app.clips.model[m], labels::kLiveModel) || labels::same_name(app.clips.model[m], labels::kHomeModel)) &&
             r.guess[m] >= 0)
             s = labels::str(&app.clips, r.guess[m]);
     if (!s) return;
@@ -197,24 +196,6 @@ void show_ratings() {
                            100.0 * r[i].trust.share, r[i].trust.scored, 100.0 * r[i].trust.low);
         if (r[i].abstained) at += swprintf(s + at, 4096 - at, L", no guess on %d", r[i].abstained);
     }
-    static labels::Profiles p;
-    labels::load_profiles(app.db, labels::kLearnedModel, &p);
-    vid_rules rules;
-    vid_default_rules(&rules);
-    at += swprintf(s + at, 4096 - at, L"\r\nLearned voices:");
-    if (p.voices == 0) at += swprintf(s + at, 4096 - at, L"  none yet (each Identified clip teaches one).");
-    for (int v = 0; v < p.voices && at < 3900; ++v) {
-        const vid_stats& st = p.stats[v];
-        at += swprintf(s + at, 4096 - at, L"%ls  %ls %d clip%ls, bar %.2f", v ? L"  \x2022" : L"", p.owner[v], st.count,
-                       st.count == 1 ? L"" : L"s", vid_bar(&st, &rules));
-        if (st.hit_count >= rules.min_stats)
-            at += swprintf(s + at, 4096 - at, L" (own clips %.2f\x00B1%.2f", st.hit_mean, vid_spread(st.hit_m2, st.hit_count));
-        else
-            at += swprintf(s + at, 4096 - at, L" (too few to measure");
-        if (st.miss_count >= rules.min_stats) at += swprintf(s + at, 4096 - at, L", others %.2f)", st.miss_mean);
-        else at += swprintf(s + at, 4096 - at, L")");
-    }
-    swprintf(s + at, 4096 - at, L"  \x2022  Other has no profile: anything below every bar.");
     SetWindowTextW(app.ratings, s);
 }
 
@@ -266,7 +247,7 @@ void play_row(int index) {
     // Its own slot on the status line, so playing the next clip never hides the last action's result.
     app.play_message[0] = 0;
     if (r.path < 0) {
-        swprintf(app.play_message, 512, L"This clip's audio was deleted after it was learned.");
+        swprintf(app.play_message, 512, L"No audio: it was deleted after this clip was identified and its text checked (its label and prints are kept).");
     } else {
         const wchar_t* path = labels::str(&app.clips, r.path);
         if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
@@ -336,7 +317,7 @@ void wave_load(const labels::Row& r) {
     wave.clip_id = r.id;
     wave.locked = labels::same_name(labels::str(&app.clips, r.owner), labels::kSplit);
     if (r.path < 0) {
-        wcsncpy_s(wave.note, L"This clip's audio was deleted after it was learned.", _TRUNCATE);
+        wcsncpy_s(wave.note, L"No audio: it was deleted after this clip was identified and its text checked (its label and prints are kept).", _TRUNCATE);
     } else {
         wchar_t err[512];
         if (!labels::read_wav(labels::str(&app.clips, r.path), &wave.s, &wave.n, err, 512)) wcsncpy_s(wave.note, err, _TRUNCATE);
@@ -608,7 +589,7 @@ void update_editor() {
     bool any_identified = false;
     for (int i = first; i >= 0; i = next_selected(i)) any_identified = any_identified || app.clips.rows[i].identified;
     EnableWindow(app.owner, n > 0);
-    EnableWindow(app.play, n == 1);
+    EnableWindow(app.play, n == 1 && app.clips.rows[first].path >= 0);   // nothing to play once the audio is gone
     EnableWindow(app.save, n > 0);
     EnableWindow(app.identify, n > 0);
     EnableWindow(app.notspeech, n > 0);
@@ -720,7 +701,7 @@ void act(labels::Action action, const wchar_t* forced = nullptr, bool words_uncl
     } else if (splits && action == labels::kUnidentify) {
         // Rows came and went: read the list again.
         swprintf(app.message, 512, L"Un-identified %d clip%ls (split undone)%ls", o.changed, o.changed == 1 ? L"" : L"s",
-                 o.rebuilt ? L", learned voices rebuilt" : L"");
+                 L"");
         wave_clear(nullptr);
         load(true);
     } else {
@@ -764,8 +745,6 @@ void act(labels::Action action, const wchar_t* forced = nullptr, bool words_uncl
                                                                                  : L"Un-identified";
         int at = swprintf(app.message, 512, L"%ls %d clip%ls", verb, o.changed, o.changed == 1 ? L"" : L"s");
         if (o.skipped) at += swprintf(app.message + at, 512 - at, L", skipped %d (no owner)", o.skipped);
-        if (o.learned) at += swprintf(app.message + at, 512 - at, L", learned %d", o.learned);
-        if (o.rebuilt) swprintf(app.message + at, 512 - at, L", learned voices rebuilt");
         fill_names();
         show_ratings();
         if (drop) select_only(lowest < app.clips.count ? lowest : app.clips.count - 1);
@@ -815,7 +794,7 @@ void do_split() {
         MessageBoxW(app.wnd, err, L"Voice labels", MB_ICONWARNING);
         return;
     }
-    swprintf(app.message, 512, L"Fingerprinting %d parts\x2026", np);
+    swprintf(app.message, 512, L"Printing %d parts\x2026", np);
     show_status();
     UpdateWindow(app.status);
     int code = describe_parts(parts, np);
@@ -826,7 +805,7 @@ void do_split() {
         int r = row_of(parts[p]);
         if (r >= 0 && app.clips.rows[r].has_print) ++printed;
     }
-    int at = swprintf(app.message, 512, L"Split into %d parts%ls; %d with a voiceprint", np, o.rebuilt ? L" (learned voices rebuilt)" : L"", printed);
+    int at = swprintf(app.message, 512, L"Split into %d parts; %d with a voiceprint", np, printed);
     if (code == -1) swprintf(app.message + at, 512 - at, L" (no Listener.exe beside this window to make them)");
     else if (code != 0) swprintf(app.message + at, 512 - at, L" (Listener.exe clip-prints failed: exit %d)", code);
     else if (printed < np) swprintf(app.message + at, 512 - at, L" (parts under 1 s get none)");

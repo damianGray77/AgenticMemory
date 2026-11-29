@@ -1,12 +1,12 @@
 namespace Listener;
 
 /// <summary>
-/// The trained candidate (wespeaker-trained): one softmax layer over the voiceprint, trained on every identified clip.
-/// Each owner with at least <see cref="MinClips"/> voiceprinted clips is a class, Not speech and Other included; Split and
-/// Unclear never are. Every class is weighted equally, so the most-labelled voice does not drown the rest. It learns which
-/// parts of the voiceprint tell these voices apart in this room, where the running averages weigh every part the same.
-/// On the labels of 2026-11-28 (each voice's later half guessed from its earlier half) it got 84% of voice clips right
-/// against 72% for the averages, and with Not speech as a class it named 33% of noise clips instead of nearly all.
+/// A trained candidate (home-trained, and the speech gate): one softmax layer over the home-built voiceprint, trained on
+/// every identified clip. Each owner with at least <see cref="MinClips"/> printed clips is a class, Not speech and Other
+/// included; Split and Unclear never are. Every class is weighted equally, so the most-labelled voice does not drown the
+/// rest. It learns which parts of the voiceprint tell these voices apart in this room, where running averages weigh
+/// every part the same. First built over WeSpeaker's print (wespeaker-trained, retired 2026-11-29): on the labels of
+/// 2026-11-28 it got 84% of voice clips right against 72% for the averages.
 /// Trained in a second or two on a few thousand clips, with no library: plain gradient descent, deterministic.
 /// </summary>
 public sealed class VoiceHead
@@ -36,6 +36,23 @@ public sealed class VoiceHead
         var sum = 0.0;
         for (var c = 0; c < k; c++) sum += Math.Exp(z[c] - z[best]);
         return (w.Classes[best], (float)(1 / sum));
+    }
+
+    /// <summary>This class's probability for this unit voiceprint (class names ignore case), or null when untrained or
+    /// the class is not one of its own.</summary>
+    public float? ScoreFor(float[] print, string name)
+    {
+        var w = _weights;
+        if (w == null || print.Length != w.Dim) return null;
+        var at = Array.FindIndex(w.Classes, c => c.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (at < 0) return null;
+        var k = w.Classes.Length;
+        var z = new float[k];
+        Logits(w.W, w.B, k, w.Dim, print, z);
+        var max = z.Max();
+        var sum = 0.0;
+        for (var c = 0; c < k; c++) sum += Math.Exp(z[c] - max);
+        return (float)(Math.Exp(z[at] - max) / sum);
     }
 
     /// <summary>

@@ -14,7 +14,7 @@
                     listener\src\*        -> the voice listener folder (C:\Tools\listener), built
                     with the dotnet SDK when it is installed (-SkipListener to leave it out), and
                     its voice identification pieces with MSVC when Visual Studio's C++ tools are;
-                    speech models and voice enrollment stay manual -- see listener\README.md
+                    the downloaded speech models stay manual -- see listener\README.md
       3. Database   create or update the database file: tables, full-text indexes, seed rows, views
       4. Settings   SessionStart/SessionEnd hooks in ~\.claude\settings.json, and Claude Code's
                     built-in auto memory turned off (the database replaces it)
@@ -52,8 +52,8 @@
 
 .PARAMETER RegisterListenerTask
     Register (and start) the Windows scheduled task that runs the voice listener at logon. Only
-    useful once the speech models are in <ListenerRoot>\models and a voice is enrolled -- see
-    listener\README.md.
+    useful once the speech models are in <ListenerRoot>\models -- see listener\README.md. Voices are
+    named once clips are labelled in VoiceLabeller.exe.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -UserName Alex
@@ -256,7 +256,7 @@ if (-not $SkipFiles) {
 }
 
 # =============================================================================================
-# 2b. Voice listener (source + build; speech models and voice enrollment stay manual)
+# 2b. Voice listener (source + build; the downloaded speech models stay manual)
 # =============================================================================================
 if (-not $SkipFiles -and -not $SkipListener) {
     Write-Step "Installing the voice listener into $($map.LISTENER_ROOT_WIN)"
@@ -271,7 +271,12 @@ if (-not $SkipFiles -and -not $SkipListener) {
         Write-Utf8 $listenerConfig (Expand-Template (Join-Path $repo 'listener\listener.template.json'))
         Write-Item 'created' 'listener.json (from listener.template.json -- put your names/jargon in Prompt)'
     }
-    foreach ($d in @('logs', 'voices', 'models')) { New-Item -ItemType Directory -Force -Path (Join-Path $ListenerRoot $d) | Out-Null }
+    foreach ($d in @('logs', 'models')) { New-Item -ItemType Directory -Force -Path (Join-Path $ListenerRoot $d) | Out-Null }
+    # Source files the listener no longer has (an old install's copy would still be compiled).
+    foreach ($rel in @('src\SpeakerId.cs')) {
+        $old = Join-Path $ListenerRoot $rel
+        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old; Write-Item 'removed' $rel }
+    }
     # The home-built describer's model is the one model the repo carries (it is ours; the others are
     # downloads). Copied when missing; one already there is kept, as a model trained on this machine may be.
     $desModel = Join-Path $ListenerRoot 'models\describer.model'
@@ -296,26 +301,26 @@ if (-not $SkipFiles -and -not $SkipListener) {
         & dotnet publish (Join-Path $ListenerRoot 'src') -c Release -o (Join-Path $ListenerRoot 'bin') -v q | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Listener build failed; run: dotnet build $ListenerRoot\src -c Release" }
         Write-Item 'built' 'bin\Listener.exe'
-        # Voice identification (voiceid.dll, VoiceLabeller.exe) needs MSVC. Optional: without it the
-        # listener runs as before and the learned candidate makes no guesses. Built in its own process so
-        # vcvars64's environment stays out of this one; still inside the stopped-daemon window, because
-        # Listener.exe holds voiceid.dll open. An open VoiceLabeller.exe (links the code statically) blocks
-        # only its own replacement.
+        # The labelling window (VoiceLabeller.exe, with voiceid.dll) and describer.dll need MSVC. Optional:
+        # without them the listener runs, but names no voices (the home-trained candidate needs describer.dll
+        # and labels). Built in its own process so vcvars64's environment stays out of this one; still inside
+        # the stopped-daemon window, because Listener.exe holds describer.dll open. An open VoiceLabeller.exe
+        # (links the code statically) blocks only its own replacement.
         $vidBuild = Join-Path $ListenerRoot 'voiceid\build.ps1'
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
         if (-not (Test-Path -LiteralPath $vswhere)) {
-            Write-Warning "Visual Studio C++ tools not found: voiceid.dll and VoiceLabeller.exe not built (the listener still runs; the learned voice candidate is off). Install the 'Desktop development with C++' workload, then re-run, or: powershell -File $vidBuild -OutDir $ListenerRoot\bin"
+            Write-Warning "Visual Studio C++ tools not found: VoiceLabeller.exe and describer.dll not built (the listener still runs, but names no voices). Install the 'Desktop development with C++' workload, then re-run."
         } else {
             & powershell -NoProfile -ExecutionPolicy Bypass -File $vidBuild -OutDir (Join-Path $ListenerRoot 'bin') -Test | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 Write-Warning "voiceid build failed (is VoiceLabeller.exe open?); the listener still runs. Retry: powershell -File $vidBuild -OutDir $ListenerRoot\bin -Test"
             } else { Write-Item 'built' 'bin\voiceid.dll, bin\VoiceLabeller.exe' }
-            # The home-built describer's dll (CPU only, no CUDA needed). It runs only once a trained model is put at
-            # models\describer.model (HomeDescriber); until then the home-trained candidate is off.
+            # The home-built describer's dll (no CUDA needed; the NPU through DirectML when there is one). It runs
+            # with models\describer.model (HomeDescriber, copied above); without it no voice is named.
             $desBuild = Join-Path $ListenerRoot 'describer\build.ps1'
             & powershell -NoProfile -ExecutionPolicy Bypass -File $desBuild -OutDir (Join-Path $ListenerRoot 'bin') -DllOnly | Out-Null
             if ($LASTEXITCODE -ne 0) {
-                Write-Warning "describer.dll build failed; the listener still runs (home-trained candidate off). Retry: powershell -File $desBuild -OutDir $ListenerRoot\bin -DllOnly"
+                Write-Warning "describer.dll build failed; the listener still runs, but names no voices. Retry: powershell -File $desBuild -OutDir $ListenerRoot\bin -DllOnly"
             } else { Write-Item 'built' 'bin\describer.dll' }
         }
         if ($RegisterListenerTask) {
@@ -339,7 +344,7 @@ if (-not $SkipFiles -and -not $SkipListener) {
         }
     }
     if (-not (Test-Path -LiteralPath (Join-Path $ListenerRoot 'models\parakeet\encoder.int8.onnx'))) {
-        Write-Warning "Speech models are not under $ListenerRoot\models yet -- the listener cannot run without them. Sources: listener\README.md. Then enroll a voice: $ListenerRoot\bin\Listener.exe enroll <name>"
+        Write-Warning "Speech models are not under $ListenerRoot\models yet -- the listener cannot run without them. Sources: listener\README.md. Voices are named once clips are labelled in $ListenerRoot\bin\VoiceLabeller.exe."
     }
 }
 

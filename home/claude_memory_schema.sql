@@ -656,8 +656,8 @@ CREATE TABLE IF NOT EXISTS percepts (
   created_at TEXT    NOT NULL DEFAULT (now()),
   speaker    TEXT    COLLATE NOCASE             -- whose voice, lower case: a name ('claude' = Claude's own voice), 'other'
                                                 -- (an unknown or unsure voice), 'not speech' (no voice: music, TV, noise),
-                                                -- or NULL (under 1 s: not computed). Decided by the enrolled prints or the
-                                                -- trained candidate, whichever is trusted (listener.json SpeakerDecider)
+                                                -- or NULL (under 1 s, or before the home-trained candidate is trained).
+                                                -- Named by the home-trained candidate; 'claude' only while Claude speaks
 );
 CREATE INDEX IF NOT EXISTS ix_percepts_heard ON percepts (heard_at);
 CREATE INDEX IF NOT EXISTS ix_percepts_kind  ON percepts (kind, heard_at);
@@ -676,12 +676,14 @@ CREATE TRIGGER IF NOT EXISTS percepts_fts_au AFTER UPDATE OF content ON percepts
 -- identification ({{LISTENER_ROOT_WIN}}, ClipStore.cs; labelled in
 -- VoiceLabeller.exe). Every speech percept's clip is saved as a 16 kHz mono
 -- 16-bit WAV (listener.json ClipFolder, default {{LISTENER_ROOT_WIN}}\clips) and gets a
--- row here with its voiceprint: the voice describer's (WeSpeaker ResNet34)
--- unit-length vector as little-endian float32, so profiles can be rebuilt
--- without the audio. Clips under 1 s have no voiceprint and no guesses.
+-- row here; its home-built voiceprint goes in voice_prints, so the trained
+-- layers can be retrained without the audio. voiceprint/describer hold the
+-- retired WeSpeaker ResNet34 print of clips heard before 2026-11-29 (unused).
+-- Clips under 1 s get no voice guess (only the speech gate's).
 -- percept_id is not a foreign key: percepts are pruned at the retention age,
--- labelled clips are kept. Unlabelled clips (and their files) are pruned with
--- the percepts; labelled ones keep their audio unless ClipDeleteLabelledAudio.
+-- labelled clips are kept. Unidentified clips (and their files) go after
+-- ClipRetentionDays; identified clips with their text checked lose their audio
+-- after ClipCheckedAudioHours (wav_path NULL), keeping the row and prints.
 -- is_score_clip: a random share (ClipScoreShare, provisionally 1 in 10) picked
 -- at capture, offered as its own list in the labelling window. Every label
 -- trains; a candidate's trust rating counts every labelled clip it guessed
@@ -711,14 +713,14 @@ CREATE INDEX IF NOT EXISTS ix_voice_clips_seq   ON voice_clips (identified_seq);
 CREATE INDEX IF NOT EXISTS ix_voice_clips_heard ON voice_clips (heard_at);
 
 -- One row per clip per candidate model, written when the clip arrives, before
--- any label exists (test first, then train). Models: 'wespeaker-enrolled' (the
--- enrolled fingerprints in voices\*.json, raw best match at SpeakerThreshold),
--- 'wespeaker-learned' (the same describer against voice_profiles),
--- 'wespeaker-trained' (a softmax layer over the voiceprint, VoiceHead.cs),
--- 'home-trained' (the same layer over the home-built describer's voice_prints), 'live'
--- (the tag actually stored in percepts.speaker, after the self-bias, echo and
--- voice-continuity rules). A guess is right when it equals the label, ignoring
--- case; Other and Not speech count as one answer ("not a known voice").
+-- any label exists (test first, then train). Models: 'home-trained' (a softmax
+-- layer over the home-built describer's voice_prints, VoiceHead.cs), 'gate' (the
+-- speech gate: Speech or Not speech), 'live' (the tag actually stored in
+-- percepts.speaker, after the self-bias, echo and voice-continuity rules).
+-- Rows from before 2026-11-29 also hold the retired WeSpeaker candidates
+-- ('wespeaker-enrolled', 'wespeaker-learned', 'wespeaker-trained'), kept as history.
+-- A guess is right when it equals the label, ignoring case; Other and Not speech
+-- count as one answer ("not a known voice").
 CREATE TABLE IF NOT EXISTS voice_guesses (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   clip_id    INTEGER NOT NULL REFERENCES voice_clips(id) ON DELETE CASCADE,
@@ -730,9 +732,11 @@ CREATE TABLE IF NOT EXISTS voice_guesses (
 );
 CREATE INDEX IF NOT EXISTS ix_voice_guesses_model ON voice_guesses (model, clip_id);
 
--- Learned per-voice profiles (one running average per owner per model), updated
--- by the labelling window the moment a clip is marked identified, and rebuilt
--- from voice_clips.voiceprint when an identified clip is changed. hit_* = cosine
+-- Learned per-voice profiles (one running average per owner per model): the
+-- retired 'wespeaker-learned' candidate's, no longer read or written since
+-- 2026-11-29 (kept as history; the listener still checks the table exists).
+-- They were updated by the labelling window the moment a clip was identified, and
+-- rebuilt from voice_clips.voiceprint when an identified clip changed. hit_* = cosine
 -- of each new clip of this owner to the mean as it stood (how close its own
 -- voice lands); miss_* = the same for clips of anyone else (who it is NOT).
 -- m2 = Welford's running sum of squared deviations; spread and bar are derived
@@ -758,10 +762,10 @@ CREATE TABLE IF NOT EXISTS voice_profiles (
 
 -- A clip with two voices in it, cut by hand in the labelling window: each part is
 -- a clip of its own in voice_clips (its own WAV beside the parent's, no
--- percept_id, never a score clip; Listener.exe clip-prints gives it a voiceprint
--- and the describers' guesses), linked here to the clip it was cut from, which
--- is marked identified with the reserved owner 'Split' (never learned, never
--- scored). Un-identifying the parent deletes its parts and undoes the split.
+-- percept_id, never a score clip; Listener.exe clip-prints gives it its home-built
+-- print, and the listener's guesses follow within a minute), linked here to the
+-- clip it was cut from, which is marked identified with the reserved owner 'Split'
+-- (a speech gate's Speech, never a voice class, never scored). Un-identifying the parent deletes its parts and undoes the split.
 CREATE TABLE IF NOT EXISTS voice_splits (
   part_id    INTEGER PRIMARY KEY REFERENCES voice_clips(id) ON DELETE CASCADE,
   parent_id  INTEGER NOT NULL REFERENCES voice_clips(id) ON DELETE CASCADE,

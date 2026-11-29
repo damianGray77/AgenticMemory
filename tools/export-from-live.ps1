@@ -59,7 +59,7 @@ $pathTokens | Sort-Object { $map[$_].Length } -Descending | ForEach-Object {
     $rules.Add(@{ Pattern = [regex]::Escape($map[$_]); Replacement = "{{$_}}"; Options = 'IgnoreCase' })
 }
 $rules.Add(@{ Pattern = "\b$([regex]::Escape($UserName))\b"; Replacement = '{{USER_NAME}}'; Options = 'None' })
-# The listener's enrolled-voice name is the lowercase spelling ("damian.json", percepts tagged
+# The listener's voice tag is the lowercase spelling (percepts tagged
 # [damian]); both rules are case-sensitive so each spelling keeps its own token.
 $rules.Add(@{ Pattern = "\b$([regex]::Escape($UserName.ToLowerInvariant()))\b"; Replacement = '{{USER_NAME_LOWER}}'; Options = 'None' })
 

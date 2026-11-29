@@ -5,12 +5,11 @@
 //   voiceid_test show    <db> [open|score|identified|all]
 //   voiceid_test label   <db> <clip id> <owner> [corrected text]     mark one clip identified
 //   voiceid_test range   <db> <from heard_at> <to heard_at> <owner>  mark every open clip in a time range
-//   voiceid_test own     <db> <from heard_at> <to heard_at>          mark a range, each with its enrolled guess
+//   voiceid_test own     <db> <from heard_at> <to heard_at>          mark a range, each with its home-trained guess
 //   voiceid_test save    <db> <clip id> <owner>                      set the owner, leave it open
 //   voiceid_test words   <db> <clip id> <owner> [text]               identify the voice, mark the words unclear
-//   voiceid_test unlabel <db> <clip id>                              un-identify (rebuilds the profiles)
-//   voiceid_test rebuild <db>
-//   voiceid_test profiles <db>                                       learned profiles and trust ratings
+//   voiceid_test unlabel <db> <clip id>                              un-identify
+//   voiceid_test ratings <db>                                        trust ratings
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -171,21 +170,6 @@ void show_ratings(sqlite3* db) {
     if (n == 0) wprintf(L"  (no guesses yet)\n");
 }
 
-void show_profiles(sqlite3* db) {
-    static labels::Profiles p;
-    labels::load_profiles(db, labels::kLearnedModel, &p);
-    vid_rules rules;
-    vid_default_rules(&rules);
-    for (int v = 0; v < p.voices; ++v) {
-        const vid_stats& s = p.stats[v];
-        wprintf(L"  profile %-12ls %4d clips  hits %3d mean %.3f spread %.3f  misses %3d mean %.3f spread %.3f  bar %.3f\n",
-                p.owner[v], s.count, s.hit_count, s.hit_mean, vid_spread(s.hit_m2, s.hit_count), s.miss_count, s.miss_mean,
-                vid_spread(s.miss_m2, s.miss_count), vid_bar(&s, &rules));
-    }
-    if (p.voices == 0) wprintf(L"  (no learned profiles yet)\n");
-    show_ratings(db);
-}
-
 int show(sqlite3* db, labels::Filter f) {
     static labels::Clips c;
     labels::clips_init(&c);
@@ -213,11 +197,11 @@ int report(bool ok, const labels::Outcome& o, const wchar_t* err) {
         wprintf(L"failed: %ls\n", err);
         return 1;
     }
-    wprintf(L"changed %d, skipped %d, learned %d%ls\n", o.changed, o.skipped, o.learned, o.rebuilt ? L", profiles rebuilt" : L"");
+    wprintf(L"changed %d, skipped %d\n", o.changed, o.skipped);
     return 0;
 }
 
-// Every open clip with from <= heard_at <= to; owner null = each clip's enrolled guess.
+// Every open clip with from <= heard_at <= to; owner null = each clip's home-trained guess.
 int range(sqlite3* db, const wchar_t* from, const wchar_t* to, const wchar_t* owner) {
     static labels::Clips c;
     labels::clips_init(&c);
@@ -237,7 +221,7 @@ int range(sqlite3* db, const wchar_t* from, const wchar_t* to, const wchar_t* ow
         ch[n].words_unclear = false;
         if (owner) ch[n].owner = owner;
         else {
-            // The enrolled guess is model column 0; capitalised the way the window offers it.
+            // The home-trained guess is model column 0; capitalised the way the window offers it.
             const wchar_t* g = c.rows[i].guess[0] >= 0 ? labels::str(&c, c.rows[i].guess[0]) : L"";
             wcsncpy_s(own[n], g, _TRUNCATE);
             if (own[n][0] >= L'a' && own[n][0] <= L'z') own[n][0] = (wchar_t)(own[n][0] - 32);
@@ -257,7 +241,7 @@ int range(sqlite3* db, const wchar_t* from, const wchar_t* to, const wchar_t* ow
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && wcscmp(argv[1], L"math") == 0) return math();
     if (argc < 3) {
-        wprintf(L"usage: voiceid_test math | show|label|words|range|own|save|unlabel|split|parts|rebuild|profiles <db> ...\n");
+        wprintf(L"usage: voiceid_test math | show|label|words|range|own|save|unlabel|split|parts|ratings <db> ...\n");
         return 2;
     }
     sqlite3* db = nullptr;
@@ -300,7 +284,7 @@ int wmain(int argc, wchar_t** argv) {
         rc = labels::split(db, _wtoi64(argv[3]), cuts, nc, parts, &np, &o, err, 512) ? 0 : 1;
         if (rc) wprintf(L"failed: %ls\n", err);
         else {
-            wprintf(L"split into %d parts%ls:", np, o.rebuilt ? L" (learned voices rebuilt)" : L"");
+            wprintf(L"split into %d parts:", np);
             for (int i = 0; i < np; ++i) wprintf(L" %lld", (long long)parts[i]);
             wprintf(L"\n");
         }
@@ -311,13 +295,10 @@ int wmain(int argc, wchar_t** argv) {
         for (int i = 0; i < np; ++i) wprintf(L" %lld", (long long)parts[i]);
         wprintf(L"\n");
         rc = 0;
-    } else if (wcscmp(cmd, L"rebuild") == 0) {
-        rc = labels::rebuild(db, err, 512) ? 0 : 1;
-        wprintf(rc ? L"failed: %ls\n" : L"rebuilt\n", err);
-    } else if (wcscmp(cmd, L"profiles") == 0) {
+    } else if (wcscmp(cmd, L"ratings") == 0) {
         rc = 0;
     }
-    if (rc == 0 && wcscmp(cmd, L"show") != 0) show_profiles(db);
+    if (rc == 0 && wcscmp(cmd, L"show") != 0) show_ratings(db);
     labels::close(db);
     return rc;
 }

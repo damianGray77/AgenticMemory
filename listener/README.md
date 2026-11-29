@@ -10,10 +10,10 @@ labelling (see Voice identification below); the database holds text and voicepri
 `{{USER_NAME_LOWER}}` and the path tokens are filled on install. `install.ps1` renders the source
 into `C:\Tools\listener` (`-ListenerRoot` to move it), seeds `listener.json` from the template once
 (then never overwrites it), builds `bin\Listener.exe` when the dotnet SDK is present, and builds
-`bin\voiceid.dll` and `bin\VoiceLabeller.exe` when Visual Studio's C++ tools are; pass
-`-RegisterListenerTask` to also create and start the at-logon task, or `-SkipListener` to leave the
-listener out entirely. Steps 1, 3 and 5 below are what install.ps1 automates -- the models (step 2)
-and voice enrollment (step 4) are always manual.
+`bin\VoiceLabeller.exe`, `bin\voiceid.dll` and `bin\describer.dll` when Visual Studio's C++ tools
+are; pass `-RegisterListenerTask` to also create and start the at-logon task, or `-SkipListener` to
+leave the listener out entirely. Steps 1, 3 and 4 below are what install.ps1 automates -- the
+downloaded models (step 2) are always manual.
 
 ## What is deliberately NOT in the repo
 
@@ -21,8 +21,8 @@ and voice enrollment (step 4) are always manual.
   from a machine that already runs the listener. The one exception is the home-built describer's
   `describer.model`, which is ours: it is in the repo (`describer\describer.model`), and
   `install.ps1` copies it into `models\` when none is there.
-- **`voices\`** (enrolled voiceprints) -- personal biometrics, and they encode each machine's own
-  microphone anyway. Re-enroll on every machine.
+- **Clips and labels** (`clips\`, and the voice tables in the database) -- personal biometrics.
+  Each machine learns its own voices from its own labels.
 - **`listener.json`** -- its `Prompt` carries personal names and project jargon. Start from
   `listener.template.json`.
 
@@ -42,31 +42,25 @@ and voice enrollment (step 4) are always manual.
    | `parakeet\` (631 MB) | Speech-to-text: NVIDIA Parakeet TDT 0.6B v2, int8 | [sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2) -- extract so `encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt` sit directly in `parakeet\` |
    | `ggml-silero-v6.2.0.bin` (1 MB) | Voice activity detection | [ggml-org/whisper-vad on Hugging Face](https://huggingface.co/ggml-org/whisper-vad) |
    | `ggml-large-v3-turbo-q5_0.bin` (548 MB) | Optional alternate STT: Whisper (`"Model": "ggml-large-v3-turbo-q5_0.bin"`) | [ggerganov/whisper.cpp on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) |
-   | `wespeaker_en_voxceleb_resnet34_LM.onnx` (26 MB) | Speaker voiceprints | [sherpa-onnx speaker-embedding models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) |
    | `kokoro\` (384 MB) | Text-to-speech (Kokoro v1.0, 54 voices) | [sherpa-onnx TTS models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) (kokoro-en-v1.0) |
    | `minilm\` (87 MB) | Sentence embeddings (salience novelty + addressee) | all-MiniLM-L6-v2 ONNX export + `vocab.txt` |
    | `yamnet\` (16 MB) | Non-speech sound labels | YAMNet ONNX export + `yamnet_class_map.csv` |
-   | `describer.model` (17 MB) | The home-built describer: the `home-trained` candidate and the speech gate (both off without it) | In the repo (`describer\describer.model`); `install.ps1` copies it here. Or train your own with `describer.exe` (below) |
+   | `describer.model` (17 MB) | The home-built describer: voice naming and the speech gate (both off without it) | In the repo (`describer\describer.model`); `install.ps1` copies it here. Or train your own with `describer.exe` (below) |
    | `gtcrn\` (0.5 MB) | Optional speech-only denoiser (`DenoiseSpeech`) | sherpa-onnx `speech-enhancement-models` release (`gtcrn_simple.onnx`) |
 
 3. Build and install:
 
    ```powershell
    dotnet publish C:\Tools\listener\src -c Release -o C:\Tools\listener\bin
-   powershell -File C:\Tools\listener\voiceid\build.ps1 -OutDir C:\Tools\listener\bin -Test   # optional, needs MSVC
-   powershell -File C:\Tools\listener\describer\build.ps1 -OutDir C:\Tools\listener\bin -DllOnly   # optional, needs MSVC
+   powershell -File C:\Tools\listener\voiceid\build.ps1 -OutDir C:\Tools\listener\bin -Test   # the labelling window, needs MSVC
+   powershell -File C:\Tools\listener\describer\build.ps1 -OutDir C:\Tools\listener\bin -DllOnly   # voice naming, needs MSVC
    ```
 
-4. Enroll voices (read the sentences it prompts; ~30 s each). One fingerprint per microphone --
-   `Identify` scores against all of them and takes the best:
+   There is nothing to enroll. Voices are named once you have labelled some clips in
+   `VoiceLabeller.exe` (below): the `home-trained` candidate learns them from your labels, at least
+   5 clips per voice. Until then every voice is unnamed, and anyone can wake the responder.
 
-   ```powershell
-   C:\Tools\listener\bin\Listener.exe enroll <your lowercase name>
-   C:\Tools\listener\bin\Listener.exe enroll <name> <mic-variant>     # e.g. "laptop"
-   C:\Tools\listener\bin\Listener.exe enroll-tts claude               # its own TTS voice, digitally
-   ```
-
-5. Run it as a scheduled task at logon: `install.ps1 -RegisterListenerTask` registers it (through
+4. Run it as a scheduled task at logon: `install.ps1 -RegisterListenerTask` registers it (through
    `conhost.exe --headless`, so no console window opens; with no time limit, since a plain
    `schtasks /create` task is stopped after 72 hours; on battery too; restarted a minute after a
    crash) and starts it. Logs land in `C:\Tools\listener\logs\listener_YYYYMM.log`.
@@ -82,22 +76,26 @@ and voice enrollment (step 4) are always manual.
 - `AddresseeMode`: start in `"shadow"` -- the wake word always works, while the learned
   am-I-being-addressed detector trains silently from real exchanges; flip to `"live"` once its
   logged shadow scores look right.
-- `SpeakerThreshold` 0.72 is the match bar; `SpeakerStick*` keeps a far-field monologue from
-  flip-flopping between named and `other`; `SpeakerSplit*` cuts a stretch where the voice changes
-  mid-stretch.
-- `SpeakerDecider` says who names the voices in `percepts.speaker`: `"enrolled"` (the fingerprints
-  in `voices\`), `"trained"` or `"home"` (that trained candidate, below), or `"auto"` (the default):
-  whichever candidate clearly beats the one naming the voices now on the same labelled clips (its
-  trust's lower bound above the other's share, over at least 30 of the newest 200 clips both guessed
-  before you labelled them; the largest lead wins when two do). The fingerprints come back the same
-  way if they clearly beat it. The log says each time it changes hands. Claude's own voice is always the fingerprints' call. A trained guess under
-  `SpeakerTrainedBar` (0.70) is tagged `other`. The trained candidate's tags are its classes in
-  lower case: a name, `other`, or `not speech` (heard as a sound, below; never answered).
-  Only your own voice wakes the responder (with `ResponderRequireKnown`); every other name is
-  treated as `other` is. When the trained candidate is only unsure (under the bar), the
-  fingerprints' call stands for that gate: the tag says `other`, but your speech is still answered
-  if the fingerprints say it is you (at 0.70 the trained candidate names you on about a third of
-  your clips, and is almost never wrong when it does).
+- Who is speaking (`percepts.speaker`) is the `home-trained` candidate's call (below), once it has
+  been trained: its classes in lower case, a name, `other`, or `not speech` (heard as a sound,
+  below; never answered). A guess under `SpeakerTrainedBar` (0.70) is tagged `other`. On held-out
+  labelled clips, of 68 it named the owner at 0.70 or more, 62 were the owner's.
+- Claude's own voice is known by when it plays, not by how it sounds: only the responder speaks it.
+  While it speaks (and for a few seconds after, for the echo), a voice the candidate cannot place
+  is `claude`, and so is any clip whose words are what Claude just said. Outside that window
+  nothing is `claude`: a voice the candidate calls Claude then is a recording or a narrator, and is
+  tagged `other`. (No voiceprint managed this. The WeSpeaker fingerprint of Claude's voice, retired
+  on 2026-11-29, tagged 158 labelled clips `claude` and every one was Other.)
+- Only your own voice wakes the responder (with `ResponderRequireKnown`, once the candidate is
+  trained); every other name is treated as `other` is. When the candidate is unsure (under the
+  bar) but its top guess is you, your speech still reaches the addressee judgment; the tag stays
+  `other`.
+- `SpeakerStick*` keeps a far-field monologue from flip-flopping between named and `other`: a
+  fragment under the bar inherits the last named voice when its print is close to that voice's
+  (`SpeakerStickCosine` 0.40) and the candidate's own top guess is that voice. `SpeakerSplit*` cuts
+  a stretch where adjacent pieces' prints fall below `SpeakerSplitCosine` (0.25). Both are measured
+  on the home-built prints, whose cosines sit lower than WeSpeaker's did. That is why they have new
+  names: an old `SpeakerStickThreshold` or `SpeakerSplitThreshold` in `listener.json` is ignored.
 - `VadThreshold` (0.5, Silero's own default) and `SpeechGate*`: what reaches the speech model.
   Silero VAD finds the speech and cuts the stream at its pauses. It lets through a lot that is not
   speech: on one machine, two thirds of the clips labelled after two days were `Not speech` (the TV,
@@ -113,7 +111,7 @@ and voice enrollment (step 4) are always manual.
   home-built describer). With it on, a lower `VadThreshold` (0.35 on that machine) hears quieter,
   farther speech, and the gate turns away the extra noise that lets in. The sound tagger hears
   the whole room either way.
-- Clips that are not speech are heard as sounds. A clip the gate turns away, one the trained
+- Clips that are not speech are heard as sounds. A clip the gate turns away, one the home-trained
   candidate tags `not speech`, one the speech model finds no words in, and one whose whole text is
   a `HallucinationFilter` phrase or a repetition loop each become a `sound` percept named by YAMNet
   for that clip alone ("Music", "Speech; Music", or "unidentified sound"), whatever its length:
@@ -189,61 +187,63 @@ and voice enrollment (step 4) are always manual.
 Stage 1 of teaching the listener whose voice is whose from your own corrections. Every speech percept's
 clip is now kept, as a 16 kHz mono 16-bit WAV, so raw audio does reach disk -- about 115 MB per hour
 of speech, under `clips\yyyy-MM-dd\<percept id>.wav` beside the listener (`ClipFolder` to move it).
-Each clip gets a row in `voice_clips` (heard text, duration, the 256-number voiceprint) and, before
-anyone labels it, a guess from each candidate in `voice_guesses`:
+Each clip gets a row in `voice_clips` (heard text, duration), its home-built voiceprint in
+`voice_prints` (below), and, before anyone labels it, a guess from each candidate in `voice_guesses`:
 
-- `wespeaker-enrolled` -- the enrolled-voiceprint match as it stood before the self/echo/stick rules;
-- `wespeaker-learned` -- one running average voiceprint per owner (`voice_profiles`), learned from the
-  clips you identify, with a bar per voice set from how its own and other voices' clips have scored;
-  anything below every bar is `Other`;
-- `wespeaker-trained` -- one softmax layer over the voiceprint (`VoiceHead.cs`), trained on every
-  identified clip, with each owner of 5+ clips a class (`Not speech` and `Other` included), all
-  classes weighted equally. It retrains within a minute of the labels changing (in under a second),
-  and then guesses every open clip that has no trained guess yet. Tested on the first labels (each
-  voice's later clips guessed from its earlier ones), it got 84% right against 72% for the averages,
-  and named 33% of noise clips as a person where every other candidate named nearly all of them;
-- `home-trained` -- the same softmax layer over the home-built describer's voiceprint (below), kept
-  in `voice_prints` per model, so it is trained and rated on its own;
-- `live` -- what `percepts.speaker` actually got: the enrolled match, or a trained candidate's
-  once it is trusted (`SpeakerDecider`), after the self/echo/stick rules;
+- `home-trained` -- one softmax layer over the home-built voiceprint (`VoiceHead.cs`), trained on
+  every identified clip of a second or more, with each owner of 5+ clips a class (`Not speech` and
+  `Other` included), all classes weighted equally. It retrains within a minute of the labels
+  changing (in a few seconds), and then guesses every open clip that has no guess of its own yet.
+  It names the voices;
+- `live` -- what `percepts.speaker` actually got: `home-trained`'s tag after the self/echo/stick
+  rules;
 - `gate` -- the speech gate (`SpeechGate*`, above): `Speech` or `Not speech`, rated on just that.
   The clips it turned away are in the list too, with no text and no other guess but `home-trained` (on a second or more).
 
-Clips under 1 s are kept with a home-built print for the gate, but get no WeSpeaker voiceprint and
-no voice guess. Each candidate's trust rating is the
+Until 2026-11-29 the listener also ran three candidates over WeSpeaker, a downloaded describer:
+enrolled fingerprints (`voices\*.json`), running averages per voice (`voice_profiles`), and the
+same softmax layer over WeSpeaker's print. The home-built describer beat all three, so they were
+retired. Their old guesses stay in `voice_guesses` (models `wespeaker-*`), and WeSpeaker's print in
+`voice_clips.voiceprint`, but the window neither shows nor rates them.
+
+Clips under 1 s are kept with a home-built print for the gate, but get no voice guess. Each
+candidate's trust rating is the
 share right over the newest 200 labelled clips it guessed before they were labelled (every guess is
 made before its label, so each is an honest test), with a 95% lower bound. `Other` and `Not
 speech` count as one answer, "not a known voice"; `Split` and `Unclear` clips are not counted. A
 random share of clips (`ClipScoreShare`, 1 in 10) are *score clips*, listed on their own in the
-window. The averaging, the decision rule and the rating live in `voiceid\` (C++, plain C
-interface): `voiceid.dll` for the listener, statically linked into the window.
+window. The rating lives in `voiceid\` (C++, plain C interface), statically linked into the
+window (`voiceid.dll` exports it too).
 
-Unlabelled clips and their files expire with `RetentionDays`. Identified clips keep their audio
-unless `ClipDeleteLabelledAudio` is true, which deletes the WAV once learned and keeps the
-voiceprint. `ClipsEnabled: false` turns the whole store off.
+Unidentified clips and their files go after `ClipRetentionDays` (30), longer than the percepts'
+`RetentionDays`, since a clip is worth keeping until it is labelled. An identified clip whose text
+was checked (not marked Words unclear) loses its audio `ClipCheckedAudioHours` (24) after it was
+identified, once its prints are made. Its label, text and prints stay, so training is unchanged.
+It can no longer be played, though, or printed by a retrained describer. A negative value keeps
+the audio. Clips marked Words unclear keep their audio. `ClipsEnabled: false` turns the whole
+store off.
 
 **`bin\VoiceLabeller.exe`** lists the clips not yet identified, newest first, with each candidate's
 guess and score, and the text. Nothing plays until you press **Play** (or `Ctrl+Space`; `Esc` stops). The owner
-box offers the names already used and is prefilled from the label or the enrolled guess. Correct the
+box offers the names already used and is prefilled from the label, the live tag or the `home-trained` guess. Correct the
 text if speech-to-text got it wrong, then **Identified** (`Ctrl+Enter`); **Save** (`Ctrl+S`) keeps
 the change but leaves the clip open. **Not speech** (`Ctrl+N`) marks clips with no voice in them
-(music, TV, noise) as done: they teach the trained candidate what noise sounds like, and the
-averages nothing. **Unclear** (`Ctrl+U`) marks speech whose voice you cannot tell (too muddy, too far) as
+(music, TV, noise) as done: they teach the candidate and the gate what noise sounds like. **Unclear** (`Ctrl+U`) marks speech whose voice you cannot tell (too muddy, too far) as
 done: it teaches nothing and is never rated, so muddy speech does not teach that voices are noise.
 **Words unclear** (`Ctrl+W`) identifies the voice in the owner box but marks the words as not known
 (`voice_unclear_text`): the clip teaches the voice candidates, and its text is never taken as
 checked. Changing its text, or un-identifying it, takes the mark off. Select a run (shift/ctrl-click, or From/To times such as
 `21:10`) to identify several at once; with the owner box empty, each takes its own prefill. The
-*Identified* view lets you relabel or un-identify, and the averages are rebuilt exactly from the
-stored voiceprints. The ratings line at the bottom shows each candidate's trust and count.
+*Identified* view lets you relabel or un-identify; the candidates retrain from the stored prints
+within a minute. The ratings line at the bottom shows each candidate's trust and count.
 
 A clip with two people in it can be **split** by hand. The strip under the list shows the selected
 clip's sound: click to set where Play starts, double-click to put a cut there (right-click a cut
 to take it out), then **Split**. Each part becomes a clip of its own (`<clip>.p1.wav`, ... beside
 the original, linked in `voice_splits`), with the original's text to trim and its own owner.
-`Listener.exe clip-prints <db> <clip id> [...]` gives the parts their voiceprints and guesses; the
-window runs it for you. The original is then shown as owner `Split` and is never learned or
-scored. Un-identifying it (from *All clips* or *Identified*) undoes the split: the parts, their
+`Listener.exe clip-prints <db> <clip id> [...]` gives the parts their home-built prints (in about
+half a second); the window runs it for you, and the daemon guesses them within a minute. The
+original is then shown as owner `Split`: speech to the gate, never a voice class, never scored. Un-identifying it (from *All clips* or *Identified*) undoes the split: the parts, their
 labels and their files are deleted, and the original is open again.
 
 It
@@ -252,29 +252,31 @@ to use while the daemon runs (busy timeout, short transactions).
 
 Building: `voiceid\build.ps1 -OutDir C:\Tools\listener\bin -Test` needs Visual Studio or the Build
 Tools with the "Desktop development with C++" workload; install.ps1 runs it after the dotnet
-publish and warns (the listener still runs, with no learned guesses) when the tools are missing.
+publish and warns (the listener still runs, but names no voices) when the tools are missing.
 
 `Listener.exe replay <wav> [...]` feeds recorded 16 kHz mono WAVs through the live path at real
 time. It writes real percepts and clips to the configured `Database`, and the responder, noticer
 and worker act on them as usual, so run it from a copy of the listener folder whose
 `listener.json` points at a database copy with those switched off.
 
-All the defaults here (the 1-in-10 share, the 200-clip window, the 0.72 fallback bar and spread
-rule) are provisional, to be settled by measurement on real voices.
+All the defaults here (the 1-in-10 share, the 200-clip window) are provisional, to be settled by
+measurement on real voices.
 
 ## The home-built describer
 
-The installed describer (WeSpeaker, through sherpa-onnx) turns a clip into a 256-number voiceprint
-and was trained by someone else on other people's audio. `describer\` is its home-built
+A describer turns a clip into a 256-number voiceprint. The listener first used WeSpeaker (through
+sherpa-onnx), trained by someone else on other people's audio. `describer\` is its home-built
 replacement, written from scratch with no dependency beyond Windows and, for training on the
-graphics card, the CUDA toolkit. It is trained on the graphics card and runs on the NPU. It joins the listener as one more candidate, `home-trained`, with
-its own trust rating, and names the voices only if it earns it (`SpeakerDecider`).
+graphics card, the CUDA toolkit. It is trained on the graphics card and runs on the NPU. It joined
+the listener as one more candidate, `home-trained`, earned the naming of voices (on one machine's
+afternoon game audio it got 26 of 28 clips where WeSpeaker's got 9), and replaced WeSpeaker
+entirely on 2026-11-29.
 
 In the listener:
 
 - `describer.dll` (built by `describer\build.ps1 -DllOnly`, needs nothing but Windows and an AVX2
   processor) sits in `bin\`. `HomeDescriber` in `listener.json` names the model under `models\`
-  (default `describer.model`); with no model there, the candidate is simply off.
+  (default `describer.model`); with no model there, no voice is named and the gate is off.
 - `describer\describer.model` (17 MB, tag `home-459c1cd1f696`) is the trained model, and
   `install.ps1` puts it in `models\`. It was trained on LibriSpeech's 960 hours (2,338 readers),
   with one machine's room noise mixed under the speech. LibriSpeech is by Panayotov, Chen, Povey
@@ -282,15 +284,14 @@ In the listener:
   ([openslr.org/12](https://www.openslr.org/12)). The model holds weights only, no audio.
 - It runs on the NPU when the machine has one that takes it (`HomeDescriberOnNpu`, on by
   default; the log's "home-built describer" line says where it runs), else on one CPU core.
-- Each clip gets a home-built print beside the WeSpeaker one, in `voice_prints` (clip, model tag,
-  print). Clips under a second get one too, down to 0.2 s, but only the speech gate uses those.
+- Each clip gets a home-built print in `voice_prints` (clip, model tag, print). Clips under a second get one too, down to 0.2 s, but only the speech gate uses those.
   Voices are told apart on a second or more. The tag is `home-` and the start of the model file's
   SHA-256, so a retrained model never mixes with an old one's prints. NPU and CPU prints agree to
   a cosine of 0.99999, so they share the tag.
 - In the background the daemon gives earlier clips their prints from their WAVs (newest first, up
-  to 50 s a minute), then trains `home-trained` on them as it does `wespeaker-trained`.
+  to 50 s a minute), then trains `home-trained` and the gate on them.
 - Clips heard before it was installed are already labelled, so their guesses would not be honest
-  tests: its rating, and any hand-over to it, build from the clips you label after.
+  tests: its rating builds from the clips you label after.
 
 Scored the same way as WeSpeaker on 1,191 labelled clips (same head, three splits, a quarter held
 out), on one machine the first full model got the top guess right more often for every voice (the

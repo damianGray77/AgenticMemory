@@ -63,8 +63,7 @@ public sealed partial class Responder : IDisposable
 
     /// <summary>The Kokoro speaker id, hot-reloadable: edit TtsVoice in listener.json and the next
     /// reply speaks with the new voice (the daemon's poll loop pushes changes here). No restart.
-    /// NOTE: after settling on a voice, re-run Listener.exe enroll-tts so the "claude" self-voice
-    /// profile matches what actually comes out of the speaker.</summary>
+    /// Claude's own voice is known by when it plays, so a new voice needs nothing else.</summary>
     public int TtsVoice
     {
         get => _kokoroVoice;
