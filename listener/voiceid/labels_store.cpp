@@ -18,6 +18,7 @@ const wchar_t kLearnedModel[] = L"wespeaker-learned";
 const wchar_t kTrainedModel[] = L"wespeaker-trained";
 const wchar_t kHomeModel[] = L"home-trained";
 const wchar_t kLiveModel[] = L"live";
+const wchar_t kGateModel[] = L"gate";
 const wchar_t kOther[] = L"Other";
 const wchar_t kNotSpeech[] = L"Not speech";
 const wchar_t kSplit[] = L"Split";
@@ -925,9 +926,11 @@ int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max) {
     if (window > 100000) window = 100000;
     int32_t n = 0;
     Stmt st;
-    // Right: the guess is the label, or both are "not a known voice" (Other / Not speech, either way round).
+    // Right: the guess is the label, or both are "not a known voice" (Other / Not speech, either way round). The gate
+    // names no one: it is right when it says Not speech exactly when the label does.
     if (!st.prepare(db,
-            L"SELECT g.guess = c.owner OR (lower(g.guess) IN (lower(?3), lower(?4)) AND lower(c.owner) IN (lower(?3), lower(?4))) "
+            L"SELECT CASE WHEN lower(?2) = lower(?7) THEN (lower(g.guess) = lower(?4)) = (lower(c.owner) = lower(?4)) "
+            L"ELSE g.guess = c.owner OR (lower(g.guess) IN (lower(?3), lower(?4)) AND lower(c.owner) IN (lower(?3), lower(?4))) END "
             L"FROM voice_clips c JOIN voice_guesses g ON g.clip_id = c.id AND g.model = ?2 "
             L"WHERE c.identified_at IS NOT NULL AND g.guessed_at < c.identified_at AND c.owner IS NOT NULL AND c.owner <> '' "
             L"AND c.owner NOT IN (?5, ?6) ORDER BY c.heard_at DESC, c.id DESC LIMIT ?1"))
@@ -940,6 +943,7 @@ int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max) {
         st.text(4, kNotSpeech);
         st.text(5, kSplit);
         st.text(6, kUnclear);
+        st.text(7, kGateModel);
         int32_t k = 0;
         while (st.step() == SQLITE_ROW && k < window) outcomes[k++] = (uint8_t)(sqlite3_column_int(st.s, 0) != 0);
         Rating& r = out[n++];

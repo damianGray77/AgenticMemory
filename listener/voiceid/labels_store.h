@@ -26,6 +26,7 @@ extern const wchar_t kLearnedModel[];    // L"wespeaker-learned"
 extern const wchar_t kTrainedModel[];    // L"wespeaker-trained" (Listener: VoiceHead.cs)
 extern const wchar_t kHomeModel[];       // L"home-trained" (the same layer over the home-built describer's voiceprints)
 extern const wchar_t kLiveModel[];       // L"live"
+extern const wchar_t kGateModel[];       // L"gate": the speech gate, "Speech" or "Not speech" (scored on just that)
 extern const wchar_t kOther[];           // L"Other": the label with no profile of its own
 extern const wchar_t kNotSpeech[];       // L"Not speech": no voice at all (music, TV, noise). Never learned
                                          // (not even as Other) and never scored in the trust ratings.

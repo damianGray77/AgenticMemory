@@ -11,7 +11,8 @@ namespace Listener;
 /// <summary>
 /// Turns speech into text as it's heard. Audio goes in as it arrives (16 kHz mono, from the microphone or, for testing,
 /// a file), and text comes out a stretch at a time, each time a few seconds of speech has ended in a pause. Silero VAD
-/// finds the speech, so silence never reaches Whisper. The speech is kept in memory, never on disk, so that once
+/// finds the speech, so silence never reaches Whisper, and an optional speech gate behind it turns away what the VAD
+/// let through that is not speech after all (music, the TV, a game). The speech is kept in memory, never on disk, so that once
 /// recording stops it can be gone over again with a better model (<see cref="CleanUpAsync"/>).
 /// </summary>
 public sealed class Transcriber
@@ -73,15 +74,27 @@ public sealed class Transcriber
     /// output. Null or empty = plain greedy decoding. Whisper ignores these; it has the prompt.
     /// </param>
     /// <param name="hotwordScore">The bonus for each word piece of a hotword a decoding path follows.</param>
+    /// <param name="notSpeech">
+    /// The speech gate, behind the VAD: true when a clip the VAD let through is not speech after all (music, the TV, a
+    /// game, the room). The speech model never reads such a clip; it goes to onNotSpeech instead of onText. Asked again as
+    /// the stretch grows, so it should be cheap. Null = off: everything the VAD finds is transcribed.
+    /// </param>
+    /// <param name="onNotSpeech">Each clip the gate turned away, in order with onText's. Called on a background thread.</param>
+    /// <param name="vadThreshold">
+    /// Silero's speech probability at or above which a moment is speech (its own default is 0.5). Lower hears quiet and
+    /// far-off speech that would be missed; with the gate behind it, the noise that also lets in is turned away there.
+    /// </param>
     public Transcriber(string modelPath, string vadModelPath, string prompt, Action<string, float[]> onText, Action<string>? log,
         double stretchSeconds, double pauseSeconds, bool liftQuietSpeech, bool keepSpeech = true, double flushSeconds = 0,
         Func<float[], IReadOnlyList<(int Start, int End)>, int[]>? splitTurns = null, SpeechCleaner? cleaner = null,
-        IReadOnlyList<string>? hotwords = null, float hotwordScore = 1f, CancellationToken ct = default)
+        IReadOnlyList<string>? hotwords = null, float hotwordScore = 1f, CancellationToken ct = default,
+        Func<float[], bool>? notSpeech = null, Action<float[]>? onNotSpeech = null, float vadThreshold = 0.5f)
     {
         foreach (var path in new[] { modelPath, vadModelPath })
             if (!File.Exists(path) && !Directory.Exists(path)) throw new FileNotFoundException($"The speech model \"{path}\" isn't there.", path);
         var hot = hotwords?.Select(w => w.Trim()).Where(w => w.Length > 0).ToArray() ?? [];
-        _work = Task.Run(() => RunAsync(modelPath, vadModelPath, prompt.Trim(), onText, log, stretchSeconds, pauseSeconds, liftQuietSpeech, keepSpeech, flushSeconds, splitTurns, cleaner, hot, hotwordScore, ct), ct);
+        _work = Task.Run(() => RunAsync(modelPath, vadModelPath, prompt.Trim(), onText, log, stretchSeconds, pauseSeconds, liftQuietSpeech, keepSpeech, flushSeconds, splitTurns, cleaner, hot, hotwordScore,
+            notSpeech, onNotSpeech, vadThreshold, ct), ct);
     }
 
     /// <summary>
@@ -131,7 +144,7 @@ public sealed class Transcriber
     async Task<float[]> RunAsync(string modelPath, string vadModelPath, string prompt, Action<string, float[]> onText, Action<string>? log,
         double stretchSeconds, double pauseSeconds, bool liftQuietSpeech, bool keepSpeech, double flushSeconds,
         Func<float[], IReadOnlyList<(int Start, int End)>, int[]>? splitTurns, SpeechCleaner? cleaner, string[] hotwords,
-        float hotwordScore, CancellationToken ct)
+        float hotwordScore, Func<float[], bool>? notSpeech, Action<float[]>? onNotSpeech, float vadThreshold, CancellationToken ct)
     {
         var clock = Stopwatch.StartNew();
         // Two speech engines behind one recognize() seam. A DIRECTORY is a sherpa-onnx NeMo
@@ -163,7 +176,7 @@ public sealed class Transcriber
                 return stream.Result.Text;
             }, ct);
         using var vadFactory = WhisperVadFactory.FromPath(vadModelPath);
-        using var vad = vadFactory.CreateBuilder().WithMaxSpeechDuration(LongestSpeech).Build();
+        using var vad = vadFactory.CreateBuilder().WithMaxSpeechDuration(LongestSpeech).WithThreshold(vadThreshold).Build();
         log?.Invoke(whisper != null
             ? $"Loaded {Path.GetFileName(modelPath)} on {RuntimeOptions.LoadedLibrary} in {clock.Elapsed.TotalSeconds:0.0}s"
             : $"Loaded {Path.GetFileName(modelPath)} (NeMo transducer, no hallucination by construction" +
@@ -241,6 +254,23 @@ public sealed class Transcriber
         // starts once the previous finished, and the emit path awaits any in-flight pass.
         Task<string>? eager = null;
         float[]? eagerAudio = null;
+        // The gate's last answer, for the stretch as long as it was then: the stretch only grows until it is
+        // transcribed, so the same length is the same audio, and the eager check is not paid for twice.
+        var gatedLength = -1;
+        var gatedNoise = false;
+        bool IsNoise(float[] audio)
+        {
+            if (audio.Length == gatedLength) return gatedNoise;
+            gatedNoise = AskGate(audio);
+            gatedLength = audio.Length;
+            return gatedNoise;
+        }
+        bool AskGate(float[] audio)
+        {
+            if (notSpeech == null) return false;
+            try { return notSpeech(audio); }
+            catch (Exception ex) { log?.Invoke($"Speech gate failed: {ex.Message}"); return false; }
+        }
 
         await foreach (var block in _audio.Reader.ReadAllAsync(ct))
         {
@@ -260,7 +290,8 @@ public sealed class Transcriber
             if (!speechGoing && stretch.Count > 0 && (eager == null || eager.IsCompleted) && eagerAudio?.Length != stretch.Count)
             {
                 eagerAudio = stretch.ToArray();
-                eager = recognize(eagerAudio);
+                // Noise is not read ahead: the gate turns it away when the stretch ends, unless it grows into speech.
+                eager = IsNoise(eagerAudio) ? null : recognize(eagerAudio);
             }
             // The idle flush waits while speech is going on again: a speaker who stops to collect their
             // thoughts and carries on is still mid-utterance, and flushing then cut one sentence into two
@@ -315,17 +346,29 @@ public sealed class Transcriber
         async Task TranscribeAsync()
         {
             var started = clock.Elapsed;
-            var audio = stretch.ToArray();
+            // The eager copy when it is the whole stretch: the same samples, and the gate's print of it is reused.
+            var audio = eagerAudio?.Length == stretch.Count ? eagerAudio : stretch.ToArray();
             var turns = pieces.ToArray();
             pieces.Clear();
             // An always-on listener (keepSpeech false) never cleans up afterward, so keeping
             // every stretch would grow without bound; a bounded recording keeps them for CleanUpAsync.
             if (keepSpeech) stretches.Add(audio);
             stretch.Clear();
+            var noise = IsNoise(audio);
+            gatedLength = -1;   // the next stretch starts afresh
             // Diarization-lite: a voice change inside the stretch means two turns got glued together
             // (the reply came quicker than the pause threshold). Cut at the changes and transcribe
             // each voice's run separately, so each percept carries one voice and one name.
             var cuts = Array.Empty<int>();
+            if (noise)
+            {
+                // The gate turned the whole stretch away: nothing to read, nothing to split.
+                if (eager != null) try { await eager; } catch { /* superseded */ }
+                eager = null;
+                eagerAudio = null;
+                onNotSpeech?.Invoke(audio);
+                return;
+            }
             if (splitTurns != null && turns.Length > 1)
                 try { cuts = splitTurns(audio, turns); }
                 catch (Exception ex) { log?.Invoke($"Turn split failed: {ex.Message}"); }
@@ -342,6 +385,8 @@ public sealed class Transcriber
                 for (var i = 0; i + 1 < bounds.Count; i++)
                 {
                     var part = audio[bounds[i]..bounds[i + 1]];
+                    // Each voice's run is asked on its own: a sentence and the game audio after it can share a stretch.
+                    if (AskGate(part)) { onNotSpeech?.Invoke(part); continue; }
                     var partText = await recognize(part);
                     if (partText.Trim() is { Length: > 0 } said) { onText(said, part); spoke++; }
                 }

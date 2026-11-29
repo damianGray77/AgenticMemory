@@ -95,6 +95,20 @@ and voice enrollment (step 4) are always manual.
   fingerprints' call stands for that gate: the tag says `other`, but your speech is still answered
   if the fingerprints say it is you (at 0.70 the trained candidate names you on about a third of
   your clips, and is almost never wrong when it does).
+- `VadThreshold` (0.5, Silero's own default) and `SpeechGate*`: what reaches the speech model.
+  Silero VAD finds the speech and cuts the stream at its pauses. It lets through a lot that is not
+  speech: on one machine, two thirds of the clips labelled after two days were `Not speech` (the TV,
+  a game, music, the room). The speech gate stands behind it. It is a two-class layer
+  (`Speech`, `Not speech`) over the home-built describer's prints, trained on every labelled clip
+  but `Unclear`, short clips included, and retrained a minute after the labels change. A clip it
+  gives `SpeechGateBar` (0.90) or more of being not speech is never transcribed and makes no
+  percept. It is kept for the labelling window with no text, so labelling it corrects the gate. On
+  those labels (trained on the earlier 60%, tested on the later 40%), 0.90 turned away 76% of the
+  noise and 1.8% of the speech (7 of 385 clips, none addressed to Claude); 0.95 turned away 62% and
+  0.8%. The gate never acts during a conversation, or before it has been trained (it needs the
+  home-built describer). With it on, a lower `VadThreshold` (0.35 on that machine) hears quieter,
+  farther speech, and the gate turns away the extra noise that lets in. The sound tagger hears
+  the whole room either way.
 - The self-hearing protections (it leaves the mic open while speaking, for barge-in) are not
   settings: while its TTS plays plus a 4 s echo tail (counted from when the speech was heard, not
   from when its transcription finished), anything scoring close to its own voiceprint is tagged
@@ -158,9 +172,12 @@ anyone labels it, a guess from each candidate in `voice_guesses`:
 - `home-trained` -- the same softmax layer over the home-built describer's voiceprint (below), kept
   in `voice_prints` per model, so it is trained and rated on its own;
 - `live` -- what `percepts.speaker` actually got: the enrolled match, or a trained candidate's
-  once it is trusted (`SpeakerDecider`), after the self/echo/stick rules.
+  once it is trusted (`SpeakerDecider`), after the self/echo/stick rules;
+- `gate` -- the speech gate (`SpeechGate*`, above): `Speech` or `Not speech`, rated on just that.
+  The clips it turned away are in the list too, with no text and no other guess but `home-trained` (on a second or more).
 
-Clips under 1 s are kept but get no voiceprint and no guess. Each candidate's trust rating is the
+Clips under 1 s are kept with a home-built print for the gate, but get no WeSpeaker voiceprint and
+no voice guess. Each candidate's trust rating is the
 share right over the newest 200 labelled clips it guessed before they were labelled (every guess is
 made before its label, so each is an honest test), with a 95% lower bound. `Other` and `Not
 speech` count as one answer, "not a known voice"; `Split` and `Unclear` clips are not counted. A

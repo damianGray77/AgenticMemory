@@ -255,7 +255,7 @@ async Task<string> TranscribeOnce(float[] recording, SpeechCleaner? cleaner, str
     var transcriber = new Transcriber(Path.Combine(Root, "models", config.Model), Path.Combine(Root, "models", Transcriber.VadModel),
         config.Prompt, (text, _) => { lock (parts) parts.Add(text.Trim()); }, null,
         config.StretchSeconds, config.PauseMilliseconds / 1000.0, liftQuietSpeech: true, keepSpeech: false, cleaner: cleaner,
-        hotwords: hotwords, hotwordScore: config.HotwordScore);
+        hotwords: hotwords, hotwordScore: config.HotwordScore, vadThreshold: config.VadThreshold);
     await transcriber.Ready;
     for (var at = 0; at < recording.Length; at += Transcriber.SampleRate / 100)
         transcriber.Add(recording[at..Math.Min(at + Transcriber.SampleRate / 100, recording.Length)]);
@@ -596,6 +596,25 @@ void Misfire(string reason)
     LabelEvent(hit.EventId, hit.Features, 0, "correction", 2.0, overwrite: true);
     lastAnswered = null;
     Log($"Addressee learned a hard negative ({reason}).");
+}
+
+// The speech gate (SpeechGateEnabled), asked by the transcriber before the speech model reads a clip the VAD let
+// through. Never during a conversation: a one-word reply the gate misjudged would go unanswered, and there is little
+// noise to save then. Unsure (no gate trained yet, a clip too short to print): transcribed, as before the gate.
+bool NotSpeech(float[] speech)
+{
+    if (clipStore == null || responder?.Engaged == true) return false;
+    return clipStore.Gate(speech, config.SpeechGateBar) is { Skip: true };
+}
+
+// A clip the gate turned away: no percept (nothing was said), but the room is not quiet, as a "not speech" percept
+// used to say, and the clip is kept for labelling so a wrong call can be corrected.
+void NotHeard(float[] speech)
+{
+    lastHeardAt = DateTime.Now;
+    var p = clipStore?.Gate(speech, config.SpeechGateBar)?.NotSpeech;
+    Log($"Not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s{(p is { } x ? $", gate {x:0.00}" : "")}): not transcribed.");
+    clipStore?.SaveNotSpeech(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), speech);
 }
 
 void Heard(string text, float[] speech)
@@ -1092,7 +1111,8 @@ void Seed()
 
 var muted = File.Exists(mutePath);
 var configWrote = File.Exists(configPath) ? File.GetLastWriteTimeUtc(configPath) : DateTime.MinValue;
-Log($"Listener starting. Model {config.Model}, stretch {config.StretchSeconds}s, pause {config.PauseMilliseconds}ms, mute {(muted ? "ON" : "off")}.");
+Log($"Listener starting. Model {config.Model}, stretch {config.StretchSeconds}s, pause {config.PauseMilliseconds}ms, VAD {config.VadThreshold:0.00}, " +
+    $"speech gate {(config.SpeechGateEnabled ? $"at {config.SpeechGateBar:0.00}" : "off")}, mute {(muted ? "ON" : "off")}.");
 Prune();
 var lastPrune = DateTime.Now;
 
@@ -1210,7 +1230,8 @@ if (args.Length >= 2 && args[0].Equals("replay", StringComparison.OrdinalIgnoreC
         config.Prompt, Heard, Log,
         config.StretchSeconds, config.PauseMilliseconds / 1000.0,
         liftQuietSpeech: true, keepSpeech: false, config.FlushSeconds, SplitTurns, cleaner,
-        config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore);
+        config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore,
+        notSpeech: config.SpeechGateEnabled ? NotSpeech : null, onNotSpeech: NotHeard, vadThreshold: config.VadThreshold);
     await replay.Ready;
     var block = Transcriber.SampleRate / 10;
     foreach (var file in args.Skip(1))
@@ -1242,7 +1263,8 @@ while (true)
             config.Prompt, Heard, Log,
             config.StretchSeconds, config.PauseMilliseconds / 1000.0,
             liftQuietSpeech: true, keepSpeech: false, config.FlushSeconds, SplitTurns, cleaner,
-            config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore, cancel.Token);
+            config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore, cancel.Token,
+            notSpeech: config.SpeechGateEnabled ? NotSpeech : null, onNotSpeech: NotHeard, vadThreshold: config.VadThreshold);
         await transcriber.Ready;
 
         using var microphone = await Microphone.StartAsync(config.Microphone, samples =>
@@ -1328,6 +1350,17 @@ sealed class Config
     public double FlushSeconds { get; set; } = 20;
     /// <summary>How long speech must pause before a stretch may end there.</summary>
     public int PauseMilliseconds { get; set; } = 800;
+    /// <summary>Silero's speech probability at or above which the VAD calls a moment speech (its own default, 0.5).
+    /// Lower hears quieter, farther speech; with the speech gate on, the extra noise that lets in is turned away there.</summary>
+    public float VadThreshold { get; set; } = 0.5f;
+    /// <summary>The speech gate behind the VAD: a two-class layer over the home-built describer's prints, trained on the
+    /// labelled clips, that keeps what is not speech (music, TV, a game, the room) from being transcribed at all. Such a
+    /// clip makes no percept; it is kept for labelling with no text. Needs the home-built describer (HomeDescriber).</summary>
+    public bool SpeechGateEnabled { get; set; } = true;
+    /// <summary>The gate's probability of not speech at or above which a clip is not transcribed. Measured on the labels of
+    /// 2026-11-28 (trained on the earlier 60%, tested on the later 40%): at 0.90 it turned away 76% of the noise and 1.8%
+    /// of the speech (7 of 385 clips, none addressed to Claude); at 0.95, 62% and 0.8%.</summary>
+    public float SpeechGateBar { get; set; } = 0.90f;
     /// <summary>Fallback if percept_retention_days isn't in consolidation_config.</summary>
     public int RetentionDays { get; set; } = 14;
 

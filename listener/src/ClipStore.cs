@@ -16,8 +16,12 @@ namespace Listener;
 ///   home-trained        the same layer over the home-built describer's voiceprints (describer.dll, voice_prints),
 ///                       when HomeDescriber's model is installed; clips heard before it get their print from their
 ///                       audio in the background, and open ones a guess then;
-///   live                the tag actually stored in percepts.speaker.
-/// Clips under one second are stored with no voiceprint and no describer guesses. A trained candidate also names the
+///   live                the tag actually stored in percepts.speaker;
+///   gate                the speech gate: "Speech" or "Not speech", a two-class layer over the home-built prints
+///                       trained on every identified clip but Unclear (Split is speech), short clips included.
+/// The gate stands behind the VAD (Gate): a clip it calls not speech is never transcribed, and is kept here with no
+/// percept and no text (SaveNotSpeech), so its label can still correct the gate. Clips under one second get a home-built
+/// print for the gate but no WeSpeaker voiceprint and no voice guesses. A trained candidate also names the
 /// voices in percepts.speaker once it is trusted (SpeakerDecider; UpdateDecider weighs the candidates on the same clips).
 /// Labelling happens in VoiceLabeller.exe. Unlabelled clips and their files go at the retention age (Prune).
 /// </summary>
@@ -28,7 +32,11 @@ public sealed class ClipStore
     public const string TrainedModel = "wespeaker-trained";
     public const string HomeModel = "home-trained";
     public const string LiveModel = "live";
+    public const string GateModel = "gate";
     const string Describer = "wespeaker-resnet34";
+    // The gate's two classes, and the shortest clip it prints (the describer needs 16 frames; the VAD's shortest is 0.29 s).
+    const string Speech = "Speech", NotSpeech = "Not speech";
+    const int ShortestGatePrint = Transcriber.SampleRate / 5;
     // How often the daemon looks for new labels to retrain the trained candidates on.
     static readonly TimeSpan HeadCheck = TimeSpan.FromMinutes(1);
 
@@ -42,6 +50,12 @@ public sealed class ClipStore
     IntPtr _home;
     string? _homeTag;
     int _homeDim;
+
+    // The speech gate over the same prints, and the last clip it printed: the transcriber asks the gate first, then
+    // hands the same array on for voice ID and saving, which reuse the print instead of making it again.
+    readonly VoiceHead _gateHead = new();
+    string? _gateLabels;
+    volatile Tuple<float[], float[]?>? _lastPrint;
 
     // Who names the voices in percepts.speaker (listener.json SpeakerDecider). "auto" starts with the enrolled
     // fingerprints and weighs whoever names the voices against each other candidate on the newest DeciderWindow
@@ -152,13 +166,38 @@ public sealed class ClipStore
     /// <summary>The home-built describer's unit voiceprint of a clip (samples in [-1, 1]), or null when it is off or the
     /// clip is under a second. The samples are rounded to 16 bits as WriteWav stores them, so a live print and one made
     /// later from the clip's file are the same.</summary>
-    public float[]? HomePrint(float[] speech) => HomePrint(ToPcm(speech));
+    public float[]? HomePrint(float[] speech) => speech.Length < Transcriber.SampleRate ? null : AnyPrint(speech);
 
-    float[]? HomePrint(short[] pcm)
+    float[]? HomePrint(short[] pcm) => pcm.Length < Transcriber.SampleRate ? null : AnyPrint(pcm);
+
+    /// <summary>The home-built print of a clip of any length the gate takes (null when off or too short), from the
+    /// last clip printed when it is the same array.</summary>
+    float[]? AnyPrint(float[] speech)
     {
-        if (_homeTag == null || pcm.Length < Transcriber.SampleRate) return null;
+        if (_lastPrint is { } last && ReferenceEquals(last.Item1, speech)) return last.Item2;
+        var print = AnyPrint(ToPcm(speech));
+        _lastPrint = Tuple.Create(speech, print);
+        return print;
+    }
+
+    float[]? AnyPrint(short[] pcm)
+    {
+        if (_homeTag == null || pcm.Length < ShortestGatePrint) return null;
         var print = new float[_homeDim];
         return HomeDescriber.des_embed(_home, pcm, pcm.Length, print) == 1 ? print : null;
+    }
+
+    /// <summary>
+    /// The speech gate's call on a clip the VAD let through: its probability that the clip is not speech, and whether
+    /// that reaches the bar (then the clip is not transcribed). Null when the gate cannot say: the home-built describer
+    /// is off, the gate has not been trained yet, or the clip is too short to print; the clip is transcribed then.
+    /// </summary>
+    public (bool Skip, float NotSpeech)? Gate(float[] speech, float bar)
+    {
+        if (_homeTag == null || _gateHead.Classes.Count < 2 || AnyPrint(speech) is not { } print) return null;
+        if (_gateHead.Guess(print) is not { } g) return null;
+        var p = g.Name.Equals(NotSpeech, StringComparison.OrdinalIgnoreCase) ? g.Score : 1 - g.Score;
+        return (p >= bar, p);
     }
 
     /// <summary>
@@ -167,6 +206,15 @@ public sealed class ClipStore
     /// (null when none was made); live: the stored percepts.speaker. Never throws: a failure is logged and the percept stands.
     /// </summary>
     public void Save(long perceptId, string heardAt, string text, float[] speech, float[]? print, float[]? homePrint,
+        (string Name, float Score)? enrolled, (string Name, float Score)? live) =>
+        Save((long?)perceptId, heardAt, text, speech, print, homePrint, enrolled, live);
+
+    /// <summary>Keeps a clip the speech gate turned away: no percept, no text (it was never transcribed), only the
+    /// home-built print, the home-trained guess and the gate's, so labelling it can still correct the gate.</summary>
+    public void SaveNotSpeech(string heardAt, float[] speech) =>
+        Save(null, heardAt, "", speech, null, HomePrint(speech), null, null);
+
+    void Save(long? perceptId, string heardAt, string text, float[] speech, float[]? print, float[]? homePrint,
         (string Name, float Score)? enrolled, (string Name, float Score)? live)
     {
         string? path = null;
@@ -174,11 +222,16 @@ public sealed class ClipStore
         {
             var day = Path.Combine(_folder, heardAt[..10]);
             Directory.CreateDirectory(day);
-            path = Path.Combine(day, $"{perceptId}.wav");
+            // A clip with no percept is named by when it was kept (n for not speech), unique to the millisecond.
+            var name = perceptId?.ToString() ?? $"n{DateTime.Now:HHmmssfff}-{Random.Shared.Next(1000):000}";
+            path = Path.Combine(day, $"{name}.wav");
             WriteWav(path, speech);
             (string Name, float Score)? learned = print != null && _learned ? Decide(print) : null;
             var trained = print != null ? _head.Guess(print) : null;
             var home = homePrint != null ? _homeHead.Guess(homePrint) : null;
+            // Under a second, homePrint is null (no voice guess), but the gate still has a print for the clip.
+            var stored = homePrint ?? AnyPrint(speech);
+            var gate = stored != null ? _gateHead.Guess(stored) : null;
             var isScore = Random.Shared.NextDouble() < _scoreShare;
             lock (_gate)
             {
@@ -188,7 +241,7 @@ public sealed class ClipStore
                 cmd.CommandText = "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, voiceprint, describer, " +
                                   "is_score_clip, created_at) VALUES (@pid, @at, @dur, @path, @text, @print, @desc, @score, @at); " +
                                   "SELECT last_insert_rowid();";
-                cmd.Parameters.AddWithValue("@pid", perceptId);
+                cmd.Parameters.AddWithValue("@pid", (object?)perceptId ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@at", heardAt);
                 cmd.Parameters.AddWithValue("@dur", speech.Length / (double)Transcriber.SampleRate);
                 cmd.Parameters.AddWithValue("@path", path);
@@ -197,19 +250,19 @@ public sealed class ClipStore
                 cmd.Parameters.AddWithValue("@desc", print != null ? Describer : DBNull.Value);
                 cmd.Parameters.AddWithValue("@score", isScore ? 1 : 0);
                 var clipId = (long)(cmd.ExecuteScalar() ?? 0L);
-                if (homePrint != null && _homeTag != null)
+                if (stored != null && _homeTag != null)
                 {
                     cmd.Parameters.Clear();
                     cmd.CommandText = "INSERT INTO voice_prints (clip_id, describer, voiceprint, made_at) VALUES (@clip, @desc, @print, @at)";
                     cmd.Parameters.AddWithValue("@clip", clipId);
                     cmd.Parameters.AddWithValue("@desc", _homeTag);
-                    cmd.Parameters.AddWithValue("@print", ToBlob(homePrint));
+                    cmd.Parameters.AddWithValue("@print", ToBlob(stored));
                     cmd.Parameters.AddWithValue("@at", heardAt);
                     cmd.ExecuteNonQuery();
                 }
                 cmd.Parameters.Clear();
                 cmd.CommandText = "INSERT INTO voice_guesses (clip_id, model, guess, score, guessed_at) VALUES (@clip, @model, @guess, @score, @at)";
-                foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned), (TrainedModel, trained), (HomeModel, home), (LiveModel, live) })
+                foreach (var (model, guess) in new[] { (EnrolledModel, enrolled), (LearnedModel, learned), (TrainedModel, trained), (HomeModel, home), (LiveModel, live), (GateModel, gate) })
                 {
                     if (guess is not { } g) continue;
                     cmd.Parameters.Clear();
@@ -225,7 +278,7 @@ public sealed class ClipStore
         }
         catch (Exception ex)
         {
-            _log($"Clip store: clip for percept {perceptId} not kept: {ex.Message}");
+            _log($"Clip store: {(perceptId is { } pid ? $"clip for percept {pid}" : "a clip the gate turned away")} not kept: {ex.Message}");
             if (path != null) try { File.Delete(path); } catch { /* best effort */ }
         }
     }
@@ -320,14 +373,16 @@ public sealed class ClipStore
             catch (Exception ex) { _log($"Clip store: trained candidate not retrained: {ex.Message}"); }
             try { if (_homeTag != null) RefreshHomeHead(backfill: true); }
             catch (Exception ex) { _log($"Clip store: home-trained candidate not retrained: {ex.Message}"); }
+            try { if (_homeTag != null) RefreshGate(backfill: true); }
+            catch (Exception ex) { _log($"Clip store: speech gate not retrained: {ex.Message}"); }
             try { UpdateDecider(); }
             catch (Exception ex) { _log($"Clip store: speaker decider not weighed: {ex.Message}"); }
             try { await Task.Delay(HeadCheck, ct); } catch (OperationCanceledException) { return; }
         }
     }, ct);
 
-    /// <summary>Home-built prints for clips of a second or more that have audio and none from the installed model,
-    /// newest first, for up to the given time (one clip takes a fraction of a second). Returns how many it made.</summary>
+    /// <summary>Home-built prints for clips that have audio and none from the installed model (short ones too, for the
+    /// gate), newest first, for up to the given time (one clip takes a fraction of a second). Returns how many it made.</summary>
     public int BackfillHomePrints(TimeSpan budget, CancellationToken ct = default)
     {
         if (_homeTag == null) return 0;
@@ -335,7 +390,7 @@ public sealed class ClipStore
         lock (_gate)
         {
             using var cmd = _db.CreateCommand();
-            cmd.CommandText = "SELECT c.id, c.wav_path FROM voice_clips c WHERE c.wav_path IS NOT NULL AND c.duration_s >= 1 " +
+            cmd.CommandText = "SELECT c.id, c.wav_path FROM voice_clips c WHERE c.wav_path IS NOT NULL AND c.duration_s >= 0.2 " +
                               "AND NOT EXISTS (SELECT 1 FROM voice_prints p WHERE p.clip_id = c.id AND p.describer = @desc) " +
                               "ORDER BY c.heard_at DESC, c.id DESC";
             cmd.Parameters.AddWithValue("@desc", _homeTag);
@@ -349,7 +404,7 @@ public sealed class ClipStore
         foreach (var (id, path) in todo)
         {
             if (clock.Elapsed > budget || ct.IsCancellationRequested) break;
-            try { if (HomePrint(ReadPcm(path)) is { } p) made.Add((id, p)); }
+            try { if (AnyPrint(ReadPcm(path)) is { } p) made.Add((id, p)); else unreadable++; }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) { unreadable++; }
         }
         if (made.Count > 0)
@@ -376,7 +431,7 @@ public sealed class ClipStore
         }
         var left = todo.Count - made.Count - unreadable;
         _log($"Clip store: home-built prints for {made.Count} earlier clip(s) in {clock.Elapsed.TotalSeconds:0.0}s" +
-             $"{(left > 0 ? $", {left} still to do" : "")}{(unreadable > 0 ? $", {unreadable} without readable audio" : "")}.");
+             $"{(left > 0 ? $", {left} still to do" : "")}{(unreadable > 0 ? $", {unreadable} without audio it could print" : "")}.");
         return made.Count;
     }
 
@@ -505,14 +560,23 @@ public sealed class ClipStore
     /// <summary>RefreshHead for the home-trained candidate, over the installed home-built model's voice_prints.</summary>
     public bool RefreshHomeHead(bool backfill) =>
         _homeTag != null && Retrain(_homeHead, ref _homeLabels, HomeModel,
-            "voice_clips c JOIN voice_prints p ON p.clip_id = c.id AND p.describer = @desc", "p.voiceprint", _homeTag, backfill,
+            // Voices are told apart on a second or more: the shorter prints are the gate's.
+            "voice_clips c JOIN voice_prints p ON p.clip_id = c.id AND p.describer = @desc AND c.duration_s >= 1", "p.voiceprint", _homeTag, backfill,
             "home-trained candidate");
 
-    bool Retrain(VoiceHead head, ref string? signature, string model, string from, string printCol, string? desc, bool backfill, string what)
+    /// <summary>RefreshHead for the speech gate: every identified clip with a home-built print, short ones included, as
+    /// Speech or Not speech. A cut clip is speech (two voices in it); only Unclear teaches nothing.</summary>
+    public bool RefreshGate(bool backfill) =>
+        _homeTag != null && Retrain(_gateHead, ref _gateLabels, GateModel,
+            "voice_clips c JOIN voice_prints p ON p.clip_id = c.id AND p.describer = @desc", "p.voiceprint", _homeTag, backfill,
+            "speech gate", $"CASE WHEN c.owner = '{NotSpeech}' THEN '{NotSpeech}' ELSE '{Speech}' END", "'Unclear'");
+
+    bool Retrain(VoiceHead head, ref string? signature, string model, string from, string printCol, string? desc, bool backfill, string what,
+        string ownerAs = "c.owner", string teachNothing = "'Split', 'Unclear'")
     {
         // owner is NOCASE: a cut clip, and speech nobody could place, teach nothing.
         var labelled = $"FROM {from} WHERE c.identified_at IS NOT NULL AND {printCol} IS NOT NULL AND c.owner IS NOT NULL " +
-                       "AND c.owner NOT IN ('Split', 'Unclear')";
+                       $"AND c.owner NOT IN ({teachNothing})";
         var rows = new List<(string Owner, float[] Print)>();
         lock (_gate)
         {
@@ -523,7 +587,7 @@ public sealed class ClipStore
             var labels = (string)cmd.ExecuteScalar()!;
             if (labels == signature) return false;
             signature = labels;
-            cmd.CommandText = $"SELECT c.owner, {printCol} " + labelled;
+            cmd.CommandText = $"SELECT {ownerAs}, {printCol} " + labelled;
             using var r = cmd.ExecuteReader();
             while (r.Read()) rows.Add((r.GetString(0), FromBlob((byte[])r[1])));
         }
