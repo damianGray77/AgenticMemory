@@ -44,12 +44,15 @@ and voice enrollment (step 4) are always manual.
    | `kokoro\` (384 MB) | Text-to-speech (Kokoro v1.0, 54 voices) | [sherpa-onnx TTS models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) (kokoro-en-v1.0) |
    | `minilm\` (87 MB) | Sentence embeddings (salience novelty + addressee) | all-MiniLM-L6-v2 ONNX export + `vocab.txt` |
    | `yamnet\` (16 MB) | Non-speech sound labels | YAMNet ONNX export + `yamnet_class_map.csv` |
+   | `describer.model` (17 MB) | The home-built describer: the `home-trained` candidate and the speech gate (both off without it) | Trained on your own machine with `describer.exe` (below), or copied from one that has it; not downloadable |
+   | `gtcrn\` (0.5 MB) | Optional speech-only denoiser (`DenoiseSpeech`) | sherpa-onnx `speech-enhancement-models` release (`gtcrn_simple.onnx`) |
 
 3. Build and install:
 
    ```powershell
    dotnet publish C:\Tools\listener\src -c Release -o C:\Tools\listener\bin
    powershell -File C:\Tools\listener\voiceid\build.ps1 -OutDir C:\Tools\listener\bin -Test   # optional, needs MSVC
+   powershell -File C:\Tools\listener\describer\build.ps1 -OutDir C:\Tools\listener\bin -DllOnly   # optional, needs MSVC
    ```
 
 4. Enroll voices (read the sentences it prompts; ~30 s each). One fingerprint per microphone --
@@ -61,16 +64,14 @@ and voice enrollment (step 4) are always manual.
    C:\Tools\listener\bin\Listener.exe enroll-tts claude               # its own TTS voice, digitally
    ```
 
-5. Run it as a scheduled task at logon:
+5. Run it as a scheduled task at logon: `install.ps1 -RegisterListenerTask` registers it (through
+   `conhost.exe --headless`, so no console window opens; with no time limit, since a plain
+   `schtasks /create` task is stopped after 72 hours; on battery too; restarted a minute after a
+   crash) and starts it. Logs land in `C:\Tools\listener\logs\listener_YYYYMM.log`.
 
-   ```powershell
-   schtasks /create /tn ClaudeListener /tr C:\Tools\listener\bin\Listener.exe /sc onlogon /rl limited
-   schtasks /run /tn ClaudeListener
-   ```
-
-   Logs land in `C:\Tools\listener\logs\listener_YYYYMM.log`. Redeploys must stop the daemon first
-   (`schtasks /end /tn ClaudeListener` + `Stop-Process -Name Listener`), or publish fails with the
-   executable locked.
+   Redeploys must stop the daemon first, or publish fails with the executable locked. Run
+   `schtasks /end /tn ClaudeListener` and then `Stop-Process -Name Listener`. The `/end` alone
+   only stops the `conhost` wrapper, and `Listener.exe` keeps running. `install.ps1` does both.
 
 ## Settings worth knowing
 
@@ -274,8 +275,9 @@ In the listener:
   (default `describer.model`); with no model there, the candidate is simply off.
 - It runs on the NPU when the machine has one that takes it (`HomeDescriberOnNpu`, on by
   default; the log's "home-built describer" line says where it runs), else on one CPU core.
-- Each clip of a second or more gets a home-built print beside the WeSpeaker one, in
-  `voice_prints` (clip, model tag, print). The tag is `home-` and the start of the model file's
+- Each clip gets a home-built print beside the WeSpeaker one, in `voice_prints` (clip, model tag,
+  print). Clips under a second get one too, down to 0.2 s, but only the speech gate uses those.
+  Voices are told apart on a second or more. The tag is `home-` and the start of the model file's
   SHA-256, so a retrained model never mixes with an old one's prints. NPU and CPU prints agree to
   a cosine of 0.99999, so they share the tag.
 - In the background the daemon gives earlier clips their prints from their WAVs (newest first, up

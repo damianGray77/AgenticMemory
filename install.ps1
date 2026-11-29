@@ -309,7 +309,18 @@ if (-not $SkipFiles -and -not $SkipListener) {
             } else { Write-Item 'built' 'bin\describer.dll' }
         }
         if ($RegisterListenerTask) {
-            schtasks /create /tn $ListenerTaskName /tr (Join-Path $ListenerRoot 'bin\Listener.exe') /sc onlogon /rl limited /f | Out-Null
+            # conhost --headless: no console window at logon. No time limit (schtasks' default stops a
+            # task after 72 hours), on battery too, one copy only, and back up a minute after a crash.
+            $action = New-ScheduledTaskAction -Execute 'conhost.exe' `
+                -Argument "--headless $(Join-Path $ListenerRoot 'bin\Listener.exe')" -WorkingDirectory $ListenerRoot
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+            $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
+                -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+            $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+            Register-ScheduledTask -TaskName $ListenerTaskName -Action $action -Trigger $trigger -Settings $taskSettings -Principal $principal `
+                -Description "Claude voice listener (AgenticMemory): transcribes the room into claude_memory percepts. A MUTE file in $ListenerRoot silences capture." `
+                -Force | Out-Null
             schtasks /run /tn $ListenerTaskName | Out-Null
             Write-Item 'task' "$ListenerTaskName (at logon; started)"
         } elseif ($wasRunning) {
