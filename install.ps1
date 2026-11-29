@@ -376,6 +376,17 @@ if (-not $SkipDatabase) {
             Invoke-MemdbCapture -Memdb $memdb -Arguments $memdbArgs | Out-Null
             Write-Item 'applied' $step
         }
+        # CREATE TABLE IF NOT EXISTS leaves a table that is already there as it was, so a column added to the schema
+        # later is added here to a database that lacks it.
+        foreach ($c in $manifest.AddedColumns) {
+            $has = (Invoke-MemdbCapture -Memdb $memdb -Arguments @('--db', $DbPath, '-N', '-e',
+                "SELECT count(*) FROM pragma_table_info('$($c.Table)') WHERE name = '$($c.Column)';")).Trim()
+            if ($has -eq '0') {
+                Invoke-MemdbCapture -Memdb $memdb -Arguments @('--db', $DbPath, '-e',
+                    "ALTER TABLE $($c.Table) ADD COLUMN $($c.Column) $($c.Definition);") | Out-Null
+                Write-Item 'added' "$($c.Table).$($c.Column)"
+            }
+        }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }

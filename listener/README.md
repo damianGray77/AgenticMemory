@@ -76,6 +76,8 @@ downloaded models (step 2) are always manual.
 - `AddresseeMode`: start in `"shadow"` -- the wake word always works, while the learned
   am-I-being-addressed detector trains silently from real exchanges; flip to `"live"` once its
   logged shadow scores look right.
+- Every rule below that names a voice or decides whether it may be answered lives in one class,
+  `src\WhoSpoke.cs`, in the order the rules run. The daemon and `voice-check` (below) both run it.
 - Who is speaking (`percepts.speaker`) is the `home-trained` candidate's call (below), once it has
   been trained: its classes in lower case, a name, `other`, or `not speech` (heard as a sound,
   below; never answered). A guess under `SpeakerTrainedBar` (0.70) is tagged `other`. On held-out
@@ -258,6 +260,30 @@ publish and warns (the listener still runs, but names no voices) when the tools 
 time. It writes real percepts and clips to the configured `Database`, and the responder, noticer
 and worker act on them as usual, so run it from a copy of the listener folder whose
 `listener.json` points at a database copy with those switched off.
+
+### Checking a change: voice-check
+
+`Listener.exe voice-check <db> [--save <file>] [--against <file>]` replays your labelled clips
+through the speech gate, the noise-text filter and `WhoSpoke`: the same code the daemon runs. Then
+it prints how often each step was right. Some of the numbers:
+- speech the gate turned away, and noise it let through;
+- voices named right, or given someone else's name;
+- your clips named you, and other clips named you;
+- what may be answered;
+- how often the stick carried the right name.
+
+Each day is held out in turn. The candidate and the gate are trained on the other days' labels,
+and that day's clips are replayed in the order they were heard. It reads only the stored prints and
+text, never audio, and writes nothing, so it runs on a copy alongside the daemon. On one machine it
+took about 12 s for 6,300 clips.
+
+Training is deterministic, so the same database always gives the same numbers. To judge a change,
+run the installed `Listener.exe` with `--save` and the new build with `--against` on the same
+database copy. Every line shows its change, any that got worse is marked `WORSE`, and the exit
+code is 1. The speaking-window rules need to know what Claude's voice was doing when a clip was
+heard. Clips record that in `voice_clips.claude_quiet_s` and `claude_echo` from 2026-11-29 on;
+older clips are replayed as if Claude was silent, and those labelled Claude are left out of the
+score.
 
 All the defaults here (the 1-in-10 share, the 200-clip window) are provisional, to be settled by
 measurement on real voices.

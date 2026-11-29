@@ -162,6 +162,23 @@ if (args.Length >= 3 && args[0].Equals("clip-prints", StringComparison.OrdinalIg
     return;
 }
 
+// "Listener.exe voice-check <database> [--save <file>] [--against <file>]" replays the labelled clips through the
+// speech gate and the naming rules (VoiceCheck.cs) and prints how often each was right. Read only, so it runs alongside
+// the daemon. To judge a change, run the installed build with --save and the new one with --against on the same copy
+// of the database: any number that got worse is marked, and the exit code is 1.
+if (args.Length >= 2 && args[0].Equals("voice-check", StringComparison.OrdinalIgnoreCase))
+{
+    string? Option(string name) => args.SkipWhile(a => !a.Equals(name, StringComparison.OrdinalIgnoreCase)).Skip(1).FirstOrDefault();
+    var model = Path.Combine(Root, "models", config.HomeDescriber);
+    if (!File.Exists(model)) { Console.Error.WriteLine($"No home-built describer at {model}."); Environment.ExitCode = 2; return; }
+    Environment.ExitCode = VoiceCheck.Run(args[1], ClipStore.HomeTagOf(model), "{{USER_NAME_LOWER}}",
+        () => new WhoSpoke("{{USER_NAME_LOWER}}", config.SpeakerTrainedBar, config.SpeakerStickEnabled,
+            config.SpeakerStickSeconds, config.SpeakerStickCosine, config.ResponderRequireKnown),
+        config.SpeakerTrainedBar, config.SpeechGateEnabled, config.SpeechGateBar, config.HallucinationFilter,
+        Option("--save"), Option("--against"), Console.WriteLine);
+    return;
+}
+
 async Task AsrTest(int seconds)
 {
     // Five Claudes to catch, and four look-alikes that must stay themselves.
@@ -405,12 +422,10 @@ long Insert(string sql, params (string Name, object Value)[] args)
     }
 }
 
-// Voice continuity: the last named voice's print, so a fragment too far from the mic to clear the
-// candidate's bar can still be named by sounding like the voice heard moments ago. Transcriber emits
-// percepts in order on one callback path, so no lock is needed.
-float[]? lastPrint = null;
-string? lastVoice = null;
-var lastVoiceAt = DateTime.MinValue;
+// Who spoke each clip, and whether it may be answered (WhoSpoke.cs: every naming rule, in order). It keeps the last
+// voice it named, for continuity; Transcriber emits percepts in order on one callback path, so no lock is needed.
+var whoSpoke = new WhoSpoke("{{USER_NAME_LOWER}}", config.SpeakerTrainedBar, config.SpeakerStickEnabled,
+    config.SpeakerStickSeconds, config.SpeakerStickCosine, config.ResponderRequireKnown);
 
 // Recent addressee judgments awaiting a verdict from life: a wake-word retry labels them positive,
 // another voice nearby labels them negative, silence labels them weakly negative. Guarded by itself.
@@ -487,91 +502,33 @@ void NotSpeechHeard(string text, float[] speech, string? why)
     var said = text.Length > 60 ? text[..60] + "..." : text;
     Log($"Not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s{(why != null ? $", {why}" : "")}): heard as {sound}" +
         (said.Length > 0 ? $"; read as \"{said}\" for labelling." : "."));
-    clipStore?.SaveNotSpeech(id, now, text, speech);
+    clipStore?.SaveNotSpeech(id, now, text, speech, ClaudeNow(text));
 }
+
+// What the speaking-window rules need to know about Claude's own voice right now (WhoSpoke, and stored with the clip).
+ClipStore.ClaudeVoice ClaudeNow(string text) => new(
+    Volatile.Read(ref speaking) ? 0 : lastSpokeAt == DateTime.MinValue ? null : (DateTime.Now - lastSpokeAt).TotalSeconds,
+    responder?.IsEcho(text) == true);
 
 void Heard(string text, float[] speech)
 {
-    // Whisper hallucinates stock YouTube-outro phrases ("Thank you.") on noise that slips past
-    // the VAD; a whole utterance matching one of these is dropped, never a phrase inside real speech.
-    var bare = text.Trim().Trim('.', ',', '!', '?', ' ').ToLowerInvariant();
-    if (config.HallucinationFilter.Any(h => string.Equals(h, bare, StringComparison.OrdinalIgnoreCase)))
+    // Text the speech model makes of noise (stock phrases, repetition loops): heard as a sound, not named.
+    if (WhoSpoke.NoiseText(text, config.HallucinationFilter) is { } noise)
     {
-        NotSpeechHeard(text.Trim(), speech, "likely hallucination");
+        NotSpeechHeard(text.Trim(), speech, noise);
         return;
     }
-    // Greedy decoding (temperature fallback is off) can lock into a repetition loop on junk audio
-    // ("the family, the family, ..." x100). Real speech reuses words; it doesn't reuse ONLY them:
-    // many words drawn from a tiny vocabulary is the loop's signature.
-    var words = bare.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries);
-    if (words.Length >= 12 && words.Distinct().Count() <= words.Length / 4)
-    {
-        NotSpeechHeard(text.Trim(), speech, $"repetition loop, {words.Length} words, {words.Distinct().Count()} distinct");
-        return;
-    }
-    string? speaker = null;
-    var score = 0f;
-    // The home-built describer's voiceprint (null when it is off or the clip is under a second). Who is speaking is the
-    // home-trained candidate's call on it once trained: a person, "not speech", or "other" when it is unsure
-    // (SpeakerTrainedBar). Until it has been trained, nobody is named.
+    // The home-built describer's voiceprint (null when it is off or the clip is under a second), and the home-trained
+    // candidate's tag on it once trained. Who spoke is WhoSpoke's call on that and on what Claude's own voice was doing.
     float[]? print = null;
     try { print = clipStore?.HomePrint(speech); }
     catch (Exception ex) { Log($"Home-built voiceprint failed: {ex.Message}"); }
-    var trainedUnsure = false;   // its guess was under the bar: tagged "other", but it has not said this is anyone else
-    string? trainedGuess = null;   // its top guess, under the bar or not (lower case)
-    if (clipStore?.NameTag(print) is { } tag)
-    {
-        (speaker, score) = (tag.Name, tag.Score);
-        trainedUnsure = score < config.SpeakerTrainedBar;
-        trainedGuess = tag.Guess;
-    }
-    // Claude's own voice is the daemon's to know, not the voiceprint's: only the responder speaks it, so it is Claude
-    // while the TTS plays (and a breath after, for the echo tail) and never otherwise. No voiceprint could tell: the
-    // retired WeSpeaker fingerprint of Claude's voice called 158 labelled clips claude and every one was Other, and the
-    // home-trained Claude class (a handful of clips) took a documentary narrator for Claude.
-    // The echo tail counts from when this speech was HEARD, not from when its transcription finished:
-    // a 6 s utterance can finish transcribing 4+ s after its last sound, so the window has to reach
-    // back at least its own length (measured: Claude's own 6.3 s question came back as {{USER_NAME_LOWER}} 0.83).
     var heardFor = speech.Length / (double)Transcriber.SampleRate;
-    var selfTalk = Volatile.Read(ref speaking) || (DateTime.Now - lastSpokeAt).TotalSeconds < 4 + heardFor;
-    // Claude's own words coming back through the mic are Claude, whatever the voiceprint says.
-    var echo = speaker != "claude" && responder?.IsEcho(text) == true;
-    if (echo) speaker = "claude";
-    // Self-bias: in the speaking window, a voice the candidate cannot place is Claude's own through the speakers. A real
-    // barge-in survives: a person it names at its bar keeps the name, and so does an unsure clip it leaned towards
-    // {{USER_NAME}} with (the owner gate below lets that through).
-    var selfBias = false;
-    if (!echo && selfTalk && speaker == "other" && trainedGuess != "{{USER_NAME_LOWER}}") { speaker = "claude"; selfBias = true; }
-    // Outside the window, a voice it calls Claude is a recording or a narrator that sounds like it: someone else.
-    var notSelf = false;
-    if (!echo && !selfTalk && speaker == "claude") { speaker = "other"; notSelf = true; }
-    // Voice continuity: each fragment is judged in isolation, and far-field fragments straddle the bar at random (a
-    // monologue read as {{USER_NAME_LOWER}}/other/{{USER_NAME_LOWER}}). A fragment that missed the bar but SOUNDS like the voice just named
-    // inherits that name. Only ever upgrades "other" to a known name; a genuinely new voice won't match the last print.
-    var stuck = false;
-    if (config.SpeakerStickEnabled && speaker == "other" && print != null
-        && lastPrint != null && lastVoice is not (null or "other" or "not speech")
-        // Continuity follows the speaking window: while the TTS plays (or just did), chain claude onto claude, never
-        // hand an echo to a person. Once the window closes, never upgrade anything to claude, or a real "Claude, do X"
-        // gets eaten as self-speech.
-        && (selfTalk == (lastVoice == "claude"))
-        // The candidate's own top guess must be that voice too: under its bar it is unsure, not silent, and a clip it
-        // leaned towards someone else (the game, a second person) or confidently called Other must not become the last
-        // voice just by sounding near it (measured after 2026-11-28 10:16: 11 of 50 such upgrades went against the
-        // candidate's guess, 4 of them League of Legends turned into the owner).
-        && trainedGuess == lastVoice
-        && (DateTime.Now - lastVoiceAt).TotalSeconds <= config.SpeakerStickSeconds
-        && ClipStore.Cosine(print, lastPrint) >= config.SpeakerStickCosine)
-    {
-        speaker = lastVoice;
-        stuck = true;
-    }
-    if (print != null && speaker is not (null or "not speech"))
-    {
-        lastPrint = print;   // chain on the newest print, so slow drift (mic distance) is followed
-        lastVoice = speaker;
-        lastVoiceAt = DateTime.Now;
-    }
+    var claude = ClaudeNow(text);
+    var who = whoSpoke.Decide(new WhoSpoke.Clip(print, clipStore?.NameTag(print), heardFor, DateTime.Now,
+        claude.Quiet, claude.Echo, clipStore?.Naming == true));
+    var speaker = who.Speaker;
+    var score = who.Score;
     var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
     // No voice in it (music, TV, noise the speech model turned into words): heard as the sound it is, the words kept with
     // the clip for labelling only.
@@ -582,10 +539,10 @@ void Heard(string text, float[] speech)
     else perceptId = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at, speaker) " +
                             "VALUES ('speech', @at, @dur, @text, 'listener', @at, @speaker)",
         ("@at", now), ("@dur", heardFor), ("@text", text), ("@speaker", (object?)speaker ?? DBNull.Value));
-    clipStore?.Save(perceptId, now, text, speech, print, speaker != null ? (speaker, score) : null);
+    clipStore?.Save(perceptId, now, text, speech, print, speaker != null ? (speaker, score) : null, claude);
     lastHeardAt = DateTime.Now;   // any voice, Claude's own included: the room is not quiet
     if (speaker == "{{USER_NAME_LOWER}}") lastOwnerAt = DateTime.Now;
-    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : notSelf ? " not self" : "")}]" : "")}" +
+    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{who.Note}]" : "")}" +
         (heardAsSound != null ? $": heard as {heardAsSound}" : ""));
     // Claude's own voice, heard through the open mic while it speaks: an honest percept (what was
     // said aloud is part of the record), but never an addressee judgment and never answered.
@@ -601,13 +558,8 @@ void Heard(string text, float[] speech)
         catch (Exception ex) { Log($"Salience embedding failed: {ex.Message}"); }
         Notice(salience.AddSpeech(emb, speaker, perceptId));
     }
-    // Only {{USER_NAME}}'s voice wakes the responder: an unknown one (a video, an audiobook) never does, and nor does
-    // anyone else the home-trained candidate has learned to name -- until it has been trained, every voice is allowed so
-    // the responder works out of the box. (Unnamed speech, under 1 s, is still judged.) When the candidate was only
-    // unsure but leaned towards {{USER_NAME}} (under its bar; on held-out clips 6 of 14 such were his, the rest not speech),
-    // this gate lets it through: the tag stays "other", and the addressee still judges it.
-    var ownerLeaning = trainedUnsure && !stuck && trainedGuess == "{{USER_NAME_LOWER}}";
-    if (speaker is not (null or "{{USER_NAME_LOWER}}") && !ownerLeaning && config.ResponderRequireKnown && clipStore?.Naming == true)
+    // Only {{USER_NAME}}'s voice wakes the responder (WhoSpoke's owner gate): another voice is heard, never answered.
+    if (!who.MayAnswer)
     {
         if (responder != null && Responder.MentionsClaude(text))
             Log($"Wake word from a voice that is not {{USER_NAME}}'s [{speaker}]; ignored.");

@@ -20,6 +20,8 @@ namespace Listener;
 /// it) and is kept here with the speech model's text of it (SaveNotSpeech), so its label can still correct the gate and
 /// any words in it can be put right. A clip the voice candidate tags "not speech" also becomes a sound percept, with its
 /// live guess kept as "not speech". Clips under one second get a print for the gate but no voice guess.
+/// Each clip also records what WhoSpoke needs to know about Claude's own voice when it was heard (claude_quiet_s,
+/// claude_echo), so Listener.exe voice-check can replay the speaking-window rules on it later.
 /// Older rows also hold the guesses of the retired WeSpeaker candidates (wespeaker-enrolled, -learned, -trained) and
 /// WeSpeaker's voiceprint in voice_clips.voiceprint; nothing reads or writes them any more.
 /// Labelling happens in VoiceLabeller.exe. Unlabelled clips and their files go at the retention age (Prune).
@@ -59,14 +61,16 @@ public sealed class ClipStore
     readonly double _checkedAudioHours;   // < 0: identified clips keep their audio
     DateTime _audioDroppedAt = DateTime.MinValue;   // DropCheckedAudio runs hourly in the training loop
     readonly Action<string> _log;
+    readonly bool _claudeColumns;   // voice_clips has claude_quiet_s and claude_echo (a database older than them does not)
 
-    ClipStore(SqliteConnection db, object gate, string folder, double scoreShare, double checkedAudioHours, Action<string> log)
+    ClipStore(SqliteConnection db, object gate, string folder, double scoreShare, double checkedAudioHours, bool claudeColumns, Action<string> log)
     {
         _db = db;
         _gate = gate;
         _folder = folder;
         _scoreShare = scoreShare;
         _checkedAudioHours = checkedAudioHours;
+        _claudeColumns = claudeColumns;
         _log = log;
     }
 
@@ -83,11 +87,34 @@ public sealed class ClipStore
                 return null;
             }
         }
+        var claudeColumns = HasClaudeColumns(db, gate);
+        if (!claudeColumns)
+            log("Clip store: voice_clips has no claude_quiet_s/claude_echo columns yet (apply claude_memory_schema.sql); " +
+                "clips are kept without them, and voice-check cannot replay the speaking window on them.");
         Directory.CreateDirectory(folder);
-        var store = new ClipStore(db, gate, folder, scoreShare, checkedAudioHours, log);
+        var store = new ClipStore(db, gate, folder, scoreShare, checkedAudioHours, claudeColumns, log);
         log($"Clip store: clips to {folder}, 1 in {(scoreShare > 0 ? 1 / scoreShare : 0):0.#} a score clip" +
             $"{(checkedAudioHours >= 0 ? $", audio deleted {checkedAudioHours:0.#} h after a clip is identified and its text checked" : "")}.");
         return store;
+    }
+
+    static bool HasClaudeColumns(SqliteConnection db, object gate)
+    {
+        lock (gate)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT count(*) FROM pragma_table_info('voice_clips') WHERE name IN ('claude_quiet_s', 'claude_echo')";
+            return Convert.ToInt32(cmd.ExecuteScalar()) == 2;
+        }
+    }
+
+    /// <summary>The tag a home-built model file's prints are stored under in voice_prints.describer: "home-" and the
+    /// start of the file's SHA-256.</summary>
+    public static string HomeTagOf(string modelPath)
+    {
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        using var f = File.OpenRead(modelPath);
+        return "home-" + Convert.ToHexString(sha.ComputeHash(f))[..12].ToLowerInvariant();
     }
 
     /// <summary>
@@ -113,8 +140,7 @@ public sealed class ClipStore
             if (HomeDescriber.des_version() < 2) throw new InvalidOperationException("describer.dll too old");
             var handle = HomeDescriber.des_load_on(modelPath, onNpu ? 0 : 1);
             if (handle == IntPtr.Zero) throw new InvalidDataException("not a describer model");
-            using var sha = System.Security.Cryptography.SHA256.Create();
-            using (var f = File.OpenRead(modelPath)) _homeTag = "home-" + Convert.ToHexString(sha.ComputeHash(f))[..12].ToLowerInvariant();
+            _homeTag = HomeTagOf(modelPath);
             _homeDim = HomeDescriber.des_dim(handle);
             _home = handle;
             _log($"Clip store: home-built describer {_homeTag} ({_homeDim} numbers) from {modelPath}, on the {HomeDevice()}.");
@@ -165,28 +191,39 @@ public sealed class ClipStore
     /// that reaches the bar (then the clip is not transcribed). Null when the gate cannot say: the home-built describer
     /// is off, the gate has not been trained yet, or the clip is too short to print; the clip is transcribed then.
     /// </summary>
-    public (bool Skip, float NotSpeech)? Gate(float[] speech, float bar)
+    public (bool Skip, float NotSpeech)? Gate(float[] speech, float bar) =>
+        _homeTag == null || _gateHead.Classes.Count < 2 || AnyPrint(speech) is not { } print ? null : GateCall(_gateHead, print, bar);
+
+    /// <summary>A trained gate's call on one print: its probability that the clip is not speech, and whether that reaches
+    /// the bar. Null when the gate has not been trained. Shared by the daemon (Gate) and voice-check.</summary>
+    public static (bool Skip, float NotSpeech)? GateCall(VoiceHead gate, float[] print, float bar)
     {
-        if (_homeTag == null || _gateHead.Classes.Count < 2 || AnyPrint(speech) is not { } print) return null;
-        if (_gateHead.Guess(print) is not { } g) return null;
+        if (gate.Classes.Count < 2 || gate.Guess(print) is not { } g) return null;
         var p = g.Name.Equals(NotSpeech, StringComparison.OrdinalIgnoreCase) ? g.Score : 1 - g.Score;
         return (p >= bar, p);
     }
+
+    /// <summary>What the speaking-window rules need to know about Claude's own voice when a clip was heard: seconds since
+    /// it last stopped (0 while it speaks, null when it has not spoken), and whether the text matched its own recent
+    /// words. Stored with the clip (claude_quiet_s, claude_echo).</summary>
+    public readonly record struct ClaudeVoice(double? Quiet, bool Echo);
 
     /// <summary>
     /// Saves one clip and every candidate's guess. homePrint: the home-built describer's unit voiceprint (HomePrint;
     /// null when off or under 1 s); live: the stored percepts.speaker. Never throws: a failure is logged and the percept stands.
     /// </summary>
-    public void Save(long perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live) =>
-        Save((long?)perceptId, heardAt, text, speech, homePrint, live);
+    public void Save(long perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live,
+        ClaudeVoice claude) =>
+        Save((long?)perceptId, heardAt, text, speech, homePrint, live, claude);
 
     /// <summary>Keeps a clip heard as a sound, not speech, before any voice was named for it (the speech gate turned it
     /// away, or its text was a known hallucination): its sound percept, the speech model's text (for labelling only), the
     /// home-built print, the home-trained guess and the gate's, so labelling it can still correct the gate.</summary>
-    public void SaveNotSpeech(long perceptId, string heardAt, string text, float[] speech) =>
-        Save(perceptId, heardAt, text, speech, HomePrint(speech), null);
+    public void SaveNotSpeech(long perceptId, string heardAt, string text, float[] speech, ClaudeVoice claude) =>
+        Save(perceptId, heardAt, text, speech, HomePrint(speech), null, claude);
 
-    void Save(long? perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live)
+    void Save(long? perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live,
+        ClaudeVoice claude)
     {
         string? path = null;
         try
@@ -207,8 +244,13 @@ public sealed class ClipStore
                 using var tx = _db.BeginTransaction();
                 using var cmd = _db.CreateCommand();
                 cmd.Transaction = tx;
-                cmd.CommandText = "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, created_at) " +
-                                  "VALUES (@pid, @at, @dur, @path, @text, @score, @at); SELECT last_insert_rowid();";
+                cmd.CommandText = _claudeColumns
+                    ? "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, claude_quiet_s, claude_echo, created_at) " +
+                      "VALUES (@pid, @at, @dur, @path, @text, @score, @quiet, @echo, @at); SELECT last_insert_rowid();"
+                    : "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, created_at) " +
+                      "VALUES (@pid, @at, @dur, @path, @text, @score, @at); SELECT last_insert_rowid();";
+                cmd.Parameters.AddWithValue("@quiet", (object?)claude.Quiet ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@echo", claude.Echo ? 1 : 0);
                 cmd.Parameters.AddWithValue("@pid", (object?)perceptId ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@at", heardAt);
                 cmd.Parameters.AddWithValue("@dur", speech.Length / (double)Transcriber.SampleRate);
@@ -404,11 +446,16 @@ public sealed class ClipStore
     /// class in lower case, "other" under SpeakerTrainedBar, and its top guess in lower case whatever the bar (under the
     /// bar, who it leaned towards).
     /// </summary>
-    public (string Name, float Score, string Guess)? NameTag(float[]? homePrint)
+    public (string Name, float Score, string Guess)? NameTag(float[]? homePrint) =>
+        homePrint == null || !Naming ? null : Tag(_homeHead, homePrint, _trainedBar);
+
+    /// <summary>A trained candidate's tag for one print (null when untrained): its class in lower case, "other" under the
+    /// bar, and its top guess in lower case whatever the bar. Shared by the daemon (NameTag) and voice-check.</summary>
+    public static (string Name, float Score, string Guess)? Tag(VoiceHead head, float[] print, float bar)
     {
-        if (homePrint == null || !Naming || _homeHead.Guess(homePrint) is not { } x) return null;
+        if (head.Guess(print) is not { } x) return null;
         var guess = x.Name.ToLowerInvariant();
-        return (x.Score >= _trainedBar ? guess : "other", x.Score, guess);
+        return (x.Score >= bar ? guess : "other", x.Score, guess);
     }
 
     /// <summary>Cosine of two voiceprints (1: the same direction).</summary>

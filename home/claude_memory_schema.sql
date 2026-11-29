@@ -706,7 +706,12 @@ CREATE TABLE IF NOT EXISTS voice_clips (
   corrected_text TEXT,                          -- the text as corrected; NULL = heard_text was right
   identified_at  TEXT,                          -- when marked identified; NULL = not yet
   identified_seq INTEGER,                       -- the order clips were identified in: a rebuild replays it exactly
-  created_at     TEXT    NOT NULL DEFAULT (now())
+  created_at     TEXT    NOT NULL DEFAULT (now()),
+  -- What Claude's own voice was doing when the clip was heard, for replaying the speaking-window rules
+  -- (listener WhoSpoke.cs; Listener.exe voice-check). Added 2026-11-29: older clips have NULL and 0.
+  claude_quiet_s REAL,                          -- seconds since Claude's voice last stopped; 0 while it spoke,
+                                                -- NULL when it had not spoken (or not recorded)
+  claude_echo    INTEGER NOT NULL DEFAULT 0 CHECK (claude_echo IN (0,1))  -- 1: the text matched Claude's own recent words
 );
 CREATE INDEX IF NOT EXISTS ix_voice_clips_open  ON voice_clips (identified_at, heard_at);
 CREATE INDEX IF NOT EXISTS ix_voice_clips_seq   ON voice_clips (identified_seq);

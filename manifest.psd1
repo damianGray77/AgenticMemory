@@ -67,7 +67,9 @@
         'src\Salience.cs'
         'src\SoundTagger.cs'
         'src\Transcriber.cs'
+        'src\VoiceCheck.cs'
         'src\VoiceHead.cs'
+        'src\WhoSpoke.cs'
         'src\Worker.cs'
         # Voice identification, native (C++, built with MSVC by voiceid\build.ps1 into bin\ beside
         # Listener.exe): VoiceLabeller.exe, the labelling window, with voiceid.cpp's arithmetic (its trust
@@ -116,6 +118,13 @@
         'home:consolidator\behaviours.sql'
         'home:consolidator\digest.sql'
         'home:consolidator\confirm.sql'
+    )
+
+    # Columns added to a table after it first shipped. home\claude_memory_schema.sql has them in the table, for a new
+    # database; install.ps1 adds each to an existing database that lacks it. Definition matches the schema file.
+    AddedColumns = @(
+        @{ Table = 'voice_clips'; Column = 'claude_quiet_s'; Definition = 'REAL' }
+        @{ Table = 'voice_clips'; Column = 'claude_echo';    Definition = 'INTEGER NOT NULL DEFAULT 0 CHECK (claude_echo IN (0,1))' }
     )
 
     # Seed tables exported from a live database by tools\export-from-live.ps1 into db\seed.sql.
