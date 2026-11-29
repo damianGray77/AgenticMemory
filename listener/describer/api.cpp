@@ -32,7 +32,7 @@ extern "C" __declspec(dllexport) int des_version() { return 2; }
 // takes the network, else the CPU; 1 the CPU only.
 extern "C" __declspec(dllexport) void* des_load_on(const wchar_t* path, int device) {
     std::string err;
-    Net* n = Net::load(cpu_backend(), path, &err);
+    Net* n = Net::load(cpu_backend(), path, &err, true);
     if (!n) return nullptr;
     auto* h = new Handle;
     h->net = n;

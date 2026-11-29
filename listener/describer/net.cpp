@@ -15,14 +15,16 @@ Param* Net::add(size_t n, bool decay) {
     q.n = n;
     q.decay = decay;
     q.p = _be->alloc(n);
-    q.g = _be->alloc(n);
-    q.m = _be->alloc(n);
-    q.v = _be->alloc(n);
+    if (!_infer) {
+        q.g = _be->alloc(n);
+        q.m = _be->alloc(n);
+        q.v = _be->alloc(n);
+    }
     _params.push_back(q);
     return nullptr;     // pointers are taken after all params exist (the vector may move)
 }
 
-Net::Net(Backend* be, const NetConfig& cfg, uint32_t seed) : _be(be), _cfg(cfg) {
+Net::Net(Backend* be, const NetConfig& cfg, uint32_t seed, bool inference) : _be(be), _cfg(cfg), _infer(inference) {
     const std::vector<std::vector<int>> offs = {{-2, -1, 0, 1, 2}, {-2, 0, 2}, {-3, 0, 3}, {0}, {0}};
     const int outs[5] = {cfg.channels, cfg.channels, cfg.channels, cfg.channels, cfg.pool};
     int in = kBands;
@@ -41,7 +43,7 @@ Net::Net(Backend* be, const NetConfig& cfg, uint32_t seed) : _be(be), _cfg(cfg) 
         add(L.out, false);
         add(L.out, false);
     }
-    add((size_t)cfg.classes * cfg.embed, true);
+    if (!_infer) add((size_t)cfg.classes * cfg.embed, true);
     std::mt19937 rng(seed);
     for (size_t l = 0; l < _layers.size(); l++) {
         auto& L = _layers[l];
@@ -51,6 +53,7 @@ Net::Net(Backend* be, const NetConfig& cfg, uint32_t seed) : _be(be), _cfg(cfg) 
         L.beta = &_params[4 * l + 3];
         L.rmean = _be->alloc(L.out);
         L.rvar = _be->alloc(L.out);
+        if (_infer) continue;     // load fills every parameter
         size_t fan = (size_t)L.in * L.off.size();
         std::uniform_real_distribution<float> u(-std::sqrt(6.0f / fan), std::sqrt(6.0f / fan));
         std::vector<float> h(L.W->n);
@@ -60,6 +63,7 @@ Net::Net(Backend* be, const NetConfig& cfg, uint32_t seed) : _be(be), _cfg(cfg) 
         _be->upload(L.gamma->p, one.data(), one.size());
         _be->upload(L.rvar, one.data(), one.size());
     }
+    if (_infer) return;
     _cls = &_params.back();
     std::normal_distribution<float> nd(0, 1);
     std::vector<float> h(_cls->n);
@@ -69,7 +73,9 @@ Net::Net(Backend* be, const NetConfig& cfg, uint32_t seed) : _be(be), _cfg(cfg) 
 
 Net::~Net() {
     ensure(0, 0);
-    for (auto& q : _params) { _be->free(q.p); _be->free(q.g); _be->free(q.m); _be->free(q.v); }
+    for (auto& q : _params)
+        for (float* p : {q.p, q.g, q.m, q.v})
+            if (p) _be->free(p);
     for (auto& L : _layers) { _be->free(L.rmean); _be->free(L.rvar); }
 }
 
@@ -87,6 +93,28 @@ void Net::ensure(int B, int T) {
     if (B == 0) return;
     auto take = [&](size_t n) { float* p = _be->alloc(n); _scratch.push_back(p); return p; };
     int t = T;
+    if (_infer) {
+        // Layer l reads layer l - 1's output and writes act[l % 2], z and y in one (the normalisation is
+        // elementwise); the spliced inputs share one buffer.
+        size_t act = 0, xs = 1;
+        for (size_t l = 0; l < _layers.size(); l++) {
+            auto& L = _layers[l];
+            L.tin = l < 5 ? t : 1;
+            L.tout = l < 5 ? t - (L.off.back() - L.off.front()) : 1;
+            size_t rows = (size_t)B * L.tout;
+            act = std::max(act, rows * L.out);
+            if (L.off.size() > 1) xs = std::max(xs, rows * L.in * L.off.size());
+            if (l < 5) t = L.tout;
+        }
+        float* a[2] = {take(act), take(act)};
+        float* s = take(xs);
+        for (size_t l = 0; l < _layers.size(); l++) {
+            _layers[l].z = _layers[l].y = a[l % 2];
+            if (_layers[l].off.size() > 1) _layers[l].xs = s;
+        }
+        _pooled = take((size_t)B * 2 * _cfg.pool);
+        return;
+    }
     size_t big = (size_t)B * T * kBands, bigXs = 0;
     for (size_t l = 0; l < _layers.size(); l++) {
         auto& L = _layers[l];
@@ -187,6 +215,7 @@ void Net::embed(float* x, int B, int T, float* out) {
     _be->stats_pool(_layers[4].y, _pooled, B, _layers[4].tout, _cfg.pool);
     layer_forward(_layers[5], _pooled, B, false);
     _be->download(out, _layers[5].y, (size_t)B * _cfg.embed);
+    if (_infer) ensure(0, 0);     // clips differ in length, so nothing would be reused
 }
 
 std::vector<Net::FrameLayer> Net::frame_layers() const {
@@ -215,6 +244,7 @@ void Net::embed_tail(const float* y5, int tout, float* out) {
     _be->stats_pool(_layers[4].y, _pooled, 1, tout, _cfg.pool);
     layer_forward(_layers[5], _pooled, 1, false);
     _be->download(out, _layers[5].y, _cfg.embed);
+    if (_infer) ensure(0, 0);
 }
 
 bool Net::save(const wchar_t* path) const {
@@ -231,7 +261,7 @@ bool Net::save(const wchar_t* path) const {
     return ok;
 }
 
-Net* Net::load(Backend* be, const wchar_t* path, std::string* error) {
+Net* Net::load(Backend* be, const wchar_t* path, std::string* error, bool inference) {
     FILE* f = _wfopen(path, L"rb");
     if (!f) { *error = "cannot open the model"; return nullptr; }
     uint32_t head[6];
@@ -241,11 +271,13 @@ Net* Net::load(Backend* be, const wchar_t* path, std::string* error) {
     cfg.pool = (int)head[2];
     cfg.embed = (int)head[3];
     cfg.classes = (int)head[4];
-    Net* n = new Net(be, cfg, 0);
+    Net* n = new Net(be, cfg, 0, inference);
     std::vector<float> h;
     bool ok = true;
     auto get = [&](float* p, size_t c) { h.resize(c); ok = ok && fread(h.data(), sizeof(float), c, f) == c; be->upload(p, h.data(), c); };
     for (auto& q : n->_params) get(q.p, q.n);
+    if (inference)      // the classifier, last of the parameters
+        ok = ok && _fseeki64(f, (long long)cfg.classes * cfg.embed * sizeof(float), SEEK_CUR) == 0;
     for (auto& L : n->_layers) { get(L.rmean, L.out); get(L.rvar, L.out); }
     fclose(f);
     if (!ok) { delete n; *error = "the model file is short"; return nullptr; }

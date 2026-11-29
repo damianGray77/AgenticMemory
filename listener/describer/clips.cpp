@@ -55,7 +55,7 @@ static bool read_wav(const wchar_t* path, std::vector<float>* out, std::string* 
 // npu: the frame layers on the NPU (npu.cpp), the rest on be.
 int clip_prints(Backend* be, const wchar_t* model, const wchar_t* list, const wchar_t* outPath, bool npu) {
     std::string err;
-    Net* net = Net::load(be, model, &err);
+    Net* net = Net::load(be, model, &err, true);
     if (!net) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     std::unique_ptr<NpuFrames> frames;
     if (npu) {

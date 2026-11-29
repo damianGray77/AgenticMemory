@@ -27,7 +27,9 @@ struct Param {
 
 class Net {
 public:
-    Net(Backend* be, const NetConfig& cfg, uint32_t seed);
+    // inference: prints only. No gradients, optimiser state or classifier; the activations share two buffers
+    // and are freed after each print. forward_loss, backward, zero_grads, step and save must not be called.
+    Net(Backend* be, const NetConfig& cfg, uint32_t seed, bool inference = false);
     ~Net();
 
     // Training step pieces. x: [B, T, kBands] in the backend's memory (mean normalised in place).
@@ -52,7 +54,7 @@ public:
     void embed_tail(const float* y5, int tout, float* out);
 
     bool save(const wchar_t* path) const;
-    static Net* load(Backend* be, const wchar_t* path, std::string* error);
+    static Net* load(Backend* be, const wchar_t* path, std::string* error, bool inference = false);
 
     std::vector<Param>& params() { return _params; }
     Backend* backend() const { return _be; }
@@ -82,6 +84,7 @@ private:
 
     Backend* _be;
     NetConfig _cfg;
+    bool _infer = false;
     std::vector<Param> _params;
     std::vector<Layer> _layers;     // five frame layers, then the embedding layer (no splice, no ReLU)
     Param* _cls = nullptr;          // classifier [classes, embed]
