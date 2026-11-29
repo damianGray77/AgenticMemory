@@ -264,7 +264,7 @@ named far more of them.
   - The feature store is mapped rather than read in, so the 960-hour one (28 GB) takes memory only
     as training touches it.
 - `npu.cpp`: the five frame layers on the NPU, through DirectML (part of Windows), as one
-  float16 graph per chunk size, compiled at load (about a second). What the Intel NPU's driver
+  float16 graph of 214 frames, compiled at load (about 0.2 s). What the Intel NPU's driver
   takes shaped it:
   - no float32;
   - no single operators, only compiled graphs;
@@ -273,16 +273,21 @@ named far more of them.
 
   So each layer is a plain convolution over its whole span (zeros between the taps) with ReLU
   fused, and each batch normalisation is folded into the next layer's weights; the last one, the
-  pooling and the embedding layer run on the CPU. Long clips go through in chunks that overlap by
-  the receptive field, so the result is exact. Each chunk size's commands are recorded once and
-  re-run (recording a dispatch cost this driver milliseconds of CPU).
+  pooling and the embedding layer run on the CPU. Longer clips go through in chunks that overlap
+  by the receptive field, so the result is exact. The graph's commands are recorded once and
+  re-run (recording a dispatch cost this driver milliseconds of CPU). Each graph costs the
+  driver's compiler about 40 MB, and one size ran as fast as four.
 
   On one machine (Intel AI Boost, Core Ultra 9 285K), over 1,191 clips:
 
   | | NPU | one CPU core |
   |---|---|---|
-  | The network, per clip | 10 ms | 23 ms |
-  | Whole process CPU, per clip (WAV reading and features included) | 6.4 ms | 24.1 ms |
+  | The network, per clip | 8.5 ms | 20 ms |
+  | Whole process CPU, per clip (WAV reading and features included) | 4.7 ms | 20 ms |
+  | Memory added to the process, in use / reserved | 124 / 97 MB | 14 / 15 MB |
+
+  The listener and `prints` load a model for prints only: no training buffers, no classifier,
+  and the activations are freed after each print.
 - `clips.cpp`: `describer prints <model> <list> <out> [cpu|npu]` makes voiceprints for the
   listener's WAV clips, so both describers can be scored on the same labelled clips.
 

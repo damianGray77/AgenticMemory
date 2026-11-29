@@ -29,8 +29,10 @@ constexpr int kLayers = 5;
 constexpr int kInputs = 1 + 2 * kLayers;    // the features, then per layer: filter, bias
 constexpr UINT64 kAlign = 256;              // weight offsets (DirectML needs 16)
 // Chunk sizes in input frames (10 ms each), smallest first: a clip goes through the largest in turns, and what is
-// left takes the smallest that holds it, so padding never costs more than the clip itself.
-constexpr int kChunks[] = {214, 414, 814, 1614};
+// left takes the smallest that holds it. One size is enough: each graph costs the driver's compiler about 40 MB,
+// and over 1,191 clips the 214-frame graph alone (2 s of output a turn) ran as fast as {214, 414, 814, 1614}
+// and used less CPU (any single size from 114 to 314 did about as well).
+constexpr int kChunks[] = {214};
 
 UINT64 tensor_bytes(UINT64 elems) { return (elems * sizeof(HALF) + 3) & ~3ull; }
 UINT64 align(UINT64 n) { return (n + kAlign - 1) & ~(kAlign - 1); }
