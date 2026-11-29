@@ -17,6 +17,8 @@ public sealed class SoundTagger : IDisposable
     const int WindowSamples = 2 * Transcriber.SampleRate;   // run inference on 2 s of audio at a time
     const float Smoothing = 0.4f;                           // EMA weight of the newest window's scores
     const int MostLabels = 3;                               // a scene is at most this many labels
+    const int FrameSamples = 15600;                         // YAMNet's one analysis frame: 0.975 s
+    const float ClipFloor = 0.05f;                          // a clip's best label below this names nothing
 
     readonly InferenceSession _session;
     readonly string[] _labels;
@@ -47,6 +49,34 @@ public sealed class SoundTagger : IDisposable
 
     /// <summary>Adds audio that was just heard: 16 kHz mono samples. Returns at once.</summary>
     public void Add(float[] samples) => _audio.Writer.TryWrite(samples);
+
+    /// <summary>
+    /// Names one clip the listener judged not to be speech, whatever its length: "Music; Television", the strongest labels
+    /// at or above the scene threshold, else the single strongest at or above ClipFloor, else null (nothing YAMNet can
+    /// name). Unlike a scene it is not smoothed or held, and speech classes are allowed ("Speech" here means voices that
+    /// could not be made out, the TV in the next room); only room tone (ignore) is left out. A clip under YAMNet's one
+    /// frame (0.975 s) is repeated to fill it, so a short sound is scored on itself rather than on padded silence.
+    /// Safe to call from any thread alongside the scene loop.
+    /// </summary>
+    public string? Classify(float[] clip, IReadOnlySet<string> ignore)
+    {
+        if (clip.Length == 0) return null;
+        var audio = clip;
+        if (clip.Length < FrameSamples)
+        {
+            audio = new float[FrameSamples];
+            for (var at = 0; at < audio.Length; at += clip.Length)
+                Array.Copy(clip, 0, audio, at, Math.Min(clip.Length, audio.Length - at));
+        }
+        var scores = Score(audio);
+        var ranked = Enumerable.Range(0, scores.Length)
+            .Where(i => !ignore.Contains(_labels[i]))
+            .OrderByDescending(i => scores[i])
+            .ToList();
+        var strong = ranked.TakeWhile(i => scores[i] >= _threshold).Take(MostLabels).Select(i => _labels[i]).ToList();
+        if (strong.Count > 0) return string.Join("; ", strong);
+        return ranked.Count > 0 && scores[ranked[0]] >= ClipFloor ? _labels[ranked[0]] : null;
+    }
 
     public void Dispose()
     {

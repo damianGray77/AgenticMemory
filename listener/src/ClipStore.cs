@@ -19,8 +19,10 @@ namespace Listener;
 ///   live                the tag actually stored in percepts.speaker;
 ///   gate                the speech gate: "Speech" or "Not speech", a two-class layer over the home-built prints
 ///                       trained on every identified clip but Unclear (Split is speech), short clips included.
-/// The gate stands behind the VAD (Gate): a clip it calls not speech is never transcribed, and is kept here with no
-/// percept and no text (SaveNotSpeech), so its label can still correct the gate. Clips under one second get a home-built
+/// The gate stands behind the VAD (Gate): a clip it calls not speech becomes a sound percept (what the sound tagger names
+/// it) and is kept here with the speech model's text of it (SaveNotSpeech), so its label can still correct the gate and
+/// any words in it can be put right. A clip the voice candidate tags "not speech" also becomes a sound percept, with its
+/// live guess kept as "not speech". Clips under one second get a home-built
 /// print for the gate but no WeSpeaker voiceprint and no voice guesses. A trained candidate also names the
 /// voices in percepts.speaker once it is trusted (SpeakerDecider; UpdateDecider weighs the candidates on the same clips).
 /// Labelling happens in VoiceLabeller.exe. Unlabelled clips and their files go at the retention age (Prune).
@@ -209,10 +211,11 @@ public sealed class ClipStore
         (string Name, float Score)? enrolled, (string Name, float Score)? live) =>
         Save((long?)perceptId, heardAt, text, speech, print, homePrint, enrolled, live);
 
-    /// <summary>Keeps a clip the speech gate turned away: no percept, no text (it was never transcribed), only the
+    /// <summary>Keeps a clip heard as a sound, not speech, before any voice was named for it (the speech gate turned it
+    /// away, or its text was a known hallucination): its sound percept, the speech model's text (for labelling only), the
     /// home-built print, the home-trained guess and the gate's, so labelling it can still correct the gate.</summary>
-    public void SaveNotSpeech(string heardAt, float[] speech) =>
-        Save(null, heardAt, "", speech, null, HomePrint(speech), null, null);
+    public void SaveNotSpeech(long perceptId, string heardAt, string text, float[] speech) =>
+        Save(perceptId, heardAt, text, speech, null, HomePrint(speech), null, null);
 
     void Save(long? perceptId, string heardAt, string text, float[] speech, float[]? print, float[]? homePrint,
         (string Name, float Score)? enrolled, (string Name, float Score)? live)

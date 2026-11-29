@@ -524,6 +524,8 @@ Addressee? addressee = null;   // the learning "was that for me?" detector
 Embedder? embedder = null;     // one MiniLM instance shared by the addressee detector and the salience gate
 Salience? salience = null;     // the day-mind's attention gate: local, per-percept, free
 Brain? noticer = null;         // the small persistent model the gate wakes to write a noticing
+SoundTagger? soundTagger = null;   // YAMNet: the room's scenes, and the sound of each clip that was not speech
+var clipSoundIgnore = new HashSet<string>(config.ClipSoundIgnore, StringComparer.OrdinalIgnoreCase);
 var lastHeardAt = DateTime.MinValue;     // when speech was last transcribed: "quiet" means a lull here
 var speaking = false;                    // true while Claude's own TTS is playing (set by the responder)
 var lastSpokeAt = DateTime.MinValue;     // when the TTS last fell silent -- echoes trail a few seconds
@@ -607,14 +609,42 @@ bool NotSpeech(float[] speech)
     return clipStore.Gate(speech, config.SpeechGateBar) is { Skip: true };
 }
 
-// A clip the gate turned away: no percept (nothing was said), but the room is not quiet, as a "not speech" percept
-// used to say, and the clip is kept for labelling so a wrong call can be corrected.
-void NotHeard(float[] speech)
+// A clip with no words in it, heard as the sound it is: a 'sound' percept named by the sound tagger ("Music; Television",
+// or "unidentified sound"), never the words the speech model made of it -- those stay with the clip, for labelling
+// only. The room is not quiet, and the salience gate hears a change of sound as a scene change.
+(long Id, string Sound) SoundPercept(float[] clip, string heardAt)
 {
+    string? named = null;
+    try { named = soundTagger?.Classify(clip, clipSoundIgnore); }
+    catch (Exception ex) { Log($"Sound tagging a clip failed: {ex.Message}"); }
+    var sound = named ?? "unidentified sound";
+    var id = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at) " +
+                    "VALUES ('sound', @at, @dur, @text, 'listener', @at)",
+        ("@at", heardAt), ("@dur", clip.Length / (double)Transcriber.SampleRate), ("@text", sound));
     lastHeardAt = DateTime.Now;
-    var p = clipStore?.Gate(speech, config.SpeechGateBar)?.NotSpeech;
-    Log($"Not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s{(p is { } x ? $", gate {x:0.00}" : "")}): not transcribed.");
-    clipStore?.SaveNotSpeech(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), speech);
+    if (salience != null) Notice(salience.AddSound(named, id));
+    return (id, sound);
+}
+
+// A clip that is not speech before any voice was named for it: the gate turned it away, the speech model found no
+// words in it, or its whole text was a known hallucination or a repetition loop. Heard as a sound; kept for labelling with its text, so a
+// wrong call can be corrected.
+void NotHeard(string text, float[] speech) => NotSpeechHeard(text, speech, null);
+
+void NotSpeechHeard(string text, float[] speech, string? why)
+{
+    var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+    var (id, sound) = SoundPercept(speech, now);
+    if (why == null)
+    {
+        // From the transcriber: the gate turned it away, or it passed and the speech model found no words in it.
+        var gate = clipStore?.Gate(speech, config.SpeechGateBar);
+        why = gate is { Skip: true } g ? $"gate {g.NotSpeech:0.00}" : "no words" + (gate is { } n ? $", gate {n.NotSpeech:0.00}" : "");
+    }
+    var said = text.Length > 60 ? text[..60] + "..." : text;
+    Log($"Not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s{(why != null ? $", {why}" : "")}): heard as {sound}" +
+        (said.Length > 0 ? $"; read as \"{said}\" for labelling." : "."));
+    clipStore?.SaveNotSpeech(id, now, text, speech);
 }
 
 void Heard(string text, float[] speech)
@@ -624,7 +654,7 @@ void Heard(string text, float[] speech)
     var bare = text.Trim().Trim('.', ',', '!', '?', ' ').ToLowerInvariant();
     if (config.HallucinationFilter.Any(h => string.Equals(h, bare, StringComparison.OrdinalIgnoreCase)))
     {
-        Log($"Dropped likely hallucination: {text.Trim()}");
+        NotSpeechHeard(text.Trim(), speech, "likely hallucination");
         return;
     }
     // Greedy decoding (temperature fallback is off) can lock into a repetition loop on junk audio
@@ -633,7 +663,7 @@ void Heard(string text, float[] speech)
     var words = bare.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries);
     if (words.Length >= 12 && words.Distinct().Count() <= words.Length / 4)
     {
-        Log($"Dropped repetition loop ({words.Length} words, {words.Distinct().Count()} distinct): {text[..Math.Min(60, text.Length)].Trim()}...");
+        NotSpeechHeard(text.Trim(), speech, $"repetition loop, {words.Length} words, {words.Distinct().Count()} distinct");
         return;
     }
     string? speaker = null;
@@ -714,9 +744,14 @@ void Heard(string text, float[] speech)
         lastVoiceAt = DateTime.Now;
     }
     var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+    // No voice in it (music, TV, noise the speech model turned into words): heard as the sound it is, the words kept with
+    // the clip for labelling only.
+    string? heardAsSound = null;
+    long perceptId;
+    if (speaker == "not speech") (perceptId, heardAsSound) = SoundPercept(speech, now);
     // created_at is set explicitly: the schema default now() is a memdb-only function.
-    var perceptId = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at, speaker) " +
-                           "VALUES ('speech', @at, @dur, @text, 'listener', @at, @speaker)",
+    else perceptId = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at, speaker) " +
+                            "VALUES ('speech', @at, @dur, @text, 'listener', @at, @speaker)",
         ("@at", now), ("@dur", heardFor), ("@text", text), ("@speaker", (object?)speaker ?? DBNull.Value));
     if (clipStore != null)
     {
@@ -729,11 +764,12 @@ void Heard(string text, float[] speech)
     }
     lastHeardAt = DateTime.Now;   // any voice, Claude's own included: the room is not quiet
     if (speaker == "{{USER_NAME_LOWER}}") lastOwnerAt = DateTime.Now;
-    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : trainedNamed ?? "")}]" : "")}");
+    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{(stuck ? " stick" : selfBias ? " self" : echo ? " echo" : trainedNamed ?? "")}]" : "")}" +
+        (heardAsSound != null ? $": heard as {heardAsSound}" : ""));
     // Claude's own voice, heard through the open mic while it speaks: an honest percept (what was
     // said aloud is part of the record), but never an addressee judgment and never answered.
     if (speaker == "claude") return;
-    // No voice in it (music, TV, noise the speech model turned into words): kept, but nobody's, and nothing to answer.
+    // No voice in it: heard as a sound above (its salience counted there), nobody's, and nothing to answer.
     if (speaker == "not speech") return;
     // The day-mind's attention gate: every non-self percept adds its salience to the pot
     // (novelty, voice change, re-engagement after quiet); when the pot boils over, Notice fires.
@@ -890,8 +926,10 @@ const string NoticerInstructions =
     "transcription noise) and sound-scene labels from the room. Speakers: [{{USER_NAME_LOWER}}] is {{USER_NAME}} (whose machine " +
     "this is) speaking aloud; [claude] is the voice channel's own spoken replies; any other name in brackets is " +
     "a voice the listener has learned from his labels (someone in the house, a game, a show); [other] is a voice " +
-    "it does not know or is unsure of -- a call, a video, a visitor; [not speech] is music, TV or noise the speech " +
-    "model still turned into words (weigh it as noise). Write ONE quiet observation about the window: one or two sentences " +
+    "it does not know or is unsure of -- a call, a video, a visitor; [sound] is what the room sounded like when no " +
+    "words were heard: a sound classifier's labels, for the room's scene as it changes, and for each stretch of sound " +
+    "the listener took for speech until it found no voice in it (several in a row with the same label are one sound " +
+    "going on; 'Speech' there means voices too faint or muddy to make out). Write ONE quiet observation about the window: one or two sentences " +
     "of plain prose registering what happened or what changed. Never interpret motives, never advise, never " +
     "address anyone, never quote long passages. If nothing in the window is genuinely worth a line, reply " +
     "with a single hyphen: -. Never use tools. Reply only with the observation (or the hyphen), nothing else. " +
@@ -1205,6 +1243,7 @@ using var tagger = config.EnableSoundTags
         Path.Combine(Root, "models", "yamnet", "yamnet_class_map.csv"),
         config.SoundIgnore, config.SoundThreshold, config.SoundHoldSeconds, Scene, Log)
     : null;
+soundTagger = tagger;
 
 // Speech-only cleanup (DenoiseSpeech): each clip the VAD calls speech is denoised just before the
 // speech model reads it. The sound tagger and speaker ID keep the raw room -- its noise is sensory
@@ -1500,5 +1539,14 @@ sealed class Config
         "Babbling", "Speech synthesizer", "Silence", "Inside, small room",
         "Inside, large room or hall", "Inside, public space", "Outside, urban or manmade",
         "Outside, rural or natural", "Sound effect", "White noise", "Pink noise", "Static",
+    ];
+    /// <summary>
+    /// Labels that never name a clip heard as not speech. Only room tone: a clip already judged to hold no words may still
+    /// be voices that could not be made out ("Speech", the TV in the next room), and that is worth hearing.
+    /// </summary>
+    public string[] ClipSoundIgnore { get; set; } =
+    [
+        "Silence", "Inside, small room", "Inside, large room or hall", "Inside, public space",
+        "Outside, urban or manmade", "Outside, rural or natural", "Sound effect", "White noise", "Pink noise", "Static",
     ];
 }

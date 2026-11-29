@@ -76,10 +76,12 @@ public sealed class Transcriber
     /// <param name="hotwordScore">The bonus for each word piece of a hotword a decoding path follows.</param>
     /// <param name="notSpeech">
     /// The speech gate, behind the VAD: true when a clip the VAD let through is not speech after all (music, the TV, a
-    /// game, the room). The speech model never reads such a clip; it goes to onNotSpeech instead of onText. Asked again as
+    /// game, the room). Such a clip goes to onNotSpeech instead of onText, with the speech model's text of it (for labelling
+    /// only; the listener hears it as a sound). Never read ahead. Asked again as
     /// the stretch grows, so it should be cheap. Null = off: everything the VAD finds is transcribed.
     /// </param>
-    /// <param name="onNotSpeech">Each clip the gate turned away, in order with onText's. Called on a background thread.</param>
+    /// <param name="onNotSpeech">Each clip the gate turned away and its text (empty when none), and each clip the speech model
+    /// found no words in, in order with onText's. Called on a background thread.</param>
     /// <param name="vadThreshold">
     /// Silero's speech probability at or above which a moment is speech (its own default is 0.5). Lower hears quiet and
     /// far-off speech that would be missed; with the gate behind it, the noise that also lets in is turned away there.
@@ -88,7 +90,7 @@ public sealed class Transcriber
         double stretchSeconds, double pauseSeconds, bool liftQuietSpeech, bool keepSpeech = true, double flushSeconds = 0,
         Func<float[], IReadOnlyList<(int Start, int End)>, int[]>? splitTurns = null, SpeechCleaner? cleaner = null,
         IReadOnlyList<string>? hotwords = null, float hotwordScore = 1f, CancellationToken ct = default,
-        Func<float[], bool>? notSpeech = null, Action<float[]>? onNotSpeech = null, float vadThreshold = 0.5f)
+        Func<float[], bool>? notSpeech = null, Action<string, float[]>? onNotSpeech = null, float vadThreshold = 0.5f)
     {
         foreach (var path in new[] { modelPath, vadModelPath })
             if (!File.Exists(path) && !Directory.Exists(path)) throw new FileNotFoundException($"The speech model \"{path}\" isn't there.", path);
@@ -144,7 +146,7 @@ public sealed class Transcriber
     async Task<float[]> RunAsync(string modelPath, string vadModelPath, string prompt, Action<string, float[]> onText, Action<string>? log,
         double stretchSeconds, double pauseSeconds, bool liftQuietSpeech, bool keepSpeech, double flushSeconds,
         Func<float[], IReadOnlyList<(int Start, int End)>, int[]>? splitTurns, SpeechCleaner? cleaner, string[] hotwords,
-        float hotwordScore, Func<float[], bool>? notSpeech, Action<float[]>? onNotSpeech, float vadThreshold, CancellationToken ct)
+        float hotwordScore, Func<float[], bool>? notSpeech, Action<string, float[]>? onNotSpeech, float vadThreshold, CancellationToken ct)
     {
         var clock = Stopwatch.StartNew();
         // Two speech engines behind one recognize() seam. A DIRECTORY is a sherpa-onnx NeMo
@@ -265,6 +267,13 @@ public sealed class Transcriber
             gatedLength = audio.Length;
             return gatedNoise;
         }
+        // A clip the gate turned away is read all the same, for its label only: a failure costs the text, not the clip.
+        async Task<string> ReadNoise(float[] audio)
+        {
+            if (onNotSpeech == null) return "";
+            try { return (await recognize(audio)).Trim(); }
+            catch (Exception ex) { log?.Invoke($"Reading a not-speech clip failed: {ex.Message}"); return ""; }
+        }
         bool AskGate(float[] audio)
         {
             if (notSpeech == null) return false;
@@ -362,11 +371,12 @@ public sealed class Transcriber
             var cuts = Array.Empty<int>();
             if (noise)
             {
-                // The gate turned the whole stretch away: nothing to read, nothing to split.
+                // The gate turned the whole stretch away: not split, but still read, so a wrong call can be put right
+                // when it is labelled (the listener hears it as the sound it is, not as these words).
                 if (eager != null) try { await eager; } catch { /* superseded */ }
                 eager = null;
                 eagerAudio = null;
-                onNotSpeech?.Invoke(audio);
+                onNotSpeech?.Invoke(await ReadNoise(audio), audio);
                 return;
             }
             if (splitTurns != null && turns.Length > 1)
@@ -386,9 +396,10 @@ public sealed class Transcriber
                 {
                     var part = audio[bounds[i]..bounds[i + 1]];
                     // Each voice's run is asked on its own: a sentence and the game audio after it can share a stretch.
-                    if (AskGate(part)) { onNotSpeech?.Invoke(part); continue; }
+                    if (AskGate(part)) { onNotSpeech?.Invoke(await ReadNoise(part), part); continue; }
                     var partText = await recognize(part);
                     if (partText.Trim() is { Length: > 0 } said) { onText(said, part); spoke++; }
+                    else onNotSpeech?.Invoke("", part);   // the speech model found no words in it: a sound
                 }
                 log?.Invoke($"Transcribed {audio.Length / (double)SampleRate:0.0}s of speech in {(clock.Elapsed - started).TotalSeconds:0.0}s, " +
                             $"split into {bounds.Count - 1} voice turns ({spoke} spoke)");
@@ -415,6 +426,7 @@ public sealed class Transcriber
             eager = null;
             eagerAudio = null;
             if (text.Trim() is { Length: > 0 } heardText) onText(heardText, audio);
+            else onNotSpeech?.Invoke("", audio);   // the speech model found no words in it: a sound
         }
 
     }

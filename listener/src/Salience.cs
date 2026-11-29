@@ -25,6 +25,7 @@ public class Salience
     long windowFrom = -1;           // first percept id in the current window
     long windowTo = -1;             // last percept id in the current window
     string? lastSpeaker;
+    string? lastSound;              // the last not-speech clip's sound, so only a change scores
     DateTime lastSpeechAt = DateTime.MinValue;
     DateTime lastNoticeAt = DateTime.MinValue;
 
@@ -77,6 +78,18 @@ public class Salience
     /// <summary>Score a scene-change percept (webcam or desktop context shift).</summary>
     public (long From, long To, float Score)? AddScene(long perceptId)
         => Accumulate(0.4f, perceptId, DateTime.UtcNow);
+
+    /// <summary>
+    /// Score one clip heard as a sound, not speech (named by the sound tagger, or null when it could name nothing). A
+    /// different sound from the last one scores as a scene change; the same one again only joins the window, or an hour
+    /// of music would boil the pot on its own.
+    /// </summary>
+    public (long From, long To, float Score)? AddSound(string? sound, long perceptId)
+    {
+        var changed = sound != null && !string.Equals(sound, lastSound, StringComparison.OrdinalIgnoreCase);
+        if (sound != null) lastSound = sound;
+        return Accumulate(changed ? 0.4f : 0f, perceptId, DateTime.UtcNow);
+    }
 
     (long From, long To, float Score)? Accumulate(float score, long perceptId, DateTime now)
     {

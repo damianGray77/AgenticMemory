@@ -89,7 +89,7 @@ and voice enrollment (step 4) are always manual.
   before you labelled them; the largest lead wins when two do). The fingerprints come back the same
   way if they clearly beat it. The log says each time it changes hands. Claude's own voice is always the fingerprints' call. A trained guess under
   `SpeakerTrainedBar` (0.70) is tagged `other`. The trained candidate's tags are its classes in
-  lower case: a name, `other`, or `not speech` (kept as a percept, never answered, no salience).
+  lower case: a name, `other`, or `not speech` (heard as a sound, below; never answered).
   Only your own voice wakes the responder (with `ResponderRequireKnown`); every other name is
   treated as `other` is. When the trained candidate is only unsure (under the bar), the
   fingerprints' call stands for that gate: the tag says `other`, but your speech is still answered
@@ -101,14 +101,26 @@ and voice enrollment (step 4) are always manual.
   a game, music, the room). The speech gate stands behind it. It is a two-class layer
   (`Speech`, `Not speech`) over the home-built describer's prints, trained on every labelled clip
   but `Unclear`, short clips included, and retrained a minute after the labels change. A clip it
-  gives `SpeechGateBar` (0.90) or more of being not speech is never transcribed and makes no
-  percept. It is kept for the labelling window with no text, so labelling it corrects the gate. On
+  gives `SpeechGateBar` (0.90) or more of being not speech is heard as a sound (below), never as
+  words. It is still transcribed, but only for the labelling window, where it is kept with that text
+  so labelling it corrects the gate and any words in it can be put right. On
   those labels (trained on the earlier 60%, tested on the later 40%), 0.90 turned away 76% of the
   noise and 1.8% of the speech (7 of 385 clips, none addressed to Claude); 0.95 turned away 62% and
   0.8%. The gate never acts during a conversation, or before it has been trained (it needs the
   home-built describer). With it on, a lower `VadThreshold` (0.35 on that machine) hears quieter,
   farther speech, and the gate turns away the extra noise that lets in. The sound tagger hears
   the whole room either way.
+- Clips that are not speech are heard as sounds. A clip the gate turns away, one the trained
+  candidate tags `not speech`, one the speech model finds no words in, and one whose whole text is
+  a `HallucinationFilter` phrase or a repetition loop each become a `sound` percept named by YAMNet
+  for that clip alone ("Music", "Speech; Music", or "unidentified sound"), whatever its length:
+  the strongest labels at or above `SoundThreshold`, else the single strongest at 0.05 or more.
+  Only room tone (`ClipSoundIgnore`) is left out, so "Speech" here means voices too faint or muddy
+  to make out. The speech model's words stay with the clip in the labelling window, never in the
+  percept. A change of sound from one such clip to the next adds a scene change's salience; the
+  same sound again adds none. On one machine, 200 such clips from a day came out 40% "Speech", 30%
+  "Music", the rest animals, a heartbeat, a car and the like. Separately, the sound tagger still
+  writes one `sound` percept per change of the room's scene, held `SoundHoldSeconds` (10 s).
 - The self-hearing protections (it leaves the mic open while speaking, for barge-in) are not
   settings: while its TTS plays plus a 4 s echo tail (counted from when the speech was heard, not
   from when its transcription finished), anything scoring close to its own voiceprint is tagged
