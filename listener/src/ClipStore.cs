@@ -105,9 +105,10 @@ public sealed class ClipStore
 
     /// <summary>
     /// Loads the home-built describer (a describer.dll model file; logged and left off when it or the dll is missing,
-    /// or when the database has no voice_prints table yet).
+    /// or when the database has no voice_prints table yet). onNpu: run it on the NPU when the machine has one that
+    /// takes it (its prints match the CPU's to a cosine of 0.99999, so both share the model's tag).
     /// </summary>
-    public void OpenHome(string modelPath)
+    public void OpenHome(string modelPath, bool onNpu)
     {
         if (!File.Exists(modelPath)) { _log($"Clip store: no home-built describer at {modelPath}; the home-trained candidate is off."); return; }
         lock (_gate)
@@ -122,14 +123,14 @@ public sealed class ClipStore
         }
         try
         {
-            if (HomeDescriber.des_version() < 1) throw new InvalidOperationException("too old");
-            var handle = HomeDescriber.des_load(modelPath);
+            if (HomeDescriber.des_version() < 2) throw new InvalidOperationException("describer.dll too old");
+            var handle = HomeDescriber.des_load_on(modelPath, onNpu ? 0 : 1);
             if (handle == IntPtr.Zero) throw new InvalidDataException("not a describer model");
             using var sha = System.Security.Cryptography.SHA256.Create();
             using (var f = File.OpenRead(modelPath)) _homeTag = "home-" + Convert.ToHexString(sha.ComputeHash(f))[..12].ToLowerInvariant();
             _homeDim = HomeDescriber.des_dim(handle);
             _home = handle;
-            _log($"Clip store: home-built describer {_homeTag} ({_homeDim} numbers) from {modelPath}.");
+            _log($"Clip store: home-built describer {_homeTag} ({_homeDim} numbers) from {modelPath}, on the {HomeDevice()}.");
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException
                                        or InvalidOperationException or InvalidDataException or IOException)
@@ -137,6 +138,15 @@ public sealed class ClipStore
             _homeTag = null;
             _log($"Clip store: home-built describer not loaded ({ex.Message}); the home-trained candidate is off.");
         }
+    }
+
+    /// <summary>Where the home-built describer runs ("NPU (...)" or "CPU (...)"), or null when it is off.</summary>
+    public string? HomeDevice()
+    {
+        if (_homeTag == null) return null;
+        var buf = new System.Text.StringBuilder(256);
+        HomeDescriber.des_device(_home, buf, buf.Capacity);
+        return buf.ToString();
     }
 
     /// <summary>The home-built describer's unit voiceprint of a clip (samples in [-1, 1]), or null when it is off or the
@@ -772,14 +782,20 @@ static class VoiceId
         out float score, out float bar);
 }
 
-/// <summary>describer.dll (listener\describer, C++): the home-built describer, on the CPU.</summary>
+/// <summary>describer.dll (listener\describer, C++): the home-built describer, on the NPU when the machine has one
+/// that takes it (through DirectML), else on the CPU.</summary>
 static class HomeDescriber
 {
     [DllImport("describer", CallingConvention = CallingConvention.Cdecl)]
     public static extern int des_version();
 
+    /// <summary>device: 0 the NPU when there is one, else the CPU; 1 the CPU only (version 2).</summary>
     [DllImport("describer", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
-    public static extern IntPtr des_load(string path);
+    public static extern IntPtr des_load_on(string path, int device);
+
+    /// <summary>Where the network runs, as text (version 2).</summary>
+    [DllImport("describer", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    public static extern int des_device(IntPtr handle, System.Text.StringBuilder buf, int n);
 
     [DllImport("describer", CallingConvention = CallingConvention.Cdecl)]
     public static extern int des_dim(IntPtr handle);

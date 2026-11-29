@@ -4,7 +4,8 @@
 //   prep <dir> <out> [threads]   decode a collection and write its feature store <out>.feat / <out>.tsv
 //   gradcheck [gpu]              every gradient against finite differences, on a tiny network
 //   compare                      the graphics card backend against the CPU one, on one training step
-//   prints <model> <list> <out> [cpu]  voiceprints for WAV clips: list lines "id<TAB>path", out lines "id<TAB>hex"
+//   prints <model> <list> <out> [cpu|npu]  voiceprints for WAV clips: list lines "id<TAB>path", out lines "id<TAB>hex"
+//                                (default the graphics card; npu: the frame layers on the NPU, the rest on the CPU)
 //   noise-prep <list> <out>      a noise store from WAV clips (list as for prints), for training to mix in
 //   train <store> <model> [key value]...
 //       steps, batch, frames, lr, wd, channels, speakers, utterances, cpu (1 = train on the CPU),
@@ -13,7 +14,7 @@
 #include "prep.h"
 #include "train.h"
 
-int clip_prints(Backend* be, const wchar_t* model, const wchar_t* list, const wchar_t* out);
+int clip_prints(Backend* be, const wchar_t* model, const wchar_t* list, const wchar_t* out, bool npu);
 int noise_prep(const wchar_t* list, const wchar_t* out);
 
 #include <cstdio>
@@ -39,8 +40,9 @@ int wmain(int argc, wchar_t** argv) {
     if (!wcscmp(cmd, L"compare")) return compare_backends();
     if (!wcscmp(cmd, L"noise-prep") && argc >= 4) return noise_prep(argv[2], argv[3]);
     if (!wcscmp(cmd, L"prints") && argc >= 5) {
-        Backend* be = argc >= 6 && !wcscmp(argv[5], L"cpu") ? cpu_backend() : cuda_backend();
-        return clip_prints(be ? be : cpu_backend(), argv[2], argv[3], argv[4]);
+        bool npu = argc >= 6 && !wcscmp(argv[5], L"npu");
+        Backend* be = argc >= 6 && (npu || !wcscmp(argv[5], L"cpu")) ? cpu_backend() : cuda_backend();
+        return clip_prints(be ? be : cpu_backend(), argv[2], argv[3], argv[4], npu);
     }
     if (!wcscmp(cmd, L"train") && argc >= 4) {
         TrainOptions o;

@@ -189,6 +189,34 @@ void Net::embed(float* x, int B, int T, float* out) {
     _be->download(out, _layers[5].y, (size_t)B * _cfg.embed);
 }
 
+std::vector<Net::FrameLayer> Net::frame_layers() const {
+    std::vector<FrameLayer> out;
+    auto get = [&](std::vector<float>& v, const float* p, size_t n) { v.resize(n); _be->download(v.data(), p, n); };
+    for (int l = 0; l < 5; l++) {
+        const Layer& L = _layers[l];
+        FrameLayer F;
+        F.off = L.off;
+        F.in = L.in;
+        F.out = L.out;
+        get(F.W, L.W->p, L.W->n);
+        get(F.b, L.b->p, L.out);
+        get(F.mean, L.rmean, L.out);
+        get(F.var, L.rvar, L.out);
+        get(F.gamma, L.gamma->p, L.out);
+        get(F.beta, L.beta->p, L.out);
+        out.push_back(std::move(F));
+    }
+    return out;
+}
+
+void Net::embed_tail(const float* y5, int tout, float* out) {
+    ensure(1, tout + receptive());
+    _be->upload(_layers[4].y, y5, (size_t)tout * _cfg.pool);
+    _be->stats_pool(_layers[4].y, _pooled, 1, tout, _cfg.pool);
+    layer_forward(_layers[5], _pooled, 1, false);
+    _be->download(out, _layers[5].y, _cfg.embed);
+}
+
 bool Net::save(const wchar_t* path) const {
     FILE* f = _wfopen(path, L"wb");
     if (!f) return false;

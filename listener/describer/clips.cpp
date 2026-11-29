@@ -3,8 +3,11 @@
 #include "backend.h"
 #include "features.h"
 #include "net.h"
+#include "npu.h"
 
+#include <chrono>
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -49,10 +52,21 @@ static bool read_wav(const wchar_t* path, std::vector<float>* out, std::string* 
 }
 
 // list: lines "id<TAB>wav path"; out: lines "id<TAB>hex of float32 unit voiceprint" (as voice_clips.voiceprint).
-int clip_prints(Backend* be, const wchar_t* model, const wchar_t* list, const wchar_t* outPath) {
+// npu: the frame layers on the NPU (npu.cpp), the rest on be.
+int clip_prints(Backend* be, const wchar_t* model, const wchar_t* list, const wchar_t* outPath, bool npu) {
     std::string err;
     Net* net = Net::load(be, model, &err);
     if (!net) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    std::unique_ptr<NpuFrames> frames;
+    if (npu) {
+        auto t0 = std::chrono::steady_clock::now();
+        frames = NpuFrames::open(*net, &err);
+        if (!frames) { fprintf(stderr, "NPU: %s\n", err.c_str()); return 1; }
+        printf("NPU: %s, graphs ready in %.1f s\n", frames->adapter().c_str(),
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    double busy = 0;
+    int onNpu = 0;
     FILE* in = _wfopen(list, L"rb");
     FILE* out = _wfopen(outPath, L"wb");
     if (!in || !out) { fprintf(stderr, "cannot open the list or the output\n"); return 1; }
@@ -75,10 +89,9 @@ int clip_prints(Backend* be, const wchar_t* model, const wchar_t* list, const wc
         int T = fb.compute(samples.data(), (int)samples.size(), &feats);
         if (T < net->receptive() + 2) { failed++; continue; }
         for (auto& v : feats) v = dequantise(quantise(v));     // exactly what training saw
-        float* x = be->alloc(feats.size());
-        be->upload(x, feats.data(), feats.size());
-        net->embed(x, 1, T, print.data());
-        be->free(x);
+        auto t0 = std::chrono::steady_clock::now();
+        if (embed_clip(net, frames.get(), feats, T, print.data())) onNpu++;
+        busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         double n = 0;
         for (float v : print) n += (double)v * v;
         n = std::sqrt(n) + 1e-12;
@@ -95,7 +108,9 @@ int clip_prints(Backend* be, const wchar_t* model, const wchar_t* list, const wc
     fclose(in);
     fclose(out);
     delete net;
-    printf("%d voiceprints written, %d clips skipped\n", done, failed);
+    printf("%d voiceprints written, %d clips skipped; the network took %.1f ms a clip%s\n", done, failed,
+           done ? 1000 * busy / done : 0.0, npu ? (std::string(", ") + std::to_string(onNpu) + " on the NPU").c_str() : "");
+    frames.reset();
     return 0;
 }
 

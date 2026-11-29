@@ -79,9 +79,9 @@
         'voiceid\labels_store.cpp'
         'voiceid\labeller.cpp'
         'voiceid\voiceid_test.cpp'
-        # The home-built describer (C++, CUDA for training): describer\build.ps1 -DllOnly builds
-        # describer.dll into bin\, which Listener.exe loads with models\describer.model (trained with
-        # describer.exe, kept outside the repo). No tokens in these.
+        # The home-built describer (C++, CUDA for training, DirectML for the NPU): describer\build.ps1
+        # -DllOnly builds describer.dll into bin\, which Listener.exe loads with models\describer.model
+        # (trained with describer.exe, kept outside the repo). No tokens in these.
         'describer\build.ps1'
         'describer\api.cpp'
         'describer\backend.h'
@@ -96,6 +96,8 @@
         'describer\main.cpp'
         'describer\net.h'
         'describer\net.cpp'
+        'describer\npu.h'
+        'describer\npu.cpp'
         'describer\prep.h'
         'describer\prep.cpp'
         'describer\train.h'

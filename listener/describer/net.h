@@ -39,10 +39,23 @@ public:
     // Voiceprints [B, embed] for B crops of T frames (inference statistics); x is changed (mean normalisation).
     void embed(float* x, int B, int T, float* out);
 
+    // For running the frame layers elsewhere (npu.cpp): each of the five frame layers' splice offsets, sizes and
+    // weights as host copies. W is [out, k * in] (row o: the k spliced frames' inputs in turn), then the inference
+    // batch normalisation (running mean, running variance, gamma, beta; epsilon 1e-5). Applied after ReLU.
+    struct FrameLayer {
+        std::vector<int> off;
+        int in = 0, out = 0;
+        std::vector<float> W, b, mean, var, gamma, beta;
+    };
+    std::vector<FrameLayer> frame_layers() const;
+    // The rest of embed, from the last frame layer's output y5 [tout, pool] (host): pooling and the embedding layer.
+    void embed_tail(const float* y5, int tout, float* out);
+
     bool save(const wchar_t* path) const;
     static Net* load(Backend* be, const wchar_t* path, std::string* error);
 
     std::vector<Param>& params() { return _params; }
+    Backend* backend() const { return _be; }
     const NetConfig& config() const { return _cfg; }
     int receptive() const { return 14; }    // frames consumed by the splices (2+2+2+2+3+3)
     float margin = 0.2f, scale = 30.0f;

@@ -217,19 +217,20 @@ rule) are provisional, to be settled by measurement on real voices.
 The installed describer (WeSpeaker, through sherpa-onnx) turns a clip into a 256-number voiceprint
 and was trained by someone else on other people's audio. `describer\` is its home-built
 replacement, written from scratch with no dependency beyond Windows and, for training on the
-graphics card, the CUDA toolkit. It joins the listener as one more candidate, `home-trained`, with
+graphics card, the CUDA toolkit. It is trained on the graphics card and runs on the NPU. It joins the listener as one more candidate, `home-trained`, with
 its own trust rating, and names the voices only if it earns it (`SpeakerDecider`).
 
 In the listener:
 
-- `describer.dll` (built by `describer\build.ps1 -DllOnly`, CPU only, needs nothing but Windows)
-  sits in `bin\`. `HomeDescriber` in `listener.json` names the model under `models\` (default
-  `describer.model`); with no model there, the candidate is simply off.
+- `describer.dll` (built by `describer\build.ps1 -DllOnly`, needs nothing but Windows and an AVX2
+  processor) sits in `bin\`. `HomeDescriber` in `listener.json` names the model under `models\`
+  (default `describer.model`); with no model there, the candidate is simply off.
+- It runs on the NPU when the machine has one that takes it (`HomeDescriberOnNpu`, on by
+  default; the log's "home-built describer" line says where it runs), else on one CPU core.
 - Each clip of a second or more gets a home-built print beside the WeSpeaker one, in
-  `voice_prints` (clip, model tag, print), made on one CPU core in about 25 ms for a few seconds
-  of speech (an AVX2 kernel for the layers' matrix products; older processors fall back to plain
-  loops). The tag is `home-` and the start of the model file's
-  SHA-256, so a retrained model never mixes with an old one's prints.
+  `voice_prints` (clip, model tag, print). The tag is `home-` and the start of the model file's
+  SHA-256, so a retrained model never mixes with an old one's prints. NPU and CPU prints agree to
+  a cosine of 0.99999, so they share the tag.
 - In the background the daemon gives earlier clips their prints from their WAVs (newest first, up
   to 50 s a minute), then trains `home-trained` on them as it does `wespeaker-trained`.
 - Clips heard before it was installed are already labelled, so their guesses would not be honest
@@ -262,8 +263,28 @@ named far more of them.
     while that program's window is in front; nothing pauses it by default.
   - The feature store is mapped rather than read in, so the 960-hour one (28 GB) takes memory only
     as training touches it.
-- `clips.cpp`: `describer prints <model> <list> <out>` makes voiceprints for the listener's WAV
-  clips, so both describers can be scored on the same labelled clips.
+- `npu.cpp`: the five frame layers on the NPU, through DirectML (part of Windows), as one
+  float16 graph per chunk size, compiled at load (about a second). What the Intel NPU's driver
+  takes shaped it:
+  - no float32;
+  - no single operators, only compiled graphs;
+  - convolutions only with weights DirectML holds;
+  - no batch normalisation, no ReLU on its own, no dilation.
+
+  So each layer is a plain convolution over its whole span (zeros between the taps) with ReLU
+  fused, and each batch normalisation is folded into the next layer's weights; the last one, the
+  pooling and the embedding layer run on the CPU. Long clips go through in chunks that overlap by
+  the receptive field, so the result is exact. Each chunk size's commands are recorded once and
+  re-run (recording a dispatch cost this driver milliseconds of CPU).
+
+  On one machine (Intel AI Boost, Core Ultra 9 285K), over 1,191 clips:
+
+  | | NPU | one CPU core |
+  |---|---|---|
+  | The network, per clip | 10 ms | 23 ms |
+  | Whole process CPU, per clip (WAV reading and features included) | 6.4 ms | 24.1 ms |
+- `clips.cpp`: `describer prints <model> <list> <out> [cpu|npu]` makes voiceprints for the
+  listener's WAV clips, so both describers can be scored on the same labelled clips.
 
 Build: `describer\build.ps1 -OutDir <dir>` (MSVC, plus nvcc for the graphics card backend unless
 `-NoCuda`). Collections, feature stores and models are large and stay outside the repo (on F:).

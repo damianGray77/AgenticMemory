@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
-    Build describer.dll (the home-built voice describer for the listener, CPU only) and describer.exe (its tools:
-    FLAC decoding, feature preparation, training),
+    Build describer.dll (the home-built voice describer for the listener: the NPU through DirectML, else the CPU)
+    and describer.exe (its tools: FLAC decoding, feature preparation, training),
     with MSVC and, for the graphics card backend, the CUDA toolkit (nvcc, static runtime). Nothing else beyond
-    Windows itself (bcrypt for the MD5 check, user32 to see which window is in front).
+    Windows itself (bcrypt for the MD5 check, user32 to see which window is in front, DirectML/D3D12/DXCore for
+    the NPU).
     Keep this file ASCII-only (Windows PowerShell 5.1 reads BOM-less scripts as ANSI).
 .PARAMETER NoCuda
     Leave out the graphics card backend (CUDA). Without it, or without nvcc on the path, training runs on the CPU.
@@ -44,20 +45,24 @@ function Invoke-Tool([string] $Exe, [string[]] $ToolArgs) {
     if ($code -ne 0) { throw "$Exe failed (exit $code)" }
 }
 
+# The NPU (npu.cpp) goes through DirectML, which is part of Windows (with D3D12 and DXCore): delay-loaded, so the
+# programs start without them and npu.cpp loads them from System32 only when the NPU is asked for.
+$npuLibs = @('dxcore.lib', 'd3d12.lib', 'directml.lib', 'delayimp.lib', '/DELAYLOAD:dxcore.dll', '/DELAYLOAD:d3d12.dll', '/DELAYLOAD:DirectML.dll')
+
 try {
     # describer.dll, for the listener: the network on the CPU, one thread (no OpenMP runtime to ship), no CUDA.
     $dllObj = Join-Path $obj 'dll'
     New-Item -ItemType Directory -Force -Path $dllObj | Out-Null
     $dllFlags = @($cflags | Where-Object { $_ -ne '/openmp:llvm' -and $_ -notlike '/Fo*' }) + "/Fo$dllObj\"
-    $dllSources = @('api.cpp', 'net.cpp', 'cpu_backend.cpp', 'features.cpp', 'cuda_stub.cpp') | ForEach-Object { Join-Path $here $_ }
+    $dllSources = @('api.cpp', 'net.cpp', 'cpu_backend.cpp', 'features.cpp', 'npu.cpp', 'cuda_stub.cpp') | ForEach-Object { Join-Path $here $_ }
     Invoke-Tool 'cl.exe' ($dllFlags + $dllSources)
     $dllObjs = Get-ChildItem -LiteralPath $dllObj -Filter *.obj | ForEach-Object { $_.FullName }
-    Invoke-Tool 'link.exe' (@('/nologo', '/DLL', '/INCREMENTAL:NO', '/OPT:REF', '/OPT:ICF', "/OUT:$OutDir\describer.dll", "/IMPLIB:$dllObj\describer.lib") + $dllObjs)
+    Invoke-Tool 'link.exe' (@('/nologo', '/DLL', '/INCREMENTAL:NO', '/OPT:REF', '/OPT:ICF', "/OUT:$OutDir\describer.dll", "/IMPLIB:$dllObj\describer.lib") + $dllObjs + $npuLibs)
     Write-Host "built $OutDir\describer.dll"
     if ($DllOnly) { return }
 
     $sources = Get-ChildItem -LiteralPath $here -Filter *.cpp | Where-Object { $_.Name -ne 'api.cpp' } | ForEach-Object { $_.FullName }
-    $libs = @('bcrypt.lib', 'user32.lib')
+    $libs = @('bcrypt.lib', 'user32.lib') + $npuLibs
     $useCuda = -not $NoCuda -and $env:CUDA_PATH -and (Get-Command nvcc.exe -ErrorAction SilentlyContinue)
     if ($useCuda) {
         # The graphics card backend: sm_120 is the RTX 50 series. Static CUDA runtime, so describer.exe needs only the driver.

@@ -171,7 +171,8 @@ if (args.Length >= 3 && args[0].Equals("clip-prints", StringComparison.OrdinalIg
     var store = ClipStore.Open(printsDb, new object(), string.IsNullOrWhiteSpace(config.ClipFolder) ? Path.Combine(Root, "clips") : config.ClipFolder,
         0, false, Console.Error.WriteLine);
     if (store == null) { Environment.ExitCode = 2; return; }
-    if (!string.IsNullOrWhiteSpace(config.HomeDescriber)) store.OpenHome(Path.Combine(Root, "models", config.HomeDescriber));
+    // A few clips: the CPU, which needs no graphs compiled (and leaves the NPU to the daemon).
+    if (!string.IsNullOrWhiteSpace(config.HomeDescriber)) store.OpenHome(Path.Combine(Root, "models", config.HomeDescriber), onNpu: false);
     using var printer = new SpeakerId(Path.Combine(Root, "models", config.SpeakerModel), Path.Combine(Root, "voices"), config.SpeakerThreshold, null);
     Console.WriteLine(store.Describe(args.Skip(2).Select(long.Parse), printer));
     return;
@@ -494,7 +495,8 @@ if (config.ClipsEnabled)
             config.ClipScoreShare, config.ClipDeleteLabelledAudio, Log);
     }
     catch (Exception ex) { Log($"Clip store unavailable: {ex.Message}"); }
-if (clipStore != null && !string.IsNullOrWhiteSpace(config.HomeDescriber)) clipStore.OpenHome(Path.Combine(Root, "models", config.HomeDescriber));
+if (clipStore != null && !string.IsNullOrWhiteSpace(config.HomeDescriber))
+    clipStore.OpenHome(Path.Combine(Root, "models", config.HomeDescriber), config.HomeDescriberOnNpu);
 clipStore?.ConfigureDecider(config.SpeakerDecider, config.SpeakerTrainedBar);
 clipStore?.StartTraining(CancellationToken.None);
 
@@ -1430,6 +1432,9 @@ sealed class Config
     /// <summary>The home-built describer's model (listener\describer, loaded by describer.dll), under models\; empty or
     /// missing: the home-trained candidate is off.</summary>
     public string HomeDescriber { get; set; } = "describer.model";
+    /// <summary>Run the home-built describer on the NPU when the machine has one that takes it (through DirectML);
+    /// false, or no such NPU: the CPU.</summary>
+    public bool HomeDescriberOnNpu { get; set; } = true;
     /// <summary>Kokoro v1.0 speaker id (the full 54-voice map prints in the harness/model log).
     /// Favorites: 3 af_heart, 10 af_sky, 16 am_michael, 24 bm_daniel, 25 bm_fable.</summary>
     public int TtsVoice { get; set; } = 3;
