@@ -11,11 +11,12 @@
       2. Files      home\*                -> the Claude config folder (~\.claude)
                     consolidator-runner\* -> the consolidation runner folder (C:\Tools\consolidator)
                     reflector-runner\*    -> the reflection runner folder (C:\Tools\reflector)
-                    listener\src\*        -> the voice listener folder (C:\Tools\listener), built
-                    with the dotnet SDK when it is installed (-SkipListener to leave it out), and
-                    its voice identification pieces with MSVC when Visual Studio's C++ tools are;
-                    the downloaded speech models stay manual -- see listener\README.md
       3. Database   create or update the database file: tables, full-text indexes, seed rows, views
+      3b. Listener  listener\src\* -> the voice listener folder (C:\Tools\listener), built
+                    with the dotnet SDK when it is installed (-SkipListener to leave it out), and
+                    its voice identification pieces with MSVC when Visual Studio's C++ tools are.
+                    After the database, because the listener checks for its tables only when it
+                    starts. The downloaded speech models stay manual -- see listener\README.md
       4. Settings   SessionStart/SessionEnd hooks in ~\.claude\settings.json, and Claude Code's
                     built-in auto memory turned off (the database replaces it)
       5. Optional   the 3-hourly judgment-tier consolidation task (-RegisterConsolidationTask),
@@ -97,6 +98,60 @@ $memdb = Join-Path $ClaudeHome 'bin\memdb.exe'
 
 function Write-Step([string] $Message) { Write-Host ''; Write-Host "== $Message" -ForegroundColor Cyan }
 function Write-Item([string] $State, [string] $What) { Write-Host ("   {0,-10} {1}" -f $State, $What) }
+
+# Stops the running listener (it holds bin\Listener.exe locked) and returns whether one ran. Each Listener.exe
+# goes with the launchers above it that name the listener folder in their command line -- the task's conhost, or
+# a launcher script that would only start it again, which Register-ScheduledTask -Force leaves running -- and
+# with everything below it: the voice brain and noticer claude sessions, which Stop-Process alone leaves behind.
+# A voice task in progress is waited for first, up to WaitMinutes: stopped mid-run, its work is cut off and its
+# voice_tasks row never gets a result.
+function Stop-Listener([string] $Root, [string] $TaskName, [double] $WaitMinutes) {
+    # Native stderr redirected under 'Stop' is a terminating error in Windows PowerShell, and taskkill /T
+    # writes to stderr whenever a child exits before it gets there.
+    $ErrorActionPreference = 'Continue'
+    $rootDir = $Root.TrimEnd('\') + '\'
+    $listeners = @(Get-CimInstance Win32_Process -Filter "Name = 'Listener.exe'" | Where-Object {
+        -not $_.ExecutablePath -or $_.ExecutablePath.StartsWith($rootDir, [StringComparison]::OrdinalIgnoreCase) })
+    if ($listeners.Count -eq 0) { return $false }
+
+    # Worker.cs runs each task as cmd /c claude -p ... --permission-mode auto --name "<title>", then hands the
+    # session to the desktop app with cmd /c claude --desktop --resume; the brain and noticer use neither.
+    $deadline = (Get-Date).AddMinutes($WaitMinutes)
+    $announced = @{}
+    while ($true) {
+        $running = @(foreach ($l in $listeners) {
+            Get-CimInstance Win32_Process -Filter "ParentProcessId = $($l.ProcessId) AND Name = 'cmd.exe'" |
+                Where-Object { $_.CommandLine -match '--permission-mode auto|--desktop --resume' } })
+        if ($running.Count -eq 0) { break }
+        if ((Get-Date) -gt $deadline) {
+            Write-Warning "A voice task was still running after $WaitMinutes minutes; it is stopped with the listener."
+            break
+        }
+        foreach ($t in $running) {
+            if ($announced.ContainsKey($t.ProcessId)) { continue }
+            $announced[$t.ProcessId] = $true
+            $title = if ($t.CommandLine -match '--name\s+"?([^"]+)') { $Matches[1].Trim() } else { 'its hand-off to the desktop app' }
+            Write-Item 'waiting' "for the voice task to finish (up to $WaitMinutes min): $title"
+        }
+        Start-Sleep -Seconds 5
+    }
+
+    $tops = foreach ($p in $listeners) {
+        $top = $p
+        while ($true) {
+            $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $($top.ParentProcessId)"
+            # A parent younger than its child is an unrelated process that reused an exited parent's id.
+            if (-not $parent -or $parent.CreationDate -gt $top.CreationDate -or -not $parent.CommandLine -or
+                $parent.CommandLine.IndexOf($rootDir, [StringComparison]::OrdinalIgnoreCase) -lt 0) { break }
+            $top = $parent
+        }
+        $top.ProcessId
+    }
+    schtasks /end /tn $TaskName 2>$null | Out-Null
+    foreach ($id in @($tops | Sort-Object -Unique)) { taskkill /PID $id /T /F 2>$null | Out-Null }
+    Start-Sleep -Seconds 2
+    return $true
+}
 
 # =============================================================================================
 # Inputs
@@ -256,99 +311,6 @@ if (-not $SkipFiles) {
 }
 
 # =============================================================================================
-# 2b. Voice listener (source + build; the downloaded speech models stay manual)
-# =============================================================================================
-if (-not $SkipFiles -and -not $SkipListener) {
-    Write-Step "Installing the voice listener into $($map.LISTENER_ROOT_WIN)"
-    foreach ($rel in $manifest.Listener) {
-        $text = Expand-Template (Join-Path $repo "listener\$rel")
-        Write-Item (Set-InstalledFile (Join-Path $ListenerRoot $rel) $text $ListenerRoot) $rel
-    }
-    # The config is personal, per-machine tuning: seeded from the template once, never overwritten.
-    $listenerConfig = Join-Path $ListenerRoot 'listener.json'
-    if (Test-Path -LiteralPath $listenerConfig) { Write-Item 'kept' 'listener.json' }
-    else {
-        Write-Utf8 $listenerConfig (Expand-Template (Join-Path $repo 'listener\listener.template.json'))
-        Write-Item 'created' 'listener.json (from listener.template.json -- put your names/jargon in Prompt)'
-    }
-    foreach ($d in @('logs', 'models')) { New-Item -ItemType Directory -Force -Path (Join-Path $ListenerRoot $d) | Out-Null }
-    # Source files the listener no longer has (an old install's copy would still be compiled).
-    foreach ($rel in @('src\SpeakerId.cs')) {
-        $old = Join-Path $ListenerRoot $rel
-        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old; Write-Item 'removed' $rel }
-    }
-    # The home-built describer's model is the one model the repo carries (it is ours; the others are
-    # downloads). Copied when missing; one already there is kept, as a model trained on this machine may be.
-    $desModel = Join-Path $ListenerRoot 'models\describer.model'
-    $repoModel = Join-Path $repo 'listener\describer\describer.model'
-    if (-not (Test-Path -LiteralPath $desModel)) {
-        Copy-Item -LiteralPath $repoModel -Destination $desModel
-        Write-Item 'copied' 'models\describer.model'
-    } elseif ((Get-FileHash -LiteralPath $desModel).Hash -ne (Get-FileHash -LiteralPath $repoModel).Hash) {
-        Write-Item 'kept' 'models\describer.model (differs from the repo''s)'
-    }
-
-    if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
-        Write-Warning "dotnet SDK not found: listener source installed but not built. Install the .NET 10 SDK, then: dotnet publish $ListenerRoot\src -c Release -o $ListenerRoot\bin"
-    } else {
-        # A running daemon holds bin\Listener.exe locked; stop it for the publish and restart after.
-        $wasRunning = [bool](Get-Process -Name Listener -ErrorAction SilentlyContinue)
-        if ($wasRunning) {
-            schtasks /end /tn $ListenerTaskName 2>$null | Out-Null
-            Stop-Process -Name Listener -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
-        }
-        & dotnet publish (Join-Path $ListenerRoot 'src') -c Release -o (Join-Path $ListenerRoot 'bin') -v q | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Listener build failed; run: dotnet build $ListenerRoot\src -c Release" }
-        Write-Item 'built' 'bin\Listener.exe'
-        # The labelling window (VoiceLabeller.exe, with voiceid.dll) and describer.dll need MSVC. Optional:
-        # without them the listener runs, but names no voices (the home-trained candidate needs describer.dll
-        # and labels). Built in its own process so vcvars64's environment stays out of this one; still inside
-        # the stopped-daemon window, because Listener.exe holds describer.dll open. An open VoiceLabeller.exe
-        # (links the code statically) blocks only its own replacement.
-        $vidBuild = Join-Path $ListenerRoot 'voiceid\build.ps1'
-        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-        if (-not (Test-Path -LiteralPath $vswhere)) {
-            Write-Warning "Visual Studio C++ tools not found: VoiceLabeller.exe and describer.dll not built (the listener still runs, but names no voices). Install the 'Desktop development with C++' workload, then re-run."
-        } else {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File $vidBuild -OutDir (Join-Path $ListenerRoot 'bin') -Test | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "voiceid build failed (is VoiceLabeller.exe open?); the listener still runs. Retry: powershell -File $vidBuild -OutDir $ListenerRoot\bin -Test"
-            } else { Write-Item 'built' 'bin\voiceid.dll, bin\VoiceLabeller.exe' }
-            # The home-built describer's dll (no CUDA needed; the NPU through DirectML when there is one). It runs
-            # with models\describer.model (HomeDescriber, copied above); without it no voice is named.
-            $desBuild = Join-Path $ListenerRoot 'describer\build.ps1'
-            & powershell -NoProfile -ExecutionPolicy Bypass -File $desBuild -OutDir (Join-Path $ListenerRoot 'bin') -DllOnly | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "describer.dll build failed; the listener still runs, but names no voices. Retry: powershell -File $desBuild -OutDir $ListenerRoot\bin -DllOnly"
-            } else { Write-Item 'built' 'bin\describer.dll' }
-        }
-        if ($RegisterListenerTask) {
-            # conhost --headless: no console window at logon. No time limit (schtasks' default stops a
-            # task after 72 hours), on battery too, one copy only, and back up a minute after a crash.
-            $action = New-ScheduledTaskAction -Execute 'conhost.exe' `
-                -Argument "--headless $(Join-Path $ListenerRoot 'bin\Listener.exe')" -WorkingDirectory $ListenerRoot
-            $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-            $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-                -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
-                -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-            $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-            Register-ScheduledTask -TaskName $ListenerTaskName -Action $action -Trigger $trigger -Settings $taskSettings -Principal $principal `
-                -Description "Claude voice listener (AgenticMemory): transcribes the room into claude_memory percepts. A MUTE file in $ListenerRoot silences capture." `
-                -Force | Out-Null
-            schtasks /run /tn $ListenerTaskName | Out-Null
-            Write-Item 'task' "$ListenerTaskName (at logon; started)"
-        } elseif ($wasRunning) {
-            schtasks /run /tn $ListenerTaskName 2>$null | Out-Null
-            Write-Item 'restarted' $ListenerTaskName
-        }
-    }
-    if (-not (Test-Path -LiteralPath (Join-Path $ListenerRoot 'models\parakeet\encoder.int8.onnx'))) {
-        Write-Warning "Speech models are not under $ListenerRoot\models yet -- the listener cannot run without them. Sources: listener\README.md. Voices are named once clips are labelled in $ListenerRoot\bin\VoiceLabeller.exe."
-    }
-}
-
-# =============================================================================================
 # 3. Database
 # =============================================================================================
 if (-not $SkipDatabase) {
@@ -406,6 +368,100 @@ if (-not $SkipDatabase) {
     Write-Item 'seed' ("{0} reference queries, {1} config rows" -f $row[3], $row[4])
     if ([int]$row[0] -lt $exp.Tables -or [int]$row[1] -lt $exp.FtsIndexes -or [int]$row[2] -lt $exp.Views -or $procs.Count -lt $exp.Procedures) {
         throw 'The database or memdb is missing objects; see above.'
+    }
+}
+
+# =============================================================================================
+# 3b. Voice listener (source + build; the downloaded speech models stay manual)
+# =============================================================================================
+if (-not $SkipFiles -and -not $SkipListener) {
+    Write-Step "Installing the voice listener into $($map.LISTENER_ROOT_WIN)"
+    foreach ($rel in $manifest.Listener) {
+        $text = Expand-Template (Join-Path $repo "listener\$rel")
+        Write-Item (Set-InstalledFile (Join-Path $ListenerRoot $rel) $text $ListenerRoot) $rel
+    }
+    # The config is personal, per-machine tuning: seeded from the template once, never overwritten.
+    $listenerConfig = Join-Path $ListenerRoot 'listener.json'
+    if (Test-Path -LiteralPath $listenerConfig) { Write-Item 'kept' 'listener.json' }
+    else {
+        Write-Utf8 $listenerConfig (Expand-Template (Join-Path $repo 'listener\listener.template.json'))
+        Write-Item 'created' 'listener.json (from listener.template.json -- put your names/jargon in Prompt)'
+    }
+    foreach ($d in @('logs', 'models')) { New-Item -ItemType Directory -Force -Path (Join-Path $ListenerRoot $d) | Out-Null }
+    # Source files the listener no longer has (an old install's copy would still be compiled).
+    foreach ($rel in @('src\SpeakerId.cs')) {
+        $old = Join-Path $ListenerRoot $rel
+        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old; Write-Item 'removed' $rel }
+    }
+    # The home-built describer's model is the one model the repo carries (it is ours; the others are
+    # downloads). Copied when missing; one already there is kept, as a model trained on this machine may be.
+    $desModel = Join-Path $ListenerRoot 'models\describer.model'
+    $repoModel = Join-Path $repo 'listener\describer\describer.model'
+    if (-not (Test-Path -LiteralPath $desModel)) {
+        Copy-Item -LiteralPath $repoModel -Destination $desModel
+        Write-Item 'copied' 'models\describer.model'
+    } elseif ((Get-FileHash -LiteralPath $desModel).Hash -ne (Get-FileHash -LiteralPath $repoModel).Hash) {
+        Write-Item 'kept' 'models\describer.model (differs from the repo''s)'
+    }
+
+    if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+        Write-Warning "dotnet SDK not found: listener source installed but not built. Install the .NET 10 SDK, then: dotnet publish $ListenerRoot\src -c Release -o $ListenerRoot\bin"
+    } else {
+        # A running daemon holds bin\Listener.exe locked; stop it for the publish and restart after.
+        # A voice task is given the worker's own time limit and a minute more: by then the listener has ended it.
+        $workerMinutes = 15
+        try {
+            $configured = (Get-Content -LiteralPath $listenerConfig -Raw | ConvertFrom-Json).WorkerTimeoutMinutes
+            if ($configured) { $workerMinutes = [int] $configured }
+        } catch { }
+        $wasRunning = Stop-Listener $ListenerRoot $ListenerTaskName ($workerMinutes + 1)
+        & dotnet publish (Join-Path $ListenerRoot 'src') -c Release -o (Join-Path $ListenerRoot 'bin') -v q | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Listener build failed; run: dotnet build $ListenerRoot\src -c Release" }
+        Write-Item 'built' 'bin\Listener.exe'
+        # The labelling window (VoiceLabeller.exe, with voiceid.dll) and describer.dll need MSVC. Optional:
+        # without them the listener runs, but names no voices (the home-trained candidate needs describer.dll
+        # and labels). Built in its own process so vcvars64's environment stays out of this one; still inside
+        # the stopped-daemon window, because Listener.exe holds describer.dll open. An open VoiceLabeller.exe
+        # (links the code statically) blocks only its own replacement.
+        $vidBuild = Join-Path $ListenerRoot 'voiceid\build.ps1'
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (-not (Test-Path -LiteralPath $vswhere)) {
+            Write-Warning "Visual Studio C++ tools not found: VoiceLabeller.exe and describer.dll not built (the listener still runs, but names no voices). Install the 'Desktop development with C++' workload, then re-run."
+        } else {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $vidBuild -OutDir (Join-Path $ListenerRoot 'bin') -Test | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "voiceid build failed (is VoiceLabeller.exe open?); the listener still runs. Retry: powershell -File $vidBuild -OutDir $ListenerRoot\bin -Test"
+            } else { Write-Item 'built' 'bin\voiceid.dll, bin\VoiceLabeller.exe' }
+            # The home-built describer's dll (no CUDA needed; the NPU through DirectML when there is one). It runs
+            # with models\describer.model (HomeDescriber, copied above); without it no voice is named.
+            $desBuild = Join-Path $ListenerRoot 'describer\build.ps1'
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $desBuild -OutDir (Join-Path $ListenerRoot 'bin') -DllOnly | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "describer.dll build failed; the listener still runs, but names no voices. Retry: powershell -File $desBuild -OutDir $ListenerRoot\bin -DllOnly"
+            } else { Write-Item 'built' 'bin\describer.dll' }
+        }
+        if ($RegisterListenerTask) {
+            # conhost --headless: no console window at logon. No time limit (schtasks' default stops a
+            # task after 72 hours), on battery too, one copy only, and back up a minute after a crash.
+            $action = New-ScheduledTaskAction -Execute 'conhost.exe' `
+                -Argument "--headless $(Join-Path $ListenerRoot 'bin\Listener.exe')" -WorkingDirectory $ListenerRoot
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+            $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
+                -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+            $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+            Register-ScheduledTask -TaskName $ListenerTaskName -Action $action -Trigger $trigger -Settings $taskSettings -Principal $principal `
+                -Description "Claude voice listener (AgenticMemory): transcribes the room into claude_memory percepts. A MUTE file in $ListenerRoot silences capture." `
+                -Force | Out-Null
+            schtasks /run /tn $ListenerTaskName | Out-Null
+            Write-Item 'task' "$ListenerTaskName (at logon; started)"
+        } elseif ($wasRunning) {
+            schtasks /run /tn $ListenerTaskName 2>$null | Out-Null
+            Write-Item 'restarted' $ListenerTaskName
+        }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $ListenerRoot 'models\parakeet\encoder.int8.onnx'))) {
+        Write-Warning "Speech models are not under $ListenerRoot\models yet -- the listener cannot run without them. Sources: listener\README.md. Voices are named once clips are labelled in $ListenerRoot\bin\VoiceLabeller.exe."
     }
 }
 

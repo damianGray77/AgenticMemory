@@ -66,8 +66,14 @@ downloaded models (step 2) are always manual.
    crash) and starts it. Logs land in `C:\Tools\listener\logs\listener_YYYYMM.log`.
 
    Redeploys must stop the daemon first, or publish fails with the executable locked. Run
-   `schtasks /end /tn ClaudeListener` and then `Stop-Process -Name Listener`. The `/end` alone
-   only stops the `conhost` wrapper, and `Listener.exe` keeps running. `install.ps1` does both.
+   `schtasks /end /tn ClaudeListener` and then `taskkill /IM Listener.exe /T /F`. The `/end` alone
+   only stops the `conhost` wrapper, and `Listener.exe` keeps running; `Stop-Process -Name Listener`
+   stops it but leaves its `claude` children (the voice brain, the noticer) running, which `/T`
+   takes with it -- including a voice task the worker is running, cut off with no result on its
+   row. `install.ps1` waits for a running voice task first (up to `WorkerTimeoutMinutes` and a
+   minute more), then stops the listener this way, along with any launcher script in the listener
+   folder that would start it again. It restarts the listener after updating the database, because
+   the listener checks for its tables only when it starts.
 
 ## Settings worth knowing
 
