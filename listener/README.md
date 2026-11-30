@@ -203,6 +203,72 @@ downloaded models (step 2) are always manual.
   (with the quiet-speech lift, as clips are saved). It prints the speech and room levels before and
   after the lift. Nothing is muted, so the daemon keeps its own clip of the reading to compare.
 
+## Session reports: your Claude Code sessions, said aloud
+
+When a Claude Code session you are running stops, the listener says so at the next quiet moment:
+what it finished, or what it needs from you. When it needs an answer, you can give it out loud.
+
+- **What is reported.** `install.ps1` wires three hooks into `settings.json` once `Listener.exe` is
+  built. They all run `Listener.exe session-hook stop|choice|permission`.
+  - **Stop** (in the background, `asyncRewake`) fires when a turn of `SessionReportMinTurnSeconds`
+    (60 s) or more ends. Quicker back-and-forth is being read on the screen anyway. The report says
+    what was done and what is left. If the session asked you something, it ends with that question
+    and waits for your answer. The question can be the desktop app's next-step question with its
+    buttons, or a question at the end of its last message.
+  - **AskUserQuestion** (PreToolUse) fires when the session asks you to choose. The question stays
+    off the screen while the listener reads it out, and it goes ahead of any other report. The
+    listener must start saying it within 20 s, or the app shows it as usual. That also happens when
+    you are in a conversation with the listener or Do Not Disturb is on.
+  - **Permission prompts** (Notification) are announced, never answered. A spoken "yes" is not
+    permission: speech-to-text and voice naming at the 0.70 bar are not a credential, and a call or a
+    video saying "yes" could approve a command. Answer those on the screen.
+- **How it is said.** A small narrator brain (`SessionNarratorModel`, haiku) turns the session's
+  last message into at most three short sentences and names the session by its folder. It waits for
+  a quiet moment: 10 s with no speech, the listener not talking and not in a conversation, and Do
+  Not Disturb off. Only one report is said at a time.
+  - A newer report from the same session replaces one still waiting.
+  - A report not said within `SessionReportStaleMinutes` (60) is dropped.
+  - A report is also dropped once you have typed into that session.
+- **Answering.** When a report ends in a question, your reply goes to the session word for word. The
+  session is told it came through speech-to-text, so a word may be misheard. The window for a reply
+  is the usual conversation window (`ConversationSeconds`) plus 90 s.
+  - For a Stop report, the waiting hook exits with code 2, which wakes the idle session with your
+    answer as its next message.
+  - For a choice, your answer becomes the question's answer and the session carries on.
+  - The voice brain only acknowledges the answer. It does not act on it itself (no voice task), so
+    the work is not done twice.
+  - If you type into the session before answering, the waiting report is withdrawn.
+- **Which sessions are reported.**
+  - Only sessions you are attending: the desktop app and interactive terminals
+    (`CLAUDE_CODE_SESSION_ATTENDED=1`).
+  - Unattended `claude -p` runs are silent: the voice brain, the noticer, the worker, consolidation
+    and reflection.
+  - A `-p` run that should be reported sets `CLAUDE_LISTENER_ANNOUNCE=1`, as the EmailTodo hand-off
+    does. Such a run is reported, but it cannot take an answer: `-p` ends without processing the
+    wake.
+- **When nothing is said.**
+  - With `"SessionReportsEnabled": false`, the hooks exit at once.
+  - When the listener is not running, the hooks return at once and nothing waits.
+- **Where reports are kept.** Each report, what was said and the answer are kept in the
+  `session_reports` table of the memory database.
+
+### Do Not Disturb
+
+Press `DndHotkey` (`Ctrl+Alt+Shift+D`) before a meeting. The listener stops talking at once, even
+mid-word, and says nothing until you press it again. A falling double beep means on, a rising one
+means off.
+
+What Do Not Disturb changes:
+- The listener still hears and keeps everything; that part is what MUTE controls. It just does not
+  answer, ask or report.
+- A waiting choice goes straight to the screen.
+- Other reports wait. Once you switch it off, they are said if they are still fresh.
+
+The setting is a `DND` file in the listener folder, like `MUTE`. Creating or deleting that file
+switches it too, and it survives a restart. If another program already holds the key combination,
+the log says so. In that case, set another one in `DndHotkey`: Ctrl, Alt, Shift and Win plus any
+key name from .NET's `Keys` list, such as `"Ctrl+Alt+F12"`.
+
 ## Voice identification: clips and the labelling window
 
 Stage 1 of teaching the listener whose voice is whose from your own corrections. Every speech percept's

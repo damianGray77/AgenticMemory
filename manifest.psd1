@@ -59,12 +59,14 @@
         'src\Brain.cs'
         'src\ClipStore.cs'
         'src\Embedder.cs'
+        'src\Hotkey.cs'
         'src\Microphone.cs'
         'src\NowPlaying.cs'
         'src\Program.cs'
         'src\PronunciationLexicon.cs'
         'src\Responder.cs'
         'src\Salience.cs'
+        'src\SessionHook.cs'
         'src\SoundTagger.cs'
         'src\Transcriber.cs'
         'src\VoiceCheck.cs'
@@ -141,5 +143,5 @@
     )
 
     # What a complete install contains, checked at the end of install.ps1.
-    Expect = @{ Tables = 38; FtsIndexes = 9; Views = 14; Procedures = 21 }
+    Expect = @{ Tables = 39; FtsIndexes = 9; Views = 14; Procedures = 21 }
 }

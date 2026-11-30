@@ -515,7 +515,9 @@ if (-not $SkipSettings) {
     if ($null -eq $settings) { $settings = New-Object psobject }
     if (-not $settings.PSObject.Properties['hooks']) { Set-Prop $settings 'hooks' (New-Object psobject) }
 
-    function Add-Hook([string] $HookEvent, [string] $Matcher, [string] $Command, [int] $Timeout, [string] $Status, [string] $Marker) {
+    # -Rewake: the hook runs in the background (async) and, by exiting 2, wakes the idle session with its stderr
+    # as the next message (asyncRewake). A background hook shows no status line, so it takes none.
+    function Add-Hook([string] $HookEvent, [string] $Matcher, [string] $Command, [int] $Timeout, [string] $Status, [string] $Marker, [switch] $Rewake) {
         $groups = @()
         if ($settings.hooks.PSObject.Properties[$HookEvent]) { $groups = @($settings.hooks.$HookEvent) }
         foreach ($g in $groups) {
@@ -523,7 +525,9 @@ if (-not $SkipSettings) {
                 if ($h -and $h.command -and ([string]$h.command).Contains($Marker)) { Write-Item 'present' "$HookEvent $Marker"; return }
             }
         }
-        $hook = New-Obj @('type', 'command', 'command', $Command, 'timeout', $Timeout, 'statusMessage', $Status)
+        $hook = New-Obj @('type', 'command', 'command', $Command, 'timeout', $Timeout)
+        if ($Status) { Set-Prop $hook 'statusMessage' $Status }
+        if ($Rewake) { Set-Prop $hook 'async' $true; Set-Prop $hook 'asyncRewake' $true }
         if ($Matcher) { $group = New-Obj @('matcher', $Matcher, 'hooks', @($hook)) }
         else          { $group = New-Obj @('hooks', @($hook)) }
         Set-Prop $settings.hooks $HookEvent (@($groups) + @($group))
@@ -538,6 +542,18 @@ if (-not $SkipSettings) {
     Add-Hook 'SessionEnd'   ''        $archiveCmd 120 'Archiving session transcripts...'   'archive_transcripts.ps1'
     if ($WireSessionClose) {
         Add-Hook 'SessionEnd' ''      $closeCmd   30  'Closing claude_memory session...'   'session_close.sh'
+    }
+    # Session reports: the listener says aloud when a session finishes, asks, or waits for permission, and a spoken
+    # answer goes back to it (listener\README.md, "Session reports"). Only once Listener.exe is built: the hook is it.
+    $listenerExe = Join-Path $ListenerRoot 'bin\Listener.exe'
+    if (-not $SkipListener -and (Test-Path -LiteralPath $listenerExe)) {
+        $reportCmd = '"' + $listenerExe.Replace('\', '/') + '" session-hook'
+        # Stop waits in the background for a spoken answer, up to SessionReportStaleMinutes (60) plus the answer window.
+        Add-Hook 'Stop'         ''                  "$reportCmd stop"       3900 ''                                  'session-hook stop' -Rewake
+        # A question holds the screen while the listener reads it out (it shows anyway if no answer comes).
+        Add-Hook 'PreToolUse'   'AskUserQuestion'   "$reportCmd choice"     360  'Asking aloud through the listener...' 'session-hook choice'
+        # Announced only: a spoken "yes" is never taken as permission.
+        Add-Hook 'Notification' 'permission_prompt' "$reportCmd permission" 30   ''                                  'session-hook permission'
     }
     # Rule 1: the database is the only memory. Claude Code's own file-based auto memory would compete.
     Set-Prop $settings 'autoMemoryEnabled' $false
