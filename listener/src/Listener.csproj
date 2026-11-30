@@ -16,11 +16,18 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.13" />
     <PackageReference Include="org.k2fsa.sherpa.onnx" Version="2.0.1" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+    <!-- ONNX Runtime twice, under two names. sherpa-onnx brings its own onnxruntime.dll (1.28, CPU) and loads it by
+         name. The C# wrapper (Embedder, SoundTagger, XttsVoice) gets the DirectML build, which stops at 1.24, copied
+         in as onnxruntime_dml.dll and bound by the resolver at the top of Program.cs, so the two never meet. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" ExcludeAssets="native" GeneratePathProperty="true" />
     <PackageReference Include="System.Speech" Version="9.0.0" />
     <PackageReference Include="Whisper.net" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime.Cuda.Windows" Version="1.9.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_DirectML)\runtimes\win-x64\native\onnxruntime.dll" Link="onnxruntime_dml.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
 
 </Project>

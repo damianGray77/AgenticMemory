@@ -71,6 +71,11 @@
         'src\VoiceHead.cs'
         'src\WhoSpoke.cs'
         'src\Worker.cs'
+        'src\XttsTokenizer.cs'
+        'src\XttsVoice.cs'
+        # The XTTS-v2 voice's one-time model export (Python, run once with coqui-tts installed; the listener
+        # itself runs the ONNX files it writes into models\xtts, with no Python). See listener\README.md.
+        'tts\export_xtts_onnx.py'
         # Voice identification, native (C++, built with MSVC by voiceid\build.ps1 into bin\ beside
         # Listener.exe): VoiceLabeller.exe, the labelling window, with voiceid.cpp's arithmetic (its trust
         # ratings) linked in; voiceid.dll exports the same arithmetic. No tokens in these; copied as is.

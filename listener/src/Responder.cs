@@ -57,6 +57,8 @@ public sealed partial class Responder : IDisposable
     ];
     readonly SpeechSynthesizer _sapi = new();      // the fallback voice
     readonly OfflineTts? _kokoro;                  // the voice with personality (sherpa-onnx), when its model is there
+    readonly XttsVoice? _xtts;                     // listener.json TtsEngine "xtts": the only voice then (Kokoro isn't loaded); SAPI is the last resort
+    readonly Dictionary<string, string> _madeBy = new();   // wav -> which voice made it, for the "Speaking (...)" log line
     PronunciationLexicon? _lexicon;                // pre-TTS word lookup; unknown words get a guess added
     int _kokoroVoice;
     float _kokoroSpeed;
@@ -115,8 +117,10 @@ public sealed partial class Responder : IDisposable
 
     public Responder(string claudePath, string model, string settingsPath, string kokoroDir, int kokoroVoice, float kokoroSpeed,
         double awaitSeconds, double conversationSeconds, string localTools,
-        Func<string> context, Action<bool> speaking, Action? exchanged, Action<string>? misfire, Action<string>? queueTask, Action<string>? log)
+        Func<string> context, Action<bool> speaking, Action? exchanged, Action<string>? misfire, Action<string>? queueTask, Action<string>? log,
+        XttsVoice? xtts = null)
     {
+        _xtts = xtts;
         var instructions = Instructions.Replace(LocalToolsMarker,
             string.IsNullOrWhiteSpace(localTools) ? "" : localTools.Trim() + "\n\n");
         _brain = new Brain(claudePath, model, settingsPath, instructions, log);
@@ -132,7 +136,8 @@ public sealed partial class Responder : IDisposable
         _kokoroVoice = kokoroVoice;
         _kokoroSpeed = kokoroSpeed;
         _sapi.SetOutputToDefaultAudioDevice();
-        if (File.Exists(Path.Combine(kokoroDir, "model.onnx")))
+        // With XTTS chosen, Kokoro isn't loaded at all: it never speaks, not even as a fallback ({{USER_NAME}}'s call).
+        if (xtts == null && File.Exists(Path.Combine(kokoroDir, "model.onnx")))
         {
             var config = new OfflineTtsConfig();
             config.Model.Kokoro.Model = Path.Combine(kokoroDir, "model.onnx");
@@ -151,7 +156,7 @@ public sealed partial class Responder : IDisposable
             _kokoro = new OfflineTts(config);
         }
         log?.Invoke($"Responder ready (wake shape: cl~d phonetic match; model {model}; " +
-                    $"voice {(_kokoro != null ? $"Kokoro #{kokoroVoice}" : "SAPI fallback")})");
+                    $"voice {(_xtts != null ? $"XTTS {_xtts.Voice}" : _kokoro != null ? $"Kokoro #{kokoroVoice}" : "SAPI fallback")})");
     }
 
     /// <summary>Whether the room is mid-conversation with Claude (an utterance now would be taken as dialogue).</summary>
@@ -366,9 +371,32 @@ public sealed partial class Responder : IDisposable
         finally { _speaking(false); }
     }
 
-    /// <summary>Synthesize one chunk to its own wav (null = Kokoro unavailable/failed; SAPI will cover).</summary>
+    /// <summary>
+    /// Synthesize one chunk to its own wav with the configured voice: XTTS (TtsEngine "xtts") or Kokoro. Null means
+    /// it couldn't, and SAPI speaks the chunk instead. {{USER_NAME}}'s call: XTTS never falls back to Kokoro. XTTS speaks whole
+    /// sentences (its prosody needs them; Kokoro's 140-char pieces would chop it up), and a chunk it fails on any part of
+    /// goes to SAPI whole, so a sentence never switches voice halfway.
+    /// </summary>
     string? TryGenerateWav(string text, int n)
     {
+        if (_xtts is { } xtts)
+        {
+            // Just started (the model takes ~15 s to load): wait for it rather than switch voice.
+            if (!xtts.WaitReady(TimeSpan.FromSeconds(30))) { _log?.Invoke("XTTS isn't ready; SAPI speaks this one"); return null; }
+            var made = new List<float>();
+            var madeRate = 24000;
+            foreach (var piece in SplitForXtts(NormalizeForXtts(text)))
+            {
+                if (xtts.Generate(piece) is not { } audio) return null;
+                madeRate = audio.Rate;
+                made.AddRange(audio.Samples);
+                made.AddRange(new float[madeRate / 12]);   // ~80 ms gap
+            }
+            var xwav = $@"{{LISTENER_ROOT_WIN}}\reply{(n > 0 ? "-" + n : "")}.wav";
+            if (made.Count == 0 || !WritePcm16Wav(xwav, made, madeRate)) return null;
+            lock (_madeBy) _madeBy[xwav] = $"XTTS {xtts.Voice}";
+            return xwav;
+        }
         if (_kokoro == null) return null;
         try
         {
@@ -389,6 +417,7 @@ public sealed partial class Responder : IDisposable
             var wav = $@"{{LISTENER_ROOT_WIN}}\reply{(n > 0 ? "-" + n : "")}.wav";
             if (samples.Count == 0 || !WritePcm16Wav(wav, samples, rate))
                 throw new InvalidOperationException($"Kokoro produced {samples.Count} samples; save failed");
+            lock (_madeBy) _madeBy[wav] = "Kokoro";
             return wav;
         }
         catch (Exception ex)
@@ -399,9 +428,50 @@ public sealed partial class Responder : IDisposable
     }
 
     const int MaxTtsChunk = 140;   // chars; beyond this Kokoro starts skipping words
+    const int MaxXttsChunk = 240;  // chars; XTTS warns past 250 for English and its attention starts to drift
+
+    /// <summary>XTTS pieces: whole sentences, cut at a comma (else a space) only when one runs past MaxXttsChunk.</summary>
+    internal static IEnumerable<string> SplitForXtts(string text)
+    {
+        foreach (var part in Regex.Split(text, @"(?<=[.!?])\s+"))
+        {
+            var rest = part.Trim();
+            while (rest.Length > MaxXttsChunk)
+            {
+                var cut = rest.LastIndexOf(", ", MaxXttsChunk, StringComparison.Ordinal);
+                if (cut < MaxXttsChunk / 3) cut = rest.LastIndexOf(' ', MaxXttsChunk);
+                if (cut < 1) cut = MaxXttsChunk;
+                yield return rest[..(cut + 1)].Trim();
+                rest = rest[(cut + 1)..].Trim();
+            }
+            if (rest.Length > 0 && rest.Any(char.IsLetterOrDigit)) yield return rest;
+        }
+    }
+
+    /// <summary>
+    /// What XTTS needs before the shared clean-up: clock times ("3:30" -> "three thirty", which the clean-up would
+    /// otherwise turn into "3,30" and XTTS's own number reader into "three point three") and ticket keys ("AB-123" ->
+    /// "A B one two three", said the way people say them rather than "one hundred and twenty-three").
+    /// </summary>
+    internal static string NormalizeForXtts(string text)
+    {
+        var s = Regex.Replace(text, @"\b([01]?\d|2[0-3]):([0-5]\d)\b(\s*[ap]\.?m\.?\b)?", m =>
+        {
+            var hour = XttsTokenizer.Cardinal(int.Parse(m.Groups[1].Value));
+            var min = int.Parse(m.Groups[2].Value);
+            var ampm = m.Groups[3].Success ? " " + string.Join(" ", m.Groups[3].Value.Where(char.IsLetter)).ToUpperInvariant() : "";
+            var said = min == 0 ? (ampm.Length > 0 ? hour : hour + " o'clock")
+                : min < 10 ? $"{hour} oh {XttsTokenizer.Cardinal(min)}" : $"{hour} {XttsTokenizer.Cardinal(min)}";
+            return said + ampm;
+        }, RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"\b([A-Z]{2,6})-(\d{1,6})\b", m =>
+            string.Join(" ", m.Groups[1].Value.ToCharArray()) + " " +
+            string.Join(" ", m.Groups[2].Value.Select(d => XttsTokenizer.Cardinal(d - '0'))));
+        return NormalizeForTts(s);
+    }
 
     /// <summary>Replace tokens the phonemizer mangles (markdown, URLs, symbols, odd punctuation) with speakable text.</summary>
-    static string NormalizeForTts(string text)
+    internal static string NormalizeForTts(string text)
     {
         var s = text;
         s = System.Text.RegularExpressions.Regex.Replace(s, @"https?://\S+", "a link");
@@ -438,7 +508,7 @@ public sealed partial class Responder : IDisposable
         }
     }
 
-    static bool WritePcm16Wav(string path, List<float> samples, int rate)
+    internal static bool WritePcm16Wav(string path, IReadOnlyList<float> samples, int rate)
     {
         try
         {
@@ -485,7 +555,9 @@ public sealed partial class Responder : IDisposable
         lock (_said) _said.Enqueue((Pairs(Words(text)).ToHashSet(), DateTime.Now));
         try
         {
-            _log?.Invoke($"Speaking ({(wav != null ? "Kokoro" : "SAPI")}): {text}");
+            string? made = null;
+            if (wav != null) lock (_madeBy) _madeBy.Remove(wav, out made);
+            _log?.Invoke($"Speaking ({(wav != null ? made ?? "Kokoro" : "SAPI")}): {text}");
             if (wav != null) { using var player = new SoundPlayer(wav); player.PlaySync(); }
             else _sapi.Speak(text);
         }
@@ -620,6 +692,7 @@ public sealed partial class Responder : IDisposable
     {
         _brain.Dispose();
         _kokoro?.Dispose();
+        _xtts?.Dispose();
         _sapi.Dispose();
         _oneAtATime.Dispose();
     }

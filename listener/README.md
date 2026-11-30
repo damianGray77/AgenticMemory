@@ -43,10 +43,23 @@ downloaded models (step 2) are always manual.
    | `ggml-silero-v6.2.0.bin` (1 MB) | Voice activity detection | [ggml-org/whisper-vad on Hugging Face](https://huggingface.co/ggml-org/whisper-vad) |
    | `ggml-large-v3-turbo-q5_0.bin` (548 MB) | Optional alternate STT: Whisper (`"Model": "ggml-large-v3-turbo-q5_0.bin"`) | [ggerganov/whisper.cpp on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) |
    | `kokoro\` (384 MB) | Text-to-speech (Kokoro v1.0, 54 voices) | [sherpa-onnx TTS models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) (kokoro-en-v1.0) |
+   | `xtts\` (2.4 GB) | Optional text-to-speech: Coqui XTTS-v2 on the GPU (`"TtsEngine": "xtts"`) | Made once by `tts\export_xtts_onnx.py` from the Coqui checkpoint (below) |
    | `minilm\` (87 MB) | Sentence embeddings (salience novelty + addressee) | all-MiniLM-L6-v2 ONNX export + `vocab.txt` |
    | `yamnet\` (16 MB) | Non-speech sound labels | YAMNet ONNX export + `yamnet_class_map.csv` |
    | `describer.model` (17 MB) | The home-built describer: voice naming and the speech gate (both off without it) | In the repo (`describer\describer.model`); `install.ps1` copies it here. Or train your own with `describer.exe` (below) |
    | `gtcrn\` (0.5 MB) | Optional speech-only denoiser (`DenoiseSpeech`) | sherpa-onnx `speech-enhancement-models` release (`gtcrn_simple.onnx`) |
+
+   **The XTTS-v2 voice (optional).** The default voice is Kokoro. To use Coqui XTTS-v2 instead,
+   export its ONNX files once. That needs Python, but only for this step: the listener runs the
+   exported files itself, in C#, on the GPU through DirectML. Install `coqui-tts`,
+   `transformers<5`, `six`, `onnx`, `onnxconverter-common` and `onnxruntime-directml` in a
+   throwaway venv, then run `python tts\export_xtts_onnx.py` (add `--check` to compare the ONNX
+   graphs against PyTorch and speak a test line). It downloads the Coqui checkpoint, which is under
+   the Coqui Public Model License (non-commercial use only), and writes `models\xtts\`.
+   `gpt.onnx` (fp32) is only used by `--check`; you can delete it afterwards. Then set
+   `"TtsEngine": "xtts"` and, optionally, `"XttsVoice"` (one of the 58 built-in speakers, such as
+   `"Maja Ruoho"`) and `"XttsTemperature"`. It needs about 2.2 GB of free video memory. If it
+   isn't ready, or fails on a line, that line is spoken by Windows' built-in voice (SAPI) instead.
 
 3. Build and install:
 

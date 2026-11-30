@@ -13,6 +13,12 @@ using Microsoft.Data.Sqlite;
 // unlabelled clips with them.
 
 const string Root = @"{{LISTENER_ROOT_WIN}}";
+// The C# ONNX Runtime wrapper binds to onnxruntime_dml.dll (the DirectML build, for the XTTS voice; it runs the CPU
+// models too), leaving the plain onnxruntime.dll to sherpa-onnx, which needs its own newer version. See Listener.csproj.
+System.Runtime.InteropServices.NativeLibrary.SetDllImportResolver(typeof(Microsoft.ML.OnnxRuntime.InferenceSession).Assembly,
+    (name, _, _) => name == "onnxruntime"
+        ? System.Runtime.InteropServices.NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "onnxruntime_dml.dll"))
+        : IntPtr.Zero);
 var configPath = Path.Combine(Root, "listener.json");
 var mutePath = Path.Combine(Root, "MUTE");
 var config = File.Exists(configPath)
@@ -26,6 +32,62 @@ var config = File.Exists(configPath)
 // said), and whether the passage's look-alike words stayed themselves. Use it before switching
 // HotwordsEnabled or DenoiseSpeech on, and after any mic or room change. The daemon is muted while you read,
 // so the reading stays out of percepts.
+// "Listener.exe xtts-check" runs the C# XTTS tokenizer over models\xtts\tokens.json (Python's tokenizations, written
+// by tts\export_xtts_onnx.py --check) and prints any text where the two disagree.
+if (args.Length >= 1 && args[0].Equals("xtts-check", StringComparison.OrdinalIgnoreCase))
+{
+    using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(XttsDir(), "tokens.json")));
+    int same = 0, all = 0;
+    foreach (var t in doc.RootElement.EnumerateArray())
+    {
+        all++;
+        var text = t.GetProperty("text").GetString()!;
+        var want = t.GetProperty("ids").EnumerateArray().Select(e => e.GetInt32()).ToList();
+        var got = XttsVoice.Tokens(XttsDir(), text);
+        if (got.SequenceEqual(want)) { same++; continue; }
+        Console.WriteLine($"DIFFERS: {text}\n  python clean: {t.GetProperty("clean").GetString()}\n  c#     clean: {XttsTokenizer.Clean(text.Trim().ToLowerInvariant())}" +
+            $"\n  python: {string.Join(' ', want)}\n  c#:     {string.Join(' ', got)}");
+    }
+    Console.WriteLine($"{same}/{all} tokenizations match Python's");
+    return;
+}
+
+// "Listener.exe xtts-say <text> [--voice NAME] [--temp T] [--out FILE] [--no-play]" speaks a line with the XTTS
+// voice exactly as replies are made (same clean-up and splitting), times it, and plays it: for auditioning voices
+// and temperatures without the daemon. Writes xtts-say.wav unless --out says otherwise.
+if (args.Length >= 1 && args[0].Equals("xtts-say", StringComparison.OrdinalIgnoreCase))
+{
+    string voice = config.XttsVoice, outFile = Path.Combine(Root, "xtts-say.wav");
+    var temp = config.XttsTemperature;
+    var play = true;
+    var words = new List<string>();
+    for (var i = 1; i < args.Length; i++)
+        switch (args[i].ToLowerInvariant())
+        {
+            case "--voice": voice = args[++i]; break;
+            case "--temp": temp = float.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
+            case "--out": outFile = Path.GetFullPath(args[++i]); break;
+            case "--no-play": play = false; break;
+            default: words.Add(args[i]); break;
+        }
+    using var x = new XttsVoice(XttsDir(), voice, temp, Console.WriteLine);
+    if (!await x.StartAsync(TimeSpan.FromMinutes(3))) return;
+    var made = new List<float>();
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    foreach (var piece in Responder.SplitForXtts(Responder.NormalizeForXtts(string.Join(' ', words))))
+    {
+        var start = clock.Elapsed;
+        if (x.Generate(piece) is not { } audio) { Console.WriteLine($"  failed: {piece}"); continue; }
+        made.AddRange(audio.Samples);
+        made.AddRange(new float[audio.Rate / 12]);
+        Console.WriteLine($"  {audio.Samples.Length / (double)audio.Rate:0.0}s of audio in {(clock.Elapsed - start).TotalSeconds:0.0}s: {piece}");
+    }
+    if (made.Count == 0 || !Responder.WritePcm16Wav(outFile, made, 24000)) return;
+    Console.WriteLine($"{made.Count / 24000.0:0.0}s in {clock.Elapsed.TotalSeconds:0.0}s -> {outFile}");
+    if (play) using (var player = new System.Media.SoundPlayer(outFile)) player.PlaySync();
+    return;
+}
+
 if (args.Length >= 1 && args[0].Equals("asr-test", StringComparison.OrdinalIgnoreCase))
 {
     await AsrTest(args.Length > 1 && int.TryParse(args[1], out var testSeconds) ? testSeconds : 50);
@@ -972,12 +1034,21 @@ void QueueTask(string request)
     worker?.Run(id, request);
 }
 
+string XttsDir() => string.IsNullOrWhiteSpace(config.XttsModelDir) ? Path.Combine(Root, "models", "xtts") : config.XttsModelDir;
+
+// The XTTS voice, when chosen: it loads onto the GPU in the background (~15 s), and replies wait for it rather
+// than switch voice.
+var xtts = config.ResponderEnabled && config.TtsEngine.Equals("xtts", StringComparison.OrdinalIgnoreCase)
+    ? new XttsVoice(XttsDir(), config.XttsVoice, config.XttsTemperature, Log)
+    : null;
+if (xtts != null) _ = xtts.StartAsync(TimeSpan.FromMinutes(3));
+
 responder = config.ResponderEnabled
     ? new Responder(config.ClaudePath, config.ResponderModel, Path.Combine(Root, "voice-settings.json"),
         Path.Combine(Root, "models", "kokoro"), config.TtsVoice, config.TtsSpeed,
         config.AwaitQuerySeconds, config.ConversationSeconds, config.ResponderTools, RecentContext,
         s => { if (!s) lastSpokeAt = DateTime.Now; Volatile.Write(ref speaking, s); },
-        () => addressee?.ExchangeHappened(), Misfire, QueueTask, Log)
+        () => addressee?.ExchangeHappened(), Misfire, QueueTask, Log, xtts)
     : null;
 
 // Tasks queued while the daemon was down are not lost: sweep recent unclaimed rows at startup.
@@ -1145,6 +1216,12 @@ while (true)
                     {
                         responder.TtsVoice = fresh.TtsVoice;
                         responder.TtsSpeed = fresh.TtsSpeed;
+                        if (xtts != null && (xtts.Voice != fresh.XttsVoice || Math.Abs(xtts.Temperature - fresh.XttsTemperature) > 0.001f))
+                        {
+                            xtts.Voice = fresh.XttsVoice;
+                            xtts.Temperature = fresh.XttsTemperature;
+                            Log($"XTTS voice -> {xtts.Voice}, temperature {xtts.Temperature:0.0#}");
+                        }
                     }
                 }
             }
@@ -1317,6 +1394,17 @@ sealed class Config
     /// Favorites: 3 af_heart, 10 af_sky, 16 am_michael, 24 bm_daniel, 25 bm_fable.</summary>
     public int TtsVoice { get; set; } = 3;
     public float TtsSpeed { get; set; } = 0.92f;
+    /// <summary>"kokoro" (CPU, the default) or "xtts": XTTS-v2 in-process on the GPU (DirectML), from the ONNX files
+    /// tts\export_xtts_onnx.py makes. With "xtts" Kokoro isn't loaded at all and SAPI is the only fallback ({{USER_NAME}}'s
+    /// call). Changing it needs a restart.</summary>
+    public string TtsEngine { get; set; } = "kokoro";
+    /// <summary>The XTTS files (gpt.fp16.onnx, hifigan.onnx, tables, speakers\); empty means models\xtts.</summary>
+    public string XttsModelDir { get; set; } = "";
+    /// <summary>An XTTS built-in speaker ("Maja Ruoho") or any speakers\&lt;name&gt;.bin (voices saved by say.ps1 are
+    /// converted by the export script). Hot-reloadable.</summary>
+    public string XttsVoice { get; set; } = "Maja Ruoho";
+    /// <summary>Sampling temperature: 0.75 (XTTS's default) is steady, higher is livelier with more slips. Hot-reloadable.</summary>
+    public float XttsTemperature { get; set; } = 0.75f;
 
     /// <summary>Utterances that, standing alone, are almost always Whisper hallucinating on noise.</summary>
     public string[] HallucinationFilter { get; set; } =
