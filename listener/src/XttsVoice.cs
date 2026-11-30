@@ -37,6 +37,9 @@ public sealed class XttsVoice : IDisposable
     public string Voice { get; set; }
     /// <summary>How freely it samples: 0.75 steady (XTTS's default), higher livelier but more slips. Hot-reloadable.</summary>
     public float Temperature { get; set; }
+    /// <summary>How fast it talks: 1 as made, 1.33 a third faster. The latents are stretched or squeezed in time before
+    /// HiFi-GAN (XTTS's own length_scale), so the pitch stays put. Hot-reloadable.</summary>
+    public float Speed { get; set; } = 1f;
     public bool Ready => _ready;
 
     public XttsVoice(string modelDir, string voice, float temperature, Action<string>? log)
@@ -146,7 +149,7 @@ public sealed class XttsVoice : IDisposable
             var audio = Speak("Ready.", Voice, 0.75f);   // compiles the GPU kernels now rather than on the first reply
             _ready = true;
             _readyEvent.Set();
-            _log?.Invoke($"XTTS voice ready in {clock.Elapsed.TotalSeconds:0}s on {gpuName} (warm-up: {audio.Length / (double)_m.SampleRate:0.0}s of audio in {warm.Elapsed.TotalSeconds:0.0}s): {Voice}, temperature {Temperature:0.0#}");
+            _log?.Invoke($"XTTS voice ready in {clock.Elapsed.TotalSeconds:0}s on {gpuName} (warm-up: {audio.Length / (double)_m.SampleRate:0.0}s of audio in {warm.Elapsed.TotalSeconds:0.0}s): {Voice}, temperature {Temperature:0.0#}, speed {Speed:0.0#}");
             return true;
         }
         catch (Exception ex)
@@ -186,7 +189,7 @@ public sealed class XttsVoice : IDisposable
         if (!_ready) return null;
         try
         {
-            return (Speak(text, Voice, Temperature), _m.SampleRate);
+            return (Speak(text, Voice, Temperature, Speed), _m.SampleRate);
         }
         catch (Exception ex)
         {
@@ -199,7 +202,7 @@ public sealed class XttsVoice : IDisposable
     public static List<int> Tokens(string modelDir, string text) =>
         new XttsTokenizer(Path.Combine(modelDir, "vocab.json")).Encode(text.Trim().ToLowerInvariant());
 
-    float[] Speak(string text, string voiceName, float temperature)
+    float[] Speak(string text, string voiceName, float temperature, float speed = 1f)
     {
         var (latent, speaker) = LoadVoice(voiceName);
         var ids = _tokenizer!.Encode(text.Trim().ToLowerInvariant());
@@ -237,12 +240,30 @@ public sealed class XttsVoice : IDisposable
 
             // One latent per input code (start + each code but the stop) -> HiFi-GAN with the speaker's embedding.
             int T = latents.Count / dim;
-            using var latValue = OrtValue.CreateTensorValueFromMemory(latents.ToArray(), new long[] { 1, T, dim });
+            var lat = latents.ToArray();
+            if (speed > 0 && Math.Abs(speed - 1f) > 0.001f) (lat, T) = Stretch(lat, T, dim, 1f / speed);
+            using var latValue = OrtValue.CreateTensorValueFromMemory(lat, new long[] { 1, T, dim });
             using var spkValue = OrtValue.CreateTensorValueFromMemory((float[])speaker.Clone(), new long[] { 1, 512, 1 });
             using var run = new RunOptions();
             using var outputs = _vocoder!.Run(run, ["latents", "speaker"], [latValue, spkValue], ["wav"]);
             return outputs[0].GetTensorDataAsSpan<float>().ToArray();
         }
+    }
+
+    /// <summary>PyTorch's F.interpolate(mode="linear", align_corners=False, scale_factor=scale) along time, as XTTS
+    /// does for its speed setting: T latents become floor(T * scale), each a blend of the two nearest.</summary>
+    static (float[], int) Stretch(float[] lat, int T, int dim, float scale)
+    {
+        int n = Math.Max(1, (int)Math.Floor(T * scale));
+        var o = new float[n * dim];
+        for (var i = 0; i < n; i++)
+        {
+            var src = Math.Max(0f, (i + 0.5f) / scale - 0.5f);
+            int a = Math.Min((int)src, T - 1), b = Math.Min(a + 1, T - 1);
+            float w = src - a;
+            for (var c = 0; c < dim; c++) o[i * dim + c] = lat[a * dim + c] * (1 - w) + lat[b * dim + c] * w;
+        }
+        return (o, n);
     }
 
     static void AddRows(float[] into, int at, float[] table, int row, float[] pos, int posRow, int dim)

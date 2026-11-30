@@ -59,6 +59,7 @@ if (args.Length >= 1 && args[0].Equals("xtts-say", StringComparison.OrdinalIgnor
 {
     string voice = config.XttsVoice, outFile = Path.Combine(Root, "xtts-say.wav");
     var temp = config.XttsTemperature;
+    var speed = config.XttsSpeed;
     var play = true;
     var words = new List<string>();
     for (var i = 1; i < args.Length; i++)
@@ -66,11 +67,12 @@ if (args.Length >= 1 && args[0].Equals("xtts-say", StringComparison.OrdinalIgnor
         {
             case "--voice": voice = args[++i]; break;
             case "--temp": temp = float.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
+            case "--speed": speed = float.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
             case "--out": outFile = Path.GetFullPath(args[++i]); break;
             case "--no-play": play = false; break;
             default: words.Add(args[i]); break;
         }
-    using var x = new XttsVoice(XttsDir(), voice, temp, Console.WriteLine);
+    using var x = new XttsVoice(XttsDir(), voice, temp, Console.WriteLine) { Speed = speed };
     if (!await x.StartAsync(TimeSpan.FromMinutes(3))) return;
     var made = new List<float>();
     var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -1039,7 +1041,7 @@ string XttsDir() => string.IsNullOrWhiteSpace(config.XttsModelDir) ? Path.Combin
 // The XTTS voice, when chosen: it loads onto the GPU in the background (~15 s), and replies wait for it rather
 // than switch voice.
 var xtts = config.ResponderEnabled && config.TtsEngine.Equals("xtts", StringComparison.OrdinalIgnoreCase)
-    ? new XttsVoice(XttsDir(), config.XttsVoice, config.XttsTemperature, Log)
+    ? new XttsVoice(XttsDir(), config.XttsVoice, config.XttsTemperature, Log) { Speed = config.XttsSpeed }
     : null;
 if (xtts != null) _ = xtts.StartAsync(TimeSpan.FromMinutes(3));
 
@@ -1216,11 +1218,13 @@ while (true)
                     {
                         responder.TtsVoice = fresh.TtsVoice;
                         responder.TtsSpeed = fresh.TtsSpeed;
-                        if (xtts != null && (xtts.Voice != fresh.XttsVoice || Math.Abs(xtts.Temperature - fresh.XttsTemperature) > 0.001f))
+                        if (xtts != null && (xtts.Voice != fresh.XttsVoice || Math.Abs(xtts.Temperature - fresh.XttsTemperature) > 0.001f
+                                             || Math.Abs(xtts.Speed - fresh.XttsSpeed) > 0.001f))
                         {
                             xtts.Voice = fresh.XttsVoice;
                             xtts.Temperature = fresh.XttsTemperature;
-                            Log($"XTTS voice -> {xtts.Voice}, temperature {xtts.Temperature:0.0#}");
+                            xtts.Speed = fresh.XttsSpeed;
+                            Log($"XTTS voice -> {xtts.Voice}, temperature {xtts.Temperature:0.0#}, speed {xtts.Speed:0.0#}");
                         }
                     }
                 }
@@ -1405,6 +1409,8 @@ sealed class Config
     public string XttsVoice { get; set; } = "Maja Ruoho";
     /// <summary>Sampling temperature: 0.75 (XTTS's default) is steady, higher is livelier with more slips. Hot-reloadable.</summary>
     public float XttsTemperature { get; set; } = 0.75f;
+    /// <summary>XTTS talking speed: 1 as the model makes it, 1.33 a third faster (pitch unchanged). Hot-reloadable.</summary>
+    public float XttsSpeed { get; set; } = 1f;
 
     /// <summary>Utterances that, standing alone, are almost always Whisper hallucinating on noise.</summary>
     public string[] HallucinationFilter { get; set; } =

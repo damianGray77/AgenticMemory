@@ -30,6 +30,7 @@
   "TtsEngine": "kokoro",
   "XttsVoice": "Maja Ruoho",
   "XttsTemperature": 0.75,
+  "XttsSpeed": 1.0,
   "SpeakerSplitEnabled": true,
   "SpeakerSplitCosine": 0.25,
   "SpeakerStickEnabled": true,

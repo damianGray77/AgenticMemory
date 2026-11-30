@@ -58,7 +58,7 @@ downloaded models (step 2) are always manual.
    the Coqui Public Model License (non-commercial use only), and writes `models\xtts\`.
    `gpt.onnx` (fp32) is only used by `--check`; you can delete it afterwards. Then set
    `"TtsEngine": "xtts"` and, optionally, `"XttsVoice"` (one of the 58 built-in speakers, such as
-   `"Maja Ruoho"`) and `"XttsTemperature"`. It needs about 2.2 GB of free video memory. If it
+   `"Maja Ruoho"`), `"XttsTemperature"` and `"XttsSpeed"` (1.33 is a third faster, same pitch). It needs about 2.2 GB of free video memory. If it
    isn't ready, or fails on a line, that line is spoken by Windows' built-in voice (SAPI) instead.
 
 3. Build and install:
