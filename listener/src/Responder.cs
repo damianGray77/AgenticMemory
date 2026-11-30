@@ -62,6 +62,26 @@ public sealed partial class Responder : IDisposable
     PronunciationLexicon? _lexicon;                // pre-TTS word lookup; unknown words get a guess added
     int _kokoroVoice;
     float _kokoroSpeed;
+    volatile bool _dnd;                            // Do Not Disturb: nothing is said aloud
+    readonly ManualResetEventSlim _hush = new();   // set while Do Not Disturb is on: cuts off the clip playing
+
+    /// <summary>
+    /// Do Not Disturb ({{USER_NAME}}: a meeting must not be interrupted). While it is on nothing is said aloud: what is
+    /// playing stops mid-word, the conversation closes, nothing is answered, and questions and reports wait (AskAloud
+    /// declines them) until it is off.
+    /// </summary>
+    public bool DoNotDisturb
+    {
+        get => _dnd;
+        set
+        {
+            _dnd = value;
+            if (!value) { _hush.Reset(); return; }
+            _hush.Set();
+            _engagedUntil = DateTime.MinValue;
+            try { _sapi.SpeakAsyncCancelAll(); } catch { }
+        }
+    }
 
     /// <summary>The Kokoro speaker id, hot-reloadable: edit TtsVoice in listener.json and the next
     /// reply speaks with the new voice (the daemon's poll loop pushes changes here). No restart.
@@ -169,6 +189,7 @@ public sealed partial class Responder : IDisposable
     /// </summary>
     public Took TryRespond(string utterance)
     {
+        if (_dnd) return Took.No;
         var (query, how) = (MatchWake(utterance), Took.Wake);
         if (query == null && Engaged) (query, how) = (utterance.Trim(), Took.Conversation);
         if (query == null) return Took.No;
@@ -212,13 +233,14 @@ public sealed partial class Responder : IDisposable
     /// keeps them rare. The question is remembered, so the reply that follows reaches the brain with
     /// it (a bare "re-mark it" means nothing on its own) and is handed to onAnswer. Returns false
     /// without speaking when an exchange is running or a conversation is live -- curiosity never
-    /// interrupts.</summary>
-    public bool AskAloud(string question, Action<string>? onAnswer = null)
+    /// interrupts. Relayed: the question is a Claude Code session's, and the answer goes to that session (SessionHook),
+    /// so the brain only acknowledges it.</summary>
+    public bool AskAloud(string question, Action<string>? onAnswer = null, bool relayed = false)
     {
-        if (Engaged || !_oneAtATime.Wait(0)) return false;
+        if (_dnd || Engaged || !_oneAtATime.Wait(0)) return false;
         try
         {
-            Volatile.Write(ref _asked, new AskedAloud(question, DateTime.Now, onAnswer));
+            Volatile.Write(ref _asked, new AskedAloud(question, DateTime.Now, onAnswer, relayed));
             Answered(question);
         }
         finally
@@ -231,7 +253,11 @@ public sealed partial class Responder : IDisposable
 
     string? _held;   // speech that arrived mid-exchange: answered next, not dropped
 
-    sealed record AskedAloud(string Question, DateTime At, Action<string>? OnAnswer);
+    sealed record AskedAloud(string Question, DateTime At, Action<string>? OnAnswer, bool Relayed);
+
+    /// <summary>How long past the conversation window a reply still counts as the answer to a question asked aloud:
+    /// slack for a wake-worded late reply.</summary>
+    public const double AnswerSlackSeconds = 90;
     AskedAloud? _asked;   // the last question put to {{USER_NAME}} aloud, until the next query takes it
 
     void Launch(string query, bool selfJudge, string utterance)
@@ -278,15 +304,19 @@ public sealed partial class Responder : IDisposable
         // The first query after a question asked aloud is most likely its answer: say what was asked.
         // Only while fresh -- the conversation window, plus slack for a wake-worded late reply.
         var asked = Volatile.Read(ref _asked);
-        if (asked != null && (DateTime.Now - asked.At).TotalSeconds > _conversationSeconds + 90)
+        if (asked != null && (DateTime.Now - asked.At).TotalSeconds > _conversationSeconds + AnswerSlackSeconds)
         {
             Interlocked.CompareExchange(ref _asked, null, asked);
             asked = null;
         }
         var message =
             (selfJudge ? "(picked up with NO wake word -- may not be addressed to you)\n" : "") +
-            (asked != null ? $"(Just before this you asked {{USER_NAME}} aloud: \"{asked.Question}\" -- this is " +
-                             "probably the answer. Take it as one and acknowledge it in a sentence.)\n" : "") +
+            (asked is { Relayed: true }
+                ? $"(Just before this you read {{USER_NAME}} a question from one of his Claude Code sessions: \"{asked.Question}\" " +
+                  "-- this is probably his answer. It goes to that session word for word, and the session acts on it: do not " +
+                  "act on it yourself (no [TASK]), just acknowledge it in a few words.)\n"
+                : asked != null ? $"(Just before this you asked {{USER_NAME}} aloud: \"{asked.Question}\" -- this is " +
+                                  "probably the answer. Take it as one and acknowledge it in a sentence.)\n" : "") +
             (stale || selfJudge ? "Recent room context (rough transcription):\n" + _context() + "\n\n" : "") +
             $"{{USER_NAME}} said: \"{query}\"";
 
@@ -297,8 +327,8 @@ public sealed partial class Responder : IDisposable
         await stream.FinishAsync();
         // Taken only by a reply the brain accepts: an overheard line (or Claude's own echo) declined
         // with [NOT_FOR_ME] leaves the question waiting for the real answer.
-        if (asked != null && !stream.NotForMe && Interlocked.CompareExchange(ref _asked, null, asked) == asked)
-            asked.OnAnswer?.Invoke(query);
+        var took = asked != null && !stream.NotForMe && Interlocked.CompareExchange(ref _asked, null, asked) == asked;
+        if (took) asked!.OnAnswer?.Invoke(query);
 
         if (stream.NotForMe)
         {
@@ -327,6 +357,13 @@ public sealed partial class Responder : IDisposable
         }
         if (stream.TaskLine is { Length: > 0 } request)
         {
+            // An answer that went to a session is that session's to act on: a worker doing the same would do it twice.
+            if (took && asked!.Relayed)
+            {
+                _log?.Invoke($"Not queued, the answer went to its session: {request}");
+                Answered(stream.TaskTail is { Length: > 0 } said ? said : "Okay, I've passed that on.");
+                return;
+            }
             // Real work: hand it to the main working session instead of attempting it by voice.
             _log?.Invoke($"Task queued for the main session ({clock.Elapsed.TotalSeconds:0.0}s): {request}");
             _queueTask?.Invoke(request);
@@ -552,19 +589,38 @@ public sealed partial class Responder : IDisposable
 
     void PlayChunk(string? wav, string text)
     {
+        if (_dnd) return;
         lock (_said) _said.Enqueue((Pairs(Words(text)).ToHashSet(), DateTime.Now));
+        // SAPI, as the voice or the fallback: asynchronous, so Do Not Disturb can cancel it.
+        void SpeakSapi()
+        {
+            var prompt = _sapi.SpeakAsync(text);
+            while (!prompt.IsCompleted)
+                if (_hush.Wait(100)) { _sapi.SpeakAsyncCancelAll(); return; }
+        }
         try
         {
             string? made = null;
             if (wav != null) lock (_madeBy) _madeBy.Remove(wav, out made);
             _log?.Invoke($"Speaking ({(wav != null ? made ?? "Kokoro" : "SAPI")}): {text}");
-            if (wav != null) { using var player = new SoundPlayer(wav); player.PlaySync(); }
-            else _sapi.Speak(text);
+            if (wav == null) { SpeakSapi(); return; }
+            // Played in the background for the clip's own length rather than with PlaySync: from another thread an
+            // asynchronous sound can be stopped mid-word, a synchronous one plays to its end (measured: Stop() during a
+            // 6 s PlaySync returned at 6.3 s). The length is in the header WritePcm16Wav wrote: data bytes / bytes per
+            // second. The margin covers the start-up, so the next clip never cuts off this one's tail.
+            var header = new byte[44];
+            using (var file = File.OpenRead(wav)) file.ReadExactly(header);
+            var length = TimeSpan.FromSeconds(BitConverter.ToInt32(header, 40) / (double)BitConverter.ToInt32(header, 28) + 0.15);
+            using var player = new SoundPlayer(wav);
+            player.Load();
+            player.Play();
+            if (_hush.Wait(length)) { player.Stop(); _log?.Invoke("Do not disturb: cut off mid-reply."); }
         }
         catch (Exception ex)
         {
+            if (_dnd) return;
             _log?.Invoke($"Speaking failed ({ex.Message}); falling back to SAPI");
-            try { _sapi.Speak(text); } catch { }
+            try { SpeakSapi(); } catch { }
         }
     }
 
@@ -695,5 +751,6 @@ public sealed partial class Responder : IDisposable
         _xtts?.Dispose();
         _sapi.Dispose();
         _oneAtATime.Dispose();
+        _hush.Dispose();
     }
 }

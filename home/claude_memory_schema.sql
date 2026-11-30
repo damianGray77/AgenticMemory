@@ -856,6 +856,38 @@ CREATE TABLE IF NOT EXISTS voice_tasks (
 CREATE INDEX IF NOT EXISTS ix_voice_tasks_status ON voice_tasks (status, requested_at);
 
 -- ---------------------------------------------------------------------------
+-- Session reports: Claude Code sessions said aloud by the listener, and answered by
+-- voice. A hook in every session (Listener.exe session-hook, wired by install.ps1)
+-- writes a row when a turn ends after real work (stop), when the session asks a
+-- question (choice: AskUserQuestion), or when it waits for a permission. The
+-- listener narrates it at a lull. When it asks something and the hook is still
+-- waiting, the first reply heard is the answer: the hook hands it to the session
+-- (a wake for a stop, the tool's answers for a choice). Permissions are only said.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS session_reports (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id      TEXT    NOT NULL,                -- the Claude Code session
+  kind            TEXT    NOT NULL CHECK (kind IN ('stop','choice','permission')),
+  cwd             TEXT,                            -- the session's folder: how it is named aloud
+  transcript_path TEXT    NOT NULL,
+  transcript_at   INTEGER NOT NULL,                -- transcript length when reported: a user line after it means the session moved on
+  message         TEXT,                            -- its last message (stop), its questions and options (choice), or the notification (permission)
+  recap           TEXT,                            -- the desktop app's next-step box: its recap,
+  ask             TEXT,                            -- the question it asks, if any,
+  options         TEXT,                            -- and the buttons that answer it ('; '-joined); a choice's option labels
+  waiting_pid     INTEGER,                         -- the hook process waiting to hand an answer back (NULL: nobody waits)
+  status          TEXT    NOT NULL DEFAULT 'new' CHECK (status IN
+                    ('new','saying','asked','spoken','answered','delivered','passed','withdrawn')),
+  spoken          TEXT,                            -- what the listener said
+  spoken_at       TEXT,
+  answer          TEXT,                            -- the reply heard, as transcribed
+  answered_at     TEXT,
+  created_at      TEXT    NOT NULL DEFAULT (now())
+);
+CREATE INDEX IF NOT EXISTS ix_session_reports_status ON session_reports (status, created_at);
+CREATE INDEX IF NOT EXISTS ix_session_reports_session ON session_reports (session_id, status);
+
+-- ---------------------------------------------------------------------------
 -- Noticings: the day-mind's quiet observations (the fast half of the two-speed
 -- mind; the reflection pass is the slow half). The listener scores every percept
 -- for salience locally and for free -- embedding novelty against a running

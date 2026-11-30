@@ -8,7 +8,8 @@ using Microsoft.Data.Sqlite;
 // row in the percepts table of the claude_memory database. Each speech clip is also
 // kept as a WAV for teaching voice identification (ClipStore.cs: voice_clips, with
 // every candidate's guess in voice_guesses; labelled in VoiceLabeller.exe).
-// A file named MUTE in the root directory silences capture while it exists.
+// A file named MUTE in the root directory silences capture while it exists; a file named DND (Do Not Disturb, toggled
+// by the DndHotkey) silences speech: the room is still heard, nothing is said.
 // Rows older than percept_retention_days (consolidation_config) are pruned daily,
 // unlabelled clips with them.
 
@@ -21,9 +22,15 @@ System.Runtime.InteropServices.NativeLibrary.SetDllImportResolver(typeof(Microso
         : IntPtr.Zero);
 var configPath = Path.Combine(Root, "listener.json");
 var mutePath = Path.Combine(Root, "MUTE");
+var dndPath = Path.Combine(Root, "DND");
 var config = File.Exists(configPath)
     ? JsonSerializer.Deserialize<Config>(File.ReadAllText(configPath)) ?? new Config()
     : new Config();
+
+// "Listener.exe session-hook stop|choice|permission" is a Claude Code hook, run by every session on this machine, not
+// the daemon: it reports the session to the daemon and waits for an answer said aloud (SessionHook.cs).
+if (args.Length >= 2 && args[0].Equals("session-hook", StringComparison.OrdinalIgnoreCase))
+    Environment.Exit(SessionHook.Run(args[1].ToLowerInvariant(), config));
 
 // "Listener.exe asr-test [seconds]" scores the speech path on a read-aloud passage: it records the reading
 // (in memory only -- raw audio never touches disk), then runs that SAME recording through the live
@@ -452,12 +459,16 @@ NowPlaying? nowPlaying = null;     // which apps on this machine are playing sou
 var clipSoundIgnore = new HashSet<string>(config.ClipSoundIgnore, StringComparer.OrdinalIgnoreCase);
 var lastHeardAt = DateTime.MinValue;     // when speech was last transcribed: "quiet" means a lull here
 var speaking = false;                    // true while Claude's own TTS is playing (set by the responder)
+var dnd = File.Exists(dndPath);          // Do Not Disturb: nothing is said aloud (SetDnd)
 var lastSpokeAt = DateTime.MinValue;     // when the TTS last fell silent -- echoes trail a few seconds
 // The noticer's held questions, asked at the next quiet moment rather than dropped ({{USER_NAME}}: "you
 // could just postpone asking until a quiet period"). Guarded by itself.
 var pendingAsks = new Queue<(string Question, DateTime At)>();
 var lastOwnerAt = DateTime.MinValue;     // when {{USER_NAME}}'s own voice was last heard: someone to ask
 var lastReflectionAskCheck = DateTime.MinValue;
+var sessionReportsOn = false;            // Claude Code sessions said aloud (session_reports; set once the responder is up)
+var reporting = 0;                       // 1 while one session report is being narrated and said
+Brain? narrator = null;                  // turns a session's last message into a few spoken sentences (lazy)
 
 object? Scalar(string sql, params (string Name, object Value)[] args)
 {
@@ -640,6 +651,8 @@ void Heard(string text, float[] speech)
         }
         return;
     }
+    // Do Not Disturb: heard and kept, but never answered, and not taught to the addressee detector as left unanswered.
+    if (Volatile.Read(ref dnd)) return;
     Judge(text, perceptId, now);
 }
 
@@ -797,6 +810,23 @@ const string NoticerInstructions =
     "these, but only for real puzzles: most windows need no question. " +
     "Reply 'ready' to this message.";
 
+// The session narrator's standing orders: what one of {{USER_NAME}}'s Claude Code sessions finished or needs, as a few
+// sentences to be heard rather than read.
+const string NarratorInstructions =
+    "You write the short report a voice assistant says aloud to {{USER_NAME}} when one of his Claude Code work sessions " +
+    "stops: it finished a piece of work, it asks him something, or it waits for his permission. Each message describes " +
+    "one session: its folder, what happened, and its last message, sometimes with its own summary and the question the " +
+    "app shows him with its buttons. Reply with only the words to say: plain conversational text for text-to-speech, at " +
+    "most three short sentences and about fifty words. No markdown, lists, code, file paths, commit hashes or session " +
+    "ids. Start by naming the session by its folder and a few words on its topic (\"The AgenticMemory session, on the " +
+    "listener hotkey, ...\"). For finished work, say what was done and anything left undone or unverified. When it asks " +
+    "something (the question the app shows him, or a choice), end with the question and its options in plain words, so " +
+    "he can answer by saying one. When a finished turn has no such question but its last message asks him something he " +
+    "must answer before it can go on, begin your reply with [ASK]; a message that only offers optional next steps does " +
+    "not count. For a permission, say in plain words what it wants to do (from its latest tool call, without reading out " +
+    "the command) and that it waits for him on the screen: he cannot answer a permission aloud, so never ask him to, and " +
+    "never begin with [ASK]. Never use tools. Reply 'ready' to this message.";
+
 // The gate fired: hand the percept window to the noticer, which writes one noticing row that the
 // daily reflection pass reads first. Fire-and-forget -- noticing must never slow down hearing.
 void Notice((long From, long To, float Score)? trigger)
@@ -872,6 +902,121 @@ void AskReflectionWhenQuiet()
         return;   // an exchange slipped in; the next check retries
     Exec("UPDATE reflection_asks SET asked_at = @at WHERE id = @id", ("@at", askedAt), ("@id", id));
     Log($"Asked aloud (reflection ask {id}): {question}");
+}
+
+// Claude Code sessions' reports (session_reports, written by SessionHook): a turn that ended after real work, a choice a
+// session asks for, a permission it waits on. Said at the next lull, choices first (a choice keeps its question off the
+// screen until it is asked or let go), then the oldest. A report whose session has moved on since (answered in the app,
+// prompted again) is dropped unsaid. When the report asks something and its session can take an answer, the reply goes to
+// the session (relayed: the voice brain only acknowledges it); otherwise the report is news.
+void ReportSessionsWhenQuiet()
+{
+    const double quietSeconds = 10;   // a lull, as for the noticer's questions, but these are wanted sooner
+    if (!sessionReportsOn || Volatile.Read(ref reporting) != 0) return;
+    if (Convert.ToInt64(Scalar("SELECT COUNT(*) FROM session_reports WHERE status IN ('new', 'asked')")) == 0) return;
+    var hushed = Volatile.Read(ref dnd) || File.Exists(mutePath);
+    // Let go: a report not said in time, a question whose answer window has closed (the brain no longer takes a reply as
+    // its answer), and a choice that can't be asked now, which the app then shows.
+    Exec("UPDATE session_reports SET status = 'passed' WHERE (status = 'new' AND (created_at < @stale " +
+         "OR (kind = 'choice' AND (@hushed = 1 OR created_at < @choice)))) OR (status = 'asked' AND spoken_at < @closed)",
+        ("@stale", DateTime.Now.AddMinutes(-config.SessionReportStaleMinutes).ToString("yyyy-MM-dd HH:mm:ss")),
+        ("@choice", DateTime.Now.AddSeconds(-SessionHook.ChoiceStartSeconds).ToString("yyyy-MM-dd HH:mm:ss")),
+        ("@closed", DateTime.Now.AddSeconds(-(config.ConversationSeconds + Responder.AnswerSlackSeconds)).ToString("yyyy-MM-dd HH:mm:ss")),
+        ("@hushed", hushed ? 1 : 0));
+    if (hushed || Volatile.Read(ref speaking) || responder!.Engaged) return;
+    if ((DateTime.Now - lastHeardAt).TotalSeconds < quietSeconds) return;
+
+    long id, at;
+    string kind, cwd, path, message;
+    string? recap, ask, options;
+    long? waitingPid;
+    lock (dbGate)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, kind, IFNULL(cwd, ''), transcript_path, transcript_at, IFNULL(message, ''), recap, ask, options, " +
+                          "waiting_pid FROM session_reports WHERE status = 'new' ORDER BY kind = 'choice' DESC, id LIMIT 1";
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return;
+        (id, kind, cwd, path, at, message) = (r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt64(4), r.GetString(5));
+        (recap, ask, options) = (r.IsDBNull(6) ? null : r.GetString(6), r.IsDBNull(7) ? null : r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8));
+        waitingPid = r.IsDBNull(9) ? null : r.GetInt64(9);
+    }
+    if (SessionHook.MovedOn(path, at))
+    {
+        Exec("UPDATE session_reports SET status = 'withdrawn' WHERE id = @id AND status = 'new'", ("@id", id));
+        return;
+    }
+    Exec("UPDATE session_reports SET status = 'saying' WHERE id = @id AND status = 'new'", ("@id", id));
+    Volatile.Write(ref reporting, 1);
+    _ = Task.Run(async () =>
+    {
+        var folder = cwd.Length == 0 ? "an unknown folder" : Path.GetFileName(cwd.TrimEnd('\\', '/')) is { Length: > 0 } leaf ? leaf : cwd;
+        try
+        {
+            // Someone to hand an answer to: the hook that wrote the row, still waiting (a desktop or terminal session).
+            var waiter = false;
+            if (waitingPid is { } pid)
+                try { using var p = System.Diagnostics.Process.GetProcessById((int)pid); waiter = !p.HasExited; }
+                catch (ArgumentException) { }
+            narrator ??= new Brain(config.ClaudePath, config.SessionNarratorModel, Path.Combine(Root, "voice-settings.json"),
+                NarratorInstructions, Log);
+            var what = kind switch
+            {
+                "choice" => "It is asking {{USER_NAME}} to choose, and waits for his answer.",
+                "permission" => "It is waiting for his permission to go on.",
+                _ => "It finished its turn.",
+            };
+            var reply = (await narrator.AskAsync(
+                $"Session folder: {folder} ({cwd})\n{what}\n" +
+                (recap != null ? $"Its own summary for him: {recap}\n" : "") +
+                (ask != null ? $"The question the app shows him: {ask}{(options != null ? $" Buttons: {options}" : "")}\n" : "") +
+                (kind == "choice" ? "Its questions:\n" : "Its message:\n") +
+                (message.Length > 4000 ? message[..4000] + "..." : message), TimeSpan.FromSeconds(60)))?.Trim();
+            if (string.IsNullOrEmpty(reply) || reply == "-")
+            {
+                Exec("UPDATE session_reports SET status = 'passed' WHERE id = @id AND status = 'saying'", ("@id", id));
+                Log($"Session report {id} ({folder}): no narration; let go.");
+                return;
+            }
+            var marked = reply.StartsWith("[ASK]", StringComparison.OrdinalIgnoreCase);
+            var spoken = marked ? reply["[ASK]".Length..].Trim() : reply;
+            var relay = waiter && kind != "permission" && (kind == "choice" || ask != null || marked);
+            // Stored before it is said: an answer can come back before the row says 'asked', and the hook quotes the question.
+            Exec("UPDATE session_reports SET spoken = @spoken WHERE id = @id", ("@spoken", spoken), ("@id", id));
+            for (var tries = 0; ; tries++)
+            {
+                if (Scalar("SELECT status FROM session_reports WHERE id = @id", ("@id", id)) as string != "saying") return;   // withdrawn meanwhile
+                if (responder!.AskAloud(spoken, relay ? answer =>
+                    {
+                        try
+                        {
+                            Exec("UPDATE session_reports SET status = 'answered', answer = @a, answered_at = @at " +
+                                 "WHERE id = @id AND status IN ('saying', 'asked')",
+                                ("@a", answer), ("@at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")), ("@id", id));
+                            Log($"Session report {id} ({folder}) answered aloud: {answer}");
+                        }
+                        catch (Exception ex) { Log($"Recording the answer to session report {id} failed: {ex.Message}"); }
+                    } : null, relay))
+                    break;
+                if (tries >= 30)
+                {
+                    // No moment to say it in a minute: back in the queue, narrated afresh next time.
+                    Exec("UPDATE session_reports SET status = 'new' WHERE id = @id AND status = 'saying'", ("@id", id));
+                    return;
+                }
+                await Task.Delay(2000);
+            }
+            Exec("UPDATE session_reports SET status = @status, spoken_at = @at WHERE id = @id AND status = 'saying'",
+                ("@status", relay ? "asked" : "spoken"), ("@at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")), ("@id", id));
+            Log($"Session report {id} ({kind}, {folder}) said{(relay ? ", waiting for an answer" : "")}: {spoken}");
+        }
+        catch (Exception ex)
+        {
+            Log($"Session report {id} ({folder}) failed: {ex.Message}");
+            Exec("UPDATE session_reports SET status = 'passed' WHERE id = @id AND status = 'saying'", ("@id", id));
+        }
+        finally { Volatile.Write(ref reporting, 0); }
+    });
 }
 
 async Task NoticeAsync(long from, long to, float score)
@@ -1102,6 +1247,58 @@ if (config.NoticingEnabled)
 if (config.ReflectionAsksEnabled && responder != null)
     Log($"Reflection asks: at most one per {config.ReflectionAskGapHours:0.#}h, when {{USER_NAME}} was heard in the last {config.ReflectionAskPresenceMinutes:0} min.");
 
+// Claude Code sessions said aloud (ReportSessionsWhenQuiet). The table is checked once, as the clip store's are: the
+// listener runs on without it. Reports caught mid-say or mid-question by the last stop can't be finished: let go.
+sessionReportsOn = config.SessionReportsEnabled && responder != null
+    && Convert.ToInt64(Scalar("SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'session_reports'")) > 0;
+if (sessionReportsOn)
+{
+    Exec("UPDATE session_reports SET status = 'passed' WHERE status IN ('saying', 'asked')");
+    Log($"Session reports: turns of {config.SessionReportMinTurnSeconds:0} s or more, narrated by {config.SessionNarratorModel}; " +
+        $"let go after {config.SessionReportStaleMinutes:0} min unsaid.");
+}
+else if (config.SessionReportsEnabled && responder != null)
+    Log("Session reports off: the database has no session_reports table yet (install.ps1 adds it).");
+
+// Do Not Disturb: the DND file, toggled by the hotkey or by hand like MUTE. The poll loop follows the file, so it lasts
+// through a restart, and anything that can make a file can set it. The hotkey, the file watcher and the poll loop each
+// call this from their own thread, hence the lock: the flag and the responder always agree.
+var dndGate = new object();
+void SetDnd(bool on)
+{
+    lock (dndGate)
+    {
+        if (on == Volatile.Read(ref dnd)) return;
+        Volatile.Write(ref dnd, on);
+        if (responder != null) responder.DoNotDisturb = on;
+    }
+    Log($"Do not disturb {(on ? "ON -- saying nothing" : "off -- speaking again")}");
+}
+if (responder != null) responder.DoNotDisturb = dnd;
+if (!string.IsNullOrWhiteSpace(config.DndHotkey) && Hotkey.Register(config.DndHotkey, () =>
+    {
+        var on = !File.Exists(dndPath);
+        if (on) File.Create(dndPath).Dispose();
+        else File.Delete(dndPath);
+        SetDnd(on);
+        // A falling tone going quiet, a rising one coming back: the only sound it makes either way.
+        if (on) { Console.Beep(880, 90); Console.Beep(587, 140); }
+        else { Console.Beep(587, 90); Console.Beep(880, 140); }
+    }, Log))
+    Log($"Do not disturb: {config.DndHotkey} toggles it ({(dnd ? "on" : "off")} now).");
+// The file acts at once, not on the poll loop's next round (up to 2 s later): watch-percepts' D key makes it, and an
+// interrupted reply should stop as soon as the key is pressed.
+using var dndWatch = new FileSystemWatcher(Root, "DND") { NotifyFilter = NotifyFilters.FileName };
+void FollowDndFile()
+{
+    try { SetDnd(File.Exists(dndPath)); }
+    catch (Exception ex) { Log($"Do not disturb: following the file failed: {ex.Message}"); }   // never crash the daemon
+}
+dndWatch.Created += (_, _) => FollowDndFile();
+dndWatch.Deleted += (_, _) => FollowDndFile();
+dndWatch.Renamed += (_, _) => FollowDndFile();
+dndWatch.EnableRaisingEvents = true;
+
 using var tagger = config.EnableSoundTags
     ? new SoundTagger(
         Path.Combine(Root, "models", "yamnet", "yamnet.onnx"),
@@ -1165,6 +1362,9 @@ using var playing = config.PlayingEnabled
 nowPlaying = playing;
 if (playing != null) Log($"Now playing: watching each app's output (hold {config.PlayingHoldSeconds:0.#} s, at least {config.PlayingMinSeconds:0.#} s to count).");
 
+// Held while the daemon runs: a session hook waits for an answer only when there is a daemon to say its report.
+using var daemonMutex = new Mutex(false, SessionHook.DaemonMutex);
+
 while (true)
 {
     try
@@ -1202,8 +1402,11 @@ while (true)
                 Volatile.Write(ref muted, muteNow);
                 Log($"Mute {(muteNow ? "ON -- not listening" : "off -- listening again")}");
             }
+            SetDnd(File.Exists(dndPath));
             if (DateTime.Now - lastPrune > TimeSpan.FromHours(24)) { Prune(); lastPrune = DateTime.Now; }
             try { SweepPending(); } catch (Exception ex) { Log($"Pending sweep failed: {ex.Message}"); }
+            // A session's report first: it is about work {{USER_NAME}} is waiting on, and a choice holds its question back.
+            try { ReportSessionsWhenQuiet(); } catch (Exception ex) { Log($"Session report failed: {ex.Message}"); }
             try { AskWhenQuiet(); } catch (Exception ex) { Log($"Pending ask failed: {ex.Message}"); }
             try { AskReflectionWhenQuiet(); } catch (Exception ex) { Log($"Reflection ask failed: {ex.Message}"); }
             // Hot-reload the TTS voice when listener.json changes, so voices can be auditioned live.
@@ -1327,6 +1530,20 @@ sealed class Config
     /// <summary>Open each finished run in the Claude desktop app (claude --desktop --resume), so
     /// every voice-created task session is visible there without asking.</summary>
     public bool WorkerAdoptSessions { get; set; } = true;
+
+    // ---- Session reports (SessionHook.cs: Claude Code sessions said aloud, and answered by voice) ----
+    /// <summary>Say aloud what Claude Code sessions on this machine finished or need, and pass a spoken answer back. Needs
+    /// the hooks install.ps1 wires into settings.json, and the session_reports table.</summary>
+    public bool SessionReportsEnabled { get; set; } = true;
+    /// <summary>Model that turns a session's last message into a few spoken sentences.</summary>
+    public string SessionNarratorModel { get; set; } = "haiku";
+    /// <summary>A turn shorter than this is not reported: whoever trades quick messages with a session is reading it.</summary>
+    public double SessionReportMinTurnSeconds { get; set; } = 60;
+    /// <summary>A report not said within this long (Do Not Disturb, a long conversation) is let go; the app still shows it.</summary>
+    public double SessionReportStaleMinutes { get; set; } = 60;
+    /// <summary>The system-wide key that toggles Do Not Disturb (the DND file): Ctrl, Alt, Shift, Win and one key name
+    /// from System.Windows.Forms.Keys. Empty: no hotkey (the file still works).</summary>
+    public string DndHotkey { get; set; } = "Ctrl+Alt+Shift+D";
 
     // ---- Tools only this machine has (empty by default; set in listener.json) ----
     /// <summary>Added to the voice brain's instructions: quick read-only lookups this machine offers, such as a
