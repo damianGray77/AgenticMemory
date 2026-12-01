@@ -681,8 +681,8 @@ void Heard(string text, float[] speech, bool desktop)
     // heard straight from the machine (desktop audio), so the mic's copy is dropped.
     if (!desktop && MachineEcho(text, speech.Length / (double)Transcriber.SampleRate) is { } echo)
     {
-        Log($"The machine again, through the mic ({text.Length} chars, {echo.Share:P0} of its word pairs " +
-            (echo.ReadAhead is { } ahead ? $"playing, read ahead in {ahead:0.0}s" : "just played") + "): dropped.");
+        Log($"The machine again, through the mic ({text.Length} chars, {echo.Share:P0} the same as what it " +
+            (echo.ReadAhead is { } ahead ? $"is playing, read ahead in {ahead:0.0}s" : "just played") + "): dropped.");
         return;
     }
     // What the machine said, for dropping the mic's copy of it (MachineEcho): whatever voice it turns out to be.
@@ -754,7 +754,7 @@ void Heard(string text, float[] speech, bool desktop)
     Judge(text, perceptId, now);
 }
 
-// A mic clip that only repeats what the machine just said: the share of its word pairs and, when it was matched against
+// A mic clip that only repeats what the machine just said: how much of it matches (EchoBook.Share) and, when it was matched against
 // speech the desktop stream had not written up yet, how long reading that took; null when it is a person. The desktop
 // stream writes a stretch up only once the machine pauses (its pause and flush) or after 15 s of speech, so while the
 // machine keeps talking its words are not in machineSaid yet, and the mic, hearing only part of it, can be first. So
