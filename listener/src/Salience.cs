@@ -26,6 +26,7 @@ public class Salience
     long windowTo = -1;             // last percept id in the current window
     string? lastSpeaker;
     string? lastSound;              // the last not-speech clip's sound, so only a change scores
+    string? lastMachineSound;       // the same for desktop audio, so music playing doesn't score against the room's sounds
     DateTime lastSpeechAt = DateTime.MinValue;
     DateTime lastNoticeAt = DateTime.MinValue;
 
@@ -82,12 +83,18 @@ public class Salience
     /// <summary>
     /// Score one clip heard as a sound, not speech (named by the sound tagger, or null when it could name nothing). A
     /// different sound from the last one scores as a scene change; the same one again only joins the window, or an hour
-    /// of music would boil the pot on its own.
+    /// of music would boil the pot on its own. Each stream (the mic, desktop audio) is compared with itself, or a song
+    /// playing between two coughs in the room would score as two scene changes.
     /// </summary>
-    public (long From, long To, float Score)? AddSound(string? sound, long perceptId)
+    public (long From, long To, float Score)? AddSound(string? sound, long perceptId, bool desktop = false)
     {
-        var changed = sound != null && !string.Equals(sound, lastSound, StringComparison.OrdinalIgnoreCase);
-        if (sound != null) lastSound = sound;
+        var last = desktop ? lastMachineSound : lastSound;
+        var changed = sound != null && !string.Equals(sound, last, StringComparison.OrdinalIgnoreCase);
+        if (sound != null)
+        {
+            if (desktop) lastMachineSound = sound;
+            else lastSound = sound;
+        }
         return Accumulate(changed ? 0.4f : 0f, perceptId, DateTime.UtcNow);
     }
 

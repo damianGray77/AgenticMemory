@@ -562,6 +562,10 @@ long Insert(string sql, params (string Name, object Value)[] args)
 // voice it named, for continuity; Transcriber emits percepts in order on one callback path, so no lock is needed.
 var whoSpoke = new WhoSpoke("{{USER_NAME_LOWER}}", config.SpeakerTrainedBar, config.SpeakerStickEnabled,
     config.SpeakerStickSeconds, config.SpeakerStickCosine, config.ResponderRequireKnown);
+// The same rules for desktop audio, on their own instance: continuity follows one stream, so a voice on a call never
+// carries its name onto the room's next fragment, or the room's onto the call's.
+var machineWhoSpoke = new WhoSpoke("{{USER_NAME_LOWER}}", config.SpeakerTrainedBar, config.SpeakerStickEnabled,
+    config.SpeakerStickSeconds, config.SpeakerStickCosine, config.ResponderRequireKnown);
 
 // Recent addressee judgments awaiting a verdict from life: a wake-word retry labels them positive,
 // another voice nearby labels them negative, silence labels them weakly negative. Guarded by itself.
@@ -607,30 +611,40 @@ bool NotSpeech(float[] speech)
 
 // A clip with no words in it, heard as the sound it is: a 'sound' percept named by the sound tagger ("Music; Television",
 // or "unidentified sound"), never the words the speech model made of it -- those stay with the clip, for labelling
-// only. The room is not quiet, and the salience gate hears a change of sound as a scene change.
-(long Id, string Sound) SoundPercept(float[] clip, string heardAt)
+// only. The room is not quiet (nor is it while the machine plays), and the salience gate hears a change of sound in
+// either stream as a scene change.
+(long Id, string Sound) SoundPercept(float[] clip, string heardAt, bool desktop)
 {
     string? named = null;
     try { named = soundTagger?.Classify(clip, clipSoundIgnore); }
     catch (Exception ex) { Log($"Sound tagging a clip failed: {ex.Message}"); }
     var sound = named ?? "unidentified sound";
     var id = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at) " +
-                    "VALUES ('sound', @at, @dur, @text, 'listener', @at)",
-        ("@at", heardAt), ("@dur", clip.Length / (double)Transcriber.SampleRate), ("@text", sound));
+                    "VALUES ('sound', @at, @dur, @text, @source, @at)",
+        ("@at", heardAt), ("@dur", clip.Length / (double)Transcriber.SampleRate), ("@text", sound), ("@source", PerceptSource(desktop)));
     lastHeardAt = DateTime.Now;
-    if (salience != null) Notice(salience.AddSound(named, id));
+    if (salience != null) Notice(salience.AddSound(named, id, desktop));
     return (id, sound);
 }
 
-// A clip that is not speech before any voice was named for it: the gate turned it away, the speech model found no
-// words in it, or its whole text was a known hallucination or a repetition loop. Heard as a sound; kept for labelling with its text, so a
-// wrong call can be corrected.
-void NotHeard(string text, float[] speech) => NotSpeechHeard(text, speech, null);
+// Where a percept was heard: 'listener' for the mic, 'desktop' for what the machine played (desktop audio).
+static string PerceptSource(bool desktop) => desktop ? "desktop" : "listener";
 
-void NotSpeechHeard(string text, float[] speech, string? why)
+// How a stream's lines start in the log, so the two can be told apart.
+static string StreamLog(bool desktop, string line) => desktop ? $"From the machine: {char.ToLowerInvariant(line[0])}{line[1..]}" : line;
+
+// What the speaking-window rules know about Claude's own voice for a clip: what it is doing now for the mic, and nothing
+// for desktop audio, which never has it in it (the loopback leaves the listener out, or is silenced while it speaks).
+ClipStore.ClaudeVoice ClaudeFor(bool desktop, string text) => desktop ? ClipStore.NoClaude : ClaudeNow(text);
+
+// A clip that is not speech before any voice was named for it, from either stream: the gate turned it away, the speech
+// model found no words in it, or its whole text was a known hallucination or a repetition loop. Heard as a sound; kept
+// for labelling with its text, so a wrong call can be corrected. why: null from the transcriber (worked out here).
+void NotSpeechHeard(string text, float[] speech, string? why, bool desktop)
 {
+    text = text.Trim();
     var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-    var (id, sound) = SoundPercept(speech, now);
+    var (id, sound) = SoundPercept(speech, now, desktop);
     if (why == null)
     {
         // From the transcriber: the gate turned it away, or it passed and the speech model found no words in it.
@@ -638,9 +652,9 @@ void NotSpeechHeard(string text, float[] speech, string? why)
         why = gate is { Skip: true } g ? $"gate {g.NotSpeech:0.00}" : "no words" + (gate is { } n ? $", gate {n.NotSpeech:0.00}" : "");
     }
     var said = text.Length > 60 ? text[..60] + "..." : text;
-    Log($"Not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s{(why != null ? $", {why}" : "")}): heard as {sound}" +
-        (said.Length > 0 ? $"; read as \"{said}\" for labelling." : "."));
-    clipStore?.SaveNotSpeech(id, now, text, speech, ClaudeNow(text));
+    Log(StreamLog(desktop, $"Not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s, {why}): heard as {sound}" +
+        (said.Length > 0 ? $"; read as \"{said}\" for labelling." : ".")));
+    clipStore?.SaveNotSpeech(id, now, text, speech, ClaudeFor(desktop, text), desktop);
 }
 
 // What the speaking-window rules need to know about Claude's own voice right now (WhoSpoke, and stored with the clip).
@@ -648,30 +662,38 @@ ClipStore.ClaudeVoice ClaudeNow(string text) => new(
     Volatile.Read(ref speaking) ? 0 : lastSpokeAt == DateTime.MinValue ? null : (DateTime.Now - lastSpokeAt).TotalSeconds,
     responder?.IsEcho(text) == true);
 
-void Heard(string text, float[] speech)
+// Each clip with words in it, from either stream: the mic (the room) or desktop audio (what the machine played, heard
+// straight from it: DesktopAudio). Both run the same steps. Where the streams differ is only what each one is:
+// the mic's copy of what the machine just played is dropped (desktop audio is the original); Claude's own voice is never
+// in desktop audio (ClaudeFor); each stream keeps its own voice continuity (whoSpoke, machineWhoSpoke); and what the
+// machine plays is never answered (WhoSpoke's rule 7), nor is it {{USER_NAME}} being in the room (lastOwnerAt).
+void Heard(string text, float[] speech, bool desktop)
 {
+    text = text.Trim();
     // Text the speech model makes of noise (stock phrases, repetition loops): heard as a sound, not named.
     if (WhoSpoke.NoiseText(text, config.HallucinationFilter) is { } noise)
     {
-        NotSpeechHeard(text.Trim(), speech, noise);
+        NotSpeechHeard(text, speech, noise, desktop);
         return;
     }
     // The machine's own sound coming back through the speakers and the room (a call's far end, a video): it is already
     // heard straight from the machine (desktop audio), so the mic's copy is dropped.
-    if (MachineEcho(text, speech.Length / (double)Transcriber.SampleRate) is { } share)
+    if (!desktop && MachineEcho(text, speech.Length / (double)Transcriber.SampleRate) is { } share)
     {
         Log($"The machine again, through the mic ({text.Length} chars, {share:P0} of its word pairs just played): dropped.");
         return;
     }
+    // What the machine said, for dropping the mic's copy of it (MachineEcho): whatever voice it turns out to be.
+    if (desktop) machineSaid.Add(text);
     // The home-built describer's voiceprint (null when it is off or the clip is under a second), and the home-trained
     // candidate's tag on it once trained. Who spoke is WhoSpoke's call on that and on what Claude's own voice was doing.
     float[]? print = null;
     try { print = clipStore?.HomePrint(speech); }
     catch (Exception ex) { Log($"Home-built voiceprint failed: {ex.Message}"); }
     var heardFor = speech.Length / (double)Transcriber.SampleRate;
-    var claude = ClaudeNow(text);
-    var who = whoSpoke.Decide(new WhoSpoke.Clip(print, clipStore?.NameTag(print), heardFor, DateTime.Now,
-        claude.Quiet, claude.Echo, clipStore?.Naming == true));
+    var claude = ClaudeFor(desktop, text);
+    var who = (desktop ? machineWhoSpoke : whoSpoke).Decide(new WhoSpoke.Clip(print, clipStore?.NameTag(print), heardFor,
+        DateTime.Now, claude.Quiet, claude.Echo, clipStore?.Naming == true, Machine: desktop));
     var speaker = who.Speaker;
     var score = who.Score;
     var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
@@ -679,16 +701,17 @@ void Heard(string text, float[] speech)
     // the clip for labelling only.
     string? heardAsSound = null;
     long perceptId;
-    if (speaker == "not speech") (perceptId, heardAsSound) = SoundPercept(speech, now);
+    if (speaker == "not speech") (perceptId, heardAsSound) = SoundPercept(speech, now, desktop);
     // created_at is set explicitly: the schema default now() is a memdb-only function.
     else perceptId = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at, speaker) " +
-                            "VALUES ('speech', @at, @dur, @text, 'listener', @at, @speaker)",
-        ("@at", now), ("@dur", heardFor), ("@text", text), ("@speaker", (object?)speaker ?? DBNull.Value));
-    clipStore?.Save(perceptId, now, text, speech, print, speaker != null ? (speaker, score) : null, claude);
-    lastHeardAt = DateTime.Now;   // any voice, Claude's own included: the room is not quiet
-    if (speaker == "{{USER_NAME_LOWER}}") lastOwnerAt = DateTime.Now;
-    Log($"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{who.Note}]" : "")}" +
-        (heardAsSound != null ? $": heard as {heardAsSound}" : ""));
+                            "VALUES ('speech', @at, @dur, @text, @source, @at, @speaker)",
+        ("@at", now), ("@dur", heardFor), ("@text", text), ("@source", PerceptSource(desktop)),
+        ("@speaker", (object?)speaker ?? DBNull.Value));
+    clipStore?.Save(perceptId, now, text, speech, print, speaker != null ? (speaker, score) : null, claude, desktop);
+    lastHeardAt = DateTime.Now;   // any voice, Claude's own and the machine's included: the room is not quiet
+    if (speaker == "{{USER_NAME_LOWER}}" && !desktop) lastOwnerAt = DateTime.Now;
+    Log(StreamLog(desktop, $"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{who.Note}]" : "")}" +
+        (heardAsSound != null ? $": heard as {heardAsSound}" : "")));
     // Claude's own voice, heard through the open mic while it speaks: an honest percept (what was
     // said aloud is part of the record), but never an addressee judgment and never answered.
     if (speaker == "claude") return;
@@ -703,12 +726,15 @@ void Heard(string text, float[] speech)
         catch (Exception ex) { Log($"Salience embedding failed: {ex.Message}"); }
         Notice(salience.AddSpeech(emb, speaker, perceptId));
     }
-    // Only {{USER_NAME}}'s voice wakes the responder (WhoSpoke's owner gate): another voice is heard, never answered.
+    // Only {{USER_NAME}}'s voice in the room wakes the responder (WhoSpoke's owner gate, and its machine rule): another
+    // voice, or anything the machine plays, is heard, never answered.
     if (!who.MayAnswer)
     {
         if (responder != null && Responder.MentionsClaude(text))
-            Log($"Wake word from a voice that is not {{USER_NAME}}'s [{speaker}]; ignored.");
-        if (addressee != null)
+            Log(desktop ? $"Wake word from the machine [{speaker}]; ignored."
+                        : $"Wake word from a voice that is not {{USER_NAME}}'s [{speaker}]; ignored.");
+        // Another voice answering (the far end of a call included): {{USER_NAME}} was talking to it.
+        if (addressee != null && speaker != "{{USER_NAME_LOWER}}")
         {
             addressee.OtherHeard();
             // Speech from {{USER_NAME}} moments before another voice was mid-conversation with that voice.
@@ -743,61 +769,6 @@ double? MachineEcho(string text, double clipSeconds)
         if (DateTime.Now >= until || (machineSaid.LastAt > heardAt && (DateTime.Now - machineAudibleAt).TotalSeconds > 1.5)) return null;
         Thread.Sleep(250);
     }
-}
-
-// What the machine played, heard straight from it (DesktopAudio): a 'speech' percept with source 'desktop', its clip kept
-// for labelling (ClipStore.SaveDesktop: the far end of a call, which the mic only half hears). Its voice is named when
-// the home-trained candidate knows it, but never as {{USER_NAME}} or Claude: the listener's own voice is left out of the
-// recording, and {{USER_NAME}}'s comes from the room. Never judged, never answered. Music and other sounds the speech model
-// made words of (no "Speech" among YAMNet's labels) get no percept, since what is playing is already a 'sight' percept,
-// but their clip is kept as not speech (MachineNotSpeech).
-void HeardFromMachine(string text, float[] speech)
-{
-    text = text.Trim();
-    if (text.Length == 0) { MachineNotSpeech(text, speech, "no words"); return; }
-    if (WhoSpoke.NoiseText(text, config.HallucinationFilter) is { } noise) { MachineNotSpeech(text, speech, noise); return; }
-    var heardFor = speech.Length / (double)Transcriber.SampleRate;
-    string? sounds = null;
-    try { sounds = soundTagger?.Classify(speech, clipSoundIgnore); }
-    catch (Exception ex) { Log($"Sound tagging a desktop clip failed: {ex.Message}"); }
-    if (sounds != null && !sounds.Contains("Speech", StringComparison.OrdinalIgnoreCase))
-    {
-        MachineNotSpeech(text, speech, sounds);
-        return;
-    }
-    float[]? print = null;
-    try { print = clipStore?.HomePrint(speech); }
-    catch (Exception ex) { Log($"Home-built voiceprint (desktop) failed: {ex.Message}"); }
-    var tag = clipStore?.NameTag(print);
-    var speaker = tag is { Name: var name } && name is not ("{{USER_NAME_LOWER}}" or "claude" or "not speech") ? name : "other";
-    var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-    var perceptId = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at, speaker) " +
-                           "VALUES ('speech', @at, @dur, @text, 'desktop', @at, @speaker)",
-        ("@at", now), ("@dur", heardFor), ("@text", text), ("@speaker", speaker));
-    // The live guess is the tag stored above; its score only when the candidate named that voice itself.
-    clipStore?.SaveDesktop(perceptId, now, text, speech, print,
-        (speaker, tag is { } named && named.Name.Equals(speaker, StringComparison.OrdinalIgnoreCase) ? named.Score : 0f));
-    machineSaid.Add(text);
-    lastHeardAt = DateTime.Now;   // a call or a video is going on: not a quiet moment to speak into
-    Log($"From the machine: {text.Length} chars [{speaker}{(tag is { } t ? $" {t.Score:0.00}" : "")}]");
-    if (salience != null)
-    {
-        float[]? emb = null;
-        try { emb = embedder?.Embed(text); }
-        catch (Exception ex) { Log($"Salience embedding failed: {ex.Message}"); }
-        Notice(salience.AddSpeech(emb, speaker, perceptId));
-    }
-}
-
-// A desktop clip with no speech in it: the speech model found no words, its text was noise, or the sound tagger heard no
-// Speech. No percept (what is playing is already a 'sight' percept), but the clip is kept for labelling with whatever text
-// the speech model made of it: a clean copy of music, a video or a game, to teach the gate what is not speech.
-void MachineNotSpeech(string text, float[] speech, string why)
-{
-    var said = text.Length > 60 ? text[..60] + "..." : text;
-    Log($"From the machine, not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s, {why}): kept for labelling" +
-        (said.Length > 0 ? $", read as \"{said}\"." : "."));
-    clipStore?.SaveDesktop(null, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), text, speech, null, null);
 }
 
 // The addressee loop for an utterance from {{USER_NAME}} (or an unjudged voice before the home-trained candidate is trained):
@@ -1576,23 +1547,31 @@ if (config.DenoiseSpeech)
     }
     catch (Exception ex) { Log($"Speech cleanup unavailable, transcribing as heard: {ex.Message}"); }
 
-// "Listener.exe replay <wav> [...]" feeds recorded 16 kHz mono 16-bit WAVs through the live path in place of the
-// microphone, at real time (the pause and flush rules run on the clock): the transcriber, speaker ID and Heard, so
-// percepts, kept clips and guesses are written exactly as for live speech. For testing against a copy of the database
-// (listener.json Database). Exits when the files are done. Nothing else differs; mute it with a separate config.
+// The one transcription pass, for both streams: the mic, and desktop audio (what the machine plays, DesktopAudio). The
+// same speech model, VAD, quiet-speech lift, turn splits, cleanup, hotwords and speech gate, writing through the same
+// handlers (Heard, NotSpeechHeard); desktop only says which stream the clips came from. Each stream has its own
+// instance, so neither waits on the other's decode.
+Transcriber NewTranscriber(bool desktop, CancellationToken ct = default) => new(
+    Path.Combine(Root, "models", config.Model), Path.Combine(Root, "models", Transcriber.VadModel),
+    config.Prompt, (text, speech) => Heard(text, speech, desktop), line => Log(StreamLog(desktop, line)),
+    config.StretchSeconds, config.PauseMilliseconds / 1000.0,
+    liftQuietSpeech: true, keepSpeech: false, config.FlushSeconds, SplitTurns, cleaner,
+    config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore, ct,
+    notSpeech: config.SpeechGateEnabled ? NotSpeech : null,
+    onNotSpeech: (text, speech) => NotSpeechHeard(text, speech, null, desktop), vadThreshold: config.VadThreshold);
+
+// "Listener.exe replay [--desktop] <wav> [...]" feeds recorded 16 kHz mono 16-bit WAVs through the live path in place of
+// the microphone (or, with --desktop, of desktop audio), at real time (the pause and flush rules run on the clock): the
+// transcriber, speaker ID and Heard, so percepts, kept clips and guesses are written exactly as for live speech. For
+// testing against a copy of the database (listener.json Database). Exits when the files are done. Nothing else differs;
+// mute it with a separate config.
 if (args.Length >= 2 && args[0].Equals("replay", StringComparison.OrdinalIgnoreCase))
 {
-    var replay = new Transcriber(
-        Path.Combine(Root, "models", config.Model),
-        Path.Combine(Root, "models", Transcriber.VadModel),
-        config.Prompt, Heard, Log,
-        config.StretchSeconds, config.PauseMilliseconds / 1000.0,
-        liftQuietSpeech: true, keepSpeech: false, config.FlushSeconds, SplitTurns, cleaner,
-        config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore,
-        notSpeech: config.SpeechGateEnabled ? NotSpeech : null, onNotSpeech: NotHeard, vadThreshold: config.VadThreshold);
+    var asDesktop = args.Skip(1).Any(a => a.Equals("--desktop", StringComparison.OrdinalIgnoreCase));
+    var replay = NewTranscriber(asDesktop);
     await replay.Ready;
     var block = Transcriber.SampleRate / 10;
-    foreach (var file in args.Skip(1))
+    foreach (var file in args.Skip(1).Where(a => !a.Equals("--desktop", StringComparison.OrdinalIgnoreCase)))
     {
         var samples = ClipStore.ReadWav(file);
         Log($"Replaying {file}: {samples.Length / (double)Transcriber.SampleRate:0.0}s");
@@ -1619,10 +1598,9 @@ using var playing = config.PlayingEnabled
 nowPlaying = playing;
 if (playing != null) Log($"Now playing: watching each app's output (hold {config.PlayingHoldSeconds:0.#} s, at least {config.PlayingMinSeconds:0.#} s to count).");
 
-// What the machine plays, heard straight from it (DesktopAudio): its own transcriber, with no quiet-speech lift (a
-// digital copy is at full level), no speech gate (it learned from mic clips) and no turn splits, writing percepts and
-// clips through HeardFromMachine, and the clips it found no words in through MachineNotSpeech. Recording restarts after
-// a failure. Muted, it is fed silence, so its pause clock still runs.
+// What the machine plays, heard straight from it (DesktopAudio): the same transcription pass as the mic
+// (NewTranscriber), on its own instance. Recording restarts after a failure. Muted, it is fed silence, so its pause
+// clock still runs.
 using var desktopCancel = new CancellationTokenSource();
 if (config.DesktopAudioEnabled)
     _ = Task.Run(async () =>
@@ -1630,12 +1608,7 @@ if (config.DesktopAudioEnabled)
         Transcriber desktopTranscriber;
         try
         {
-            desktopTranscriber = new Transcriber(
-                Path.Combine(Root, "models", config.Model), Path.Combine(Root, "models", Transcriber.VadModel),
-                config.Prompt, HeardFromMachine, Log, config.StretchSeconds, config.PauseMilliseconds / 1000.0,
-                liftQuietSpeech: false, keepSpeech: false, config.FlushSeconds, null, null,
-                config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore, desktopCancel.Token,
-                onNotSpeech: (heard, audio) => MachineNotSpeech(heard.Trim(), audio, "no words"), vadThreshold: config.VadThreshold);
+            desktopTranscriber = NewTranscriber(desktop: true, desktopCancel.Token);
             await desktopTranscriber.Ready;
         }
         catch (Exception ex) { Log($"Desktop audio off: its transcriber failed to load: {ex.Message}"); return; }
@@ -1727,14 +1700,7 @@ while (true)
     try
     {
         using var cancel = new CancellationTokenSource();
-        var transcriber = new Transcriber(
-            Path.Combine(Root, "models", config.Model),
-            Path.Combine(Root, "models", Transcriber.VadModel),
-            config.Prompt, Heard, Log,
-            config.StretchSeconds, config.PauseMilliseconds / 1000.0,
-            liftQuietSpeech: true, keepSpeech: false, config.FlushSeconds, SplitTurns, cleaner,
-            config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore, cancel.Token,
-            notSpeech: config.SpeechGateEnabled ? NotSpeech : null, onNotSpeech: NotHeard, vadThreshold: config.VadThreshold);
+        var transcriber = NewTranscriber(desktop: false, cancel.Token);
         await transcriber.Ready;
 
         using var microphone = await Microphone.StartAsync(config.Microphone, samples =>
@@ -1867,9 +1833,9 @@ sealed class Config
 
     // ---- Desktop audio (DesktopAudio.cs: what the machine plays, heard straight from it) ----
     /// <summary>Also transcribe what this machine plays (a call's far end, a video), from the audio itself rather than
-    /// through the microphone: 'speech' percepts with source 'desktop', never answered, and every clip kept for
-    /// labelling (voice_clips.source 'desktop'), not speech included. A mic clip that only repeats it is dropped. The
-    /// MUTE file stops it too.</summary>
+    /// through the microphone, by the same pass as the mic (speech gate, turn splits, voice naming, sound percepts):
+    /// percepts with source 'desktop', never answered, and every clip kept for labelling (voice_clips.source 'desktop').
+    /// A mic clip that only repeats it is dropped. The MUTE file stops it too.</summary>
     public bool DesktopAudioEnabled { get; set; } = true;
     /// <summary>A mic clip is the machine coming back through the speakers when at least this share of its word pairs is
     /// what the machine said in the last half minute.</summary>

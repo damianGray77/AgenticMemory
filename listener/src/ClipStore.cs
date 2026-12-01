@@ -22,9 +22,9 @@ namespace Listener;
 /// live guess kept as "not speech". Clips under one second get a print for the gate but no voice guess.
 /// Each clip also records what WhoSpoke needs to know about Claude's own voice when it was heard (claude_quiet_s,
 /// claude_echo), so Listener.exe voice-check can replay the speaking-window rules on it later.
-/// What the machine plays (desktop audio) is kept too (SaveDesktop), with source 'desktop': the far end of a call the
-/// mic only half hears, and clean speech and not-speech for the gate. Labelled, it trains both layers like a mic clip;
-/// a desktop clip heard as not speech has no percept (what is playing is already a 'sight' percept).
+/// What the machine plays (desktop audio) goes through the same steps and is kept the same way, with source 'desktop':
+/// the far end of a call the mic only half hears, and clean speech and not-speech for the gate. Labelled, it trains both
+/// layers like a mic clip.
 /// Older rows also hold the guesses of the retired WeSpeaker candidates (wespeaker-enrolled, -learned, -trained) and
 /// WeSpeaker's voiceprint in voice_clips.voiceprint; nothing reads or writes them any more.
 /// Labelling happens in VoiceLabeller.exe. Unlabelled clips and their files go at the retention age (Prune).
@@ -49,7 +49,8 @@ public sealed class ClipStore
     int _homeDim;
 
     // The speech gate over the same prints, and the last clip it printed: the transcriber asks the gate first, then
-    // hands the same array on for voice ID and saving, which reuse the print instead of making it again.
+    // hands the same array on for voice ID and saving, which reuse the print instead of making it again. Two streams
+    // (mic and desktop audio) share it: a clip from the other one in between only means printing again.
     readonly VoiceHead _gateHead = new();
     string? _gateLabels;
     volatile Tuple<float[], float[]?>? _lastPrint;
@@ -228,43 +229,33 @@ public sealed class ClipStore
     /// words. Stored with the clip (claude_quiet_s, claude_echo).</summary>
     public readonly record struct ClaudeVoice(double? Quiet, bool Echo);
 
-    /// <summary>
-    /// Saves one clip and every candidate's guess. homePrint: the home-built describer's unit voiceprint (HomePrint;
-    /// null when off or under 1 s); live: the stored percepts.speaker. Never throws: a failure is logged and the percept stands.
-    /// </summary>
-    public void Save(long perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live,
-        ClaudeVoice claude) =>
-        Save((long?)perceptId, heardAt, text, speech, homePrint, live, claude, desktop: false);
+    /// <summary>Claude's voice as desktop audio has it: never there (the loopback leaves the listener out), so the
+    /// speaking-window columns say nothing (NULL and 0).</summary>
+    public static readonly ClaudeVoice NoClaude = new(null, false);
 
     /// <summary>Keeps a clip heard as a sound, not speech, before any voice was named for it (the speech gate turned it
-    /// away, or its text was a known hallucination): its sound percept, the speech model's text (for labelling only), the
-    /// home-built print, the home-trained guess and the gate's, so labelling it can still correct the gate.</summary>
-    public void SaveNotSpeech(long perceptId, string heardAt, string text, float[] speech, ClaudeVoice claude) =>
-        Save(perceptId, heardAt, text, speech, HomePrint(speech), null, claude, desktop: false);
+    /// away, the speech model found no words, or its text was a known hallucination): its sound percept, the speech
+    /// model's text (for labelling only), the home-built print, the home-trained guess and the gate's, so labelling it can
+    /// still correct the gate.</summary>
+    public void SaveNotSpeech(long perceptId, string heardAt, string text, float[] speech, ClaudeVoice claude, bool desktop) =>
+        Save(perceptId, heardAt, text, speech, HomePrint(speech), null, claude, desktop);
 
     /// <summary>
-    /// Keeps a clip of what the machine played (desktop audio), with source 'desktop'. perceptId: its speech percept, or
-    /// null when it was heard as not speech (no words, noise text, or no Speech among the sound tagger's labels). live:
-    /// the tag stored in percepts.speaker, or null for not speech. Claude's own voice is never in desktop audio, so the
-    /// speaking-window columns say nothing (NULL and 0). Not kept on a database without voice_clips.source.
+    /// Saves one clip and every candidate's guess. homePrint: the home-built describer's unit voiceprint (HomePrint;
+    /// null when off or under 1 s); live: the stored percepts.speaker. desktop: heard straight from the machine (desktop
+    /// audio), stored with source 'desktop', and not kept on a database without voice_clips.source. Never throws: a
+    /// failure is logged and the percept stands.
     /// </summary>
-    public void SaveDesktop(long? perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live)
-    {
-        if (_sourceColumn) Save(perceptId, heardAt, text, speech, homePrint ?? HomePrint(speech), live, new ClaudeVoice(null, false), desktop: true);
-    }
-
-    void Save(long? perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live,
+    public void Save(long perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live,
         ClaudeVoice claude, bool desktop)
     {
+        if (desktop && !_sourceColumn) return;
         string? path = null;
         try
         {
             var day = Path.Combine(_folder, heardAt[..10]);
             Directory.CreateDirectory(day);
-            // A clip with no percept is named by when it was kept (n for not speech from the mic, d for desktop audio),
-            // unique to the millisecond.
-            var name = perceptId?.ToString() ?? $"{(desktop ? "d" : "n")}{DateTime.Now:HHmmssfff}-{Random.Shared.Next(1000):000}";
-            path = Path.Combine(day, $"{name}.wav");
+            path = Path.Combine(day, $"{perceptId}.wav");
             WriteWav(path, speech);
             var home = homePrint != null ? _homeHead.Guess(homePrint) : null;
             // Under a second, homePrint is null (no voice guess), but the gate still has a print for the clip.
@@ -283,7 +274,7 @@ public sealed class ClipStore
                                   (_claudeColumns ? "@quiet, @echo, " : "") + (desktop ? "'desktop', " : "") + "@at); SELECT last_insert_rowid();";
                 cmd.Parameters.AddWithValue("@quiet", (object?)claude.Quiet ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@echo", claude.Echo ? 1 : 0);
-                cmd.Parameters.AddWithValue("@pid", (object?)perceptId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@pid", perceptId);
                 cmd.Parameters.AddWithValue("@at", heardAt);
                 cmd.Parameters.AddWithValue("@dur", speech.Length / (double)Transcriber.SampleRate);
                 cmd.Parameters.AddWithValue("@path", path);

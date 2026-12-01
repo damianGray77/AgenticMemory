@@ -14,6 +14,10 @@ namespace Listener;
 /// 5. Stick: a fragment that missed the bar but sounds like the voice just named inherits that name.
 /// 6. Owner gate: only the owner's voice (or a clip the candidate was unsure of but leaned towards the owner) reaches
 ///    the responder, once the candidate can name voices.
+/// 7. The machine: what the machine played (desktop audio) never reaches the responder, whoever it names.
+/// Both streams run these rules, each on its own instance (continuity follows one stream). Desktop audio has no Claude
+/// in it (the loopback leaves the listener out), so its clips come with ClaudeQuiet null and Echo false: rules 2 and 3
+/// never fire on it, and rule 4 turns a voice the candidate calls Claude into "other".
 /// </summary>
 public sealed class WhoSpoke
 {
@@ -25,9 +29,10 @@ public sealed class WhoSpoke
     /// voices yet or the clip is under a second). ClaudeQuiet: seconds since Claude's voice last stopped (0 while it
     /// speaks, null when it has not spoken). Echo: the text matched Claude's own words of the last 30 s
     /// (Responder.IsEcho). Naming: the candidate has been trained (ClipStore.Naming), which arms the owner gate.
+    /// Machine: heard straight from the machine (desktop audio), not through the mic.
     /// </summary>
     public readonly record struct Clip(float[]? Print, (string Name, float Score, string Guess)? Tag, double Seconds, DateTime At,
-        double? ClaudeQuiet, bool Echo, bool Naming);
+        double? ClaudeQuiet, bool Echo, bool Naming, bool Machine = false);
 
     /// <summary>The call: the speaker (null when unnamed), the candidate's score, the rule that settled it, and whether the
     /// clip may go on to the addressee and responder.</summary>
@@ -141,6 +146,9 @@ public sealed class WhoSpoke
         var ownerLeaning = unsure && why != Reason.Stick && guess == _owner;
         if (mayAnswer && speaker is not null && speaker != _owner && !ownerLeaning && _requireKnown && clip.Naming)
             mayAnswer = false;
+        // What the machine plays is heard, never answered: a video saying "Claude" is not talking to Claude, and the far
+        // end of a call is talking to the owner.
+        if (clip.Machine) mayAnswer = false;
         return new Verdict(speaker, score, why, mayAnswer);
     }
 
