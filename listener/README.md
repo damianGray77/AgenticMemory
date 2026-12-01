@@ -195,9 +195,23 @@ downloaded models (step 2) are always manual.
     not two scene changes.
   - **Mic echo.** Keep the mic's own audio enhancements on: they take the machine's sound out of
     what the mic hears. Whatever comes through anyway is dropped. A mic clip counts as the machine
-    when at least `DesktopEchoShare` (0.6) of its word pairs are what the machine said in the
-    last 30 s. The desktop stream writes its text up only once the machine pauses, or after 15 s
-    of speech, so during a long speech the mic's copy of its start would come in first.
+    when it scores at least `DesktopEchoShare` (0.6) against what the machine said in the last
+    30 s, on either of two measures (`EchoBook`):
+    - **Word pairs:** the share of its word pairs the machine said. A person who reuses a few of
+      its words still counts as a person.
+    - **Words in order:** how well its words line up, in order, with one stretch of the machine's
+      words, where each misheard, extra or missed word costs one. This counts only when at least
+      four words match.
+    - Why both: the mic's ASR of the speaker copy mishears words, and every wrong word breaks two
+      pairs. "This is a desktop audio disk of a listener", heard for "...test of the listener",
+      kept only 50% of its pairs, but its words line up at 78%.
+    - On 240 copies of Claude's own voice that came through the mic, pairs alone caught 52% and
+      either measure caught 62%. Among 123 of Damian's replies to what Claude had just said, no
+      more were dropped than with pairs alone. The four-word floor keeps a reply like "why can't
+      you use tools?" a person.
+
+    The desktop stream writes its text up only once the machine pauses, or after 15 s of speech,
+    so during a long speech the mic's copy of its start would come in first.
     - When the machine was playing during a mic clip, the desktop transcriber reads what it holds
       but hasn't written up (`Transcriber.PeekAsync`), and the clip is matched against that too.
     - The read is one decode, on the desktop stream's own speech model, at most 8 s. It is the
