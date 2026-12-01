@@ -86,15 +86,19 @@ if (args.Length >= 1 && args[0].Equals("xtts-check", StringComparison.OrdinalIgn
     return;
 }
 
-// "Listener.exe xtts-say <text> [--voice NAME] [--temp T] [--out FILE] [--no-play]" speaks a line with the XTTS
-// voice exactly as replies are made (same clean-up and splitting), times it, and plays it: for auditioning voices
-// and temperatures without the daemon. Writes xtts-say.wav unless --out says otherwise.
+// "Listener.exe xtts-say <text> [--voice NAME] [--temp T] [--out FILE] [--no-play] [--stream [--silent-device]]" speaks
+// a line with the XTTS voice exactly as replies are made (same clean-up and splitting), times it, and plays it: for
+// auditioning voices and temperatures without the daemon. Writes xtts-say.wav unless --out says otherwise.
+// --stream makes each piece as replies now do, in windows played while the rest is made, and reports when the first
+// sound came, whether playback would have caught up with the voice anywhere (a gap mid-sentence), and how far the
+// windows' seams differ from the same latents voiced in one pass. Playback is simulated in real time, or with
+// --silent-device runs through the real sound device fed silence, so the device's own timing is used and nothing is heard.
 if (args.Length >= 1 && args[0].Equals("xtts-say", StringComparison.OrdinalIgnoreCase))
 {
     string voice = config.XttsVoice, outFile = Path.Combine(Root, "xtts-say.wav");
     var temp = config.XttsTemperature;
     var speed = config.XttsSpeed;
-    var play = true;
+    bool play = true, stream = false, silentDevice = false;
     var words = new List<string>();
     for (var i = 1; i < args.Length; i++)
         switch (args[i].ToLowerInvariant())
@@ -104,10 +108,17 @@ if (args.Length >= 1 && args[0].Equals("xtts-say", StringComparison.OrdinalIgnor
             case "--speed": speed = float.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
             case "--out": outFile = Path.GetFullPath(args[++i]); break;
             case "--no-play": play = false; break;
+            case "--stream": stream = true; break;
+            case "--silent-device": silentDevice = true; break;
             default: words.Add(args[i]); break;
         }
     using var x = new XttsVoice(XttsDir(), voice, temp, Console.WriteLine) { Speed = speed };
     if (!await x.StartAsync(TimeSpan.FromMinutes(3))) return;
+    if (stream)
+    {
+        await XttsStreamCheck(x, string.Join(' ', words), outFile, play, silentDevice);
+        return;
+    }
     var made = new List<float>();
     var clock = System.Diagnostics.Stopwatch.StartNew();
     foreach (var piece in Responder.SplitForXtts(Responder.NormalizeForXtts(string.Join(' ', words))))
@@ -122,6 +133,77 @@ if (args.Length >= 1 && args[0].Equals("xtts-say", StringComparison.OrdinalIgnor
     Console.WriteLine($"{made.Count / 24000.0:0.0}s in {clock.Elapsed.TotalSeconds:0.0}s -> {outFile}");
     if (play) using (var player = new System.Media.SoundPlayer(outFile)) player.PlaySync();
     return;
+}
+
+// xtts-say --stream: each piece streamed as replies are, played in real time (simulated, through the sound device fed
+// silence, or out loud), then the same latents voiced in one pass to measure the seams against.
+async Task XttsStreamCheck(XttsVoice x, string text, string outFile, bool play, bool silentDevice)
+{
+    var rate = x.SampleRate;
+    using var device = play || silentDevice ? new PcmPlayer(rate) : null;
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    // The simulated player: when the audio queued so far runs out, and every time playback caught up with the voice.
+    double runsOutAt = -1, gaps = 0, firstSound = -1;
+    var stalls = 0;
+    var streamed = new List<float>();
+    var whole = new List<float>();
+    var seams = new List<int>();   // where each window's audio starts in streamed
+    var voiced = new List<double>();   // agreement at the seams that can be heard: voiced (few zero crossings) and loud
+    void Emit(float[] samples)
+    {
+        var now = clock.Elapsed.TotalSeconds;
+        var length = samples.Length / (double)rate;
+        if (firstSound < 0) { firstSound = now; runsOutAt = now; }
+        if (device == null && now > runsOutAt + 0.005) { gaps += now - runsOutAt; stalls++; runsOutAt = now; }
+        if (device != null && streamed.Count > 0 && device.Buffered == 0) stalls++;
+        runsOutAt += length;
+        seams.Add(streamed.Count);
+        streamed.AddRange(samples);
+        device?.Write(play ? samples : new float[samples.Length]);
+    }
+    double Buffered() => device?.Buffered ?? Math.Max(0, runsOutAt - clock.Elapsed.TotalSeconds);
+    foreach (var piece in Responder.SplitForXtts(Responder.NormalizeForXtts(text)))
+    {
+        var stats = new XttsVoice.StreamStats();
+        var started = clock.Elapsed.TotalSeconds;
+        var before = streamed.Count;
+        var one = x.StreamAndWhole(piece, Emit, Buffered, stats);
+        var made = (streamed.Count - before) / (double)rate;
+        Console.WriteLine($"  {made:0.0}s of audio in {clock.Elapsed.TotalSeconds - started:0.0}s, first sound after {stats.FirstAudioSeconds:0.00}s " +
+                          $"(prefix {stats.PrefixSeconds:0.00}s, {stats.Steps} codes at {1000 * stats.StepSeconds / Math.Max(1, stats.Steps):0.0} ms, " +
+                          $"{stats.Windows} windows of {stats.WindowRows / (double)Math.Max(1, stats.Windows):0} latents in {stats.VocoderSeconds:0.00}s): {piece}");
+        // Seams: how closely the two windows agreed where they were blended. (Not against the one-pass audio sample for
+        // sample: each window runs up to 0.5% faster or slower than the one pass, so they drift apart by design.)
+        var length = streamed.Count - before - one.Length;
+        Console.WriteLine($"    {length:+0;-0;0} samples against the same latents in one pass; " +
+                          (double.IsPositiveInfinity(stats.WorstSeamDb) ? "no seams" : $"worst seam: windows agree to {stats.WorstSeamDb:0.0} dB over the blend"));
+        if (stats.Seams.Count > 0)
+            Console.WriteLine("    seams (agreement dB / zero crossings a second / level): " +
+                              string.Join(", ", stats.Seams.Select(s => $"{s.Db:0.0}/{s.Crossings:0}/{s.Rms:0.000}")));
+        voiced.AddRange(stats.Seams.Where(s => s.Crossings < 2500 && s.Rms > 0.03).Select(s => s.Db));
+        whole.AddRange(one);
+        whole.AddRange(new float[rate / 12]);
+        var gap = new float[rate / 12];
+        seams.Add(streamed.Count);
+        streamed.AddRange(gap);
+        device?.Write(gap);
+        runsOutAt += gap.Length / (double)rate;
+    }
+    var finished = clock.Elapsed.TotalSeconds;
+    if (device != null) device.Drain(new ManualResetEventSlim(false));
+    Console.WriteLine($"First sound after {firstSound:0.00}s; {streamed.Count / (double)rate:0.0}s of audio made by {finished:0.0}s; " +
+                      (device != null ? $"the device played to the end at {clock.Elapsed.TotalSeconds:0.0}s, ran dry {stalls} times before the end"
+                                      : $"playback caught up with the voice {stalls} times ({gaps:0.00}s of gaps)"));
+    if (voiced.Count > 0)
+    {
+        voiced.Sort();
+        Console.WriteLine($"Voiced, loud seams: {voiced.Count}, agreement worst {voiced[0]:0.0} dB, median {voiced[voiced.Count / 2]:0.0} dB, " +
+                          $"{voiced.Count(d => d < 12)} under 12 dB");
+    }
+    Responder.WritePcm16Wav(outFile, streamed, rate);
+    Responder.WritePcm16Wav(Path.ChangeExtension(outFile, null) + "-whole.wav", whole, rate);
+    Console.WriteLine($"-> {outFile} (streamed) and {Path.ChangeExtension(outFile, null)}-whole.wav (one pass)");
+    await Task.CompletedTask;
 }
 
 if (args.Length >= 1 && args[0].Equals("asr-test", StringComparison.OrdinalIgnoreCase))
@@ -679,11 +761,11 @@ ClipStore.ClaudeVoice ClaudeNow(string text) => new(
 
 // The same for a clip of either stream. The mic guesses Claude was speaking in it from when the TTS played (ClaudeNow:
 // 4 s plus the clip's length). Desktop audio knows: the listener's own sound is recorded apart, so Claude was speaking in
-// a desktop clip when that sound played during it -- the clip, then the stream's pause and flush, and a margin for its
-// decode, as MachineEcho reckons it. A short tail written up late ("which is harmless", 5.97 s after the voice stopped)
+// a desktop clip when that sound played during it -- the clip, then the stream's wait for the end of speech (the longer of
+// the pause and the flush), and a margin for its decode, as MachineEcho reckons it. A short tail written up late ("which is harmless", 5.97 s after the voice stopped)
 // fell outside the mic's window and was named other.
 ClipStore.ClaudeVoice ClaudeFor(bool desktop, string text, double seconds) => !desktop ? ClaudeNow(text) : new(
-    (DateTime.Now - ownAudibleAt).TotalSeconds < seconds + config.PauseMilliseconds / 1000.0 + config.FlushSeconds + 2 ? 0d : null,
+    (DateTime.Now - ownAudibleAt).TotalSeconds < seconds + Math.Max(config.PauseMilliseconds / 1000.0, config.FlushSeconds) + 2 ? 0d : null,
     responder?.IsEcho(text) == true);
 
 // Each clip with words in it, from either stream: the mic (the room) or desktop audio (what the machine played, heard
@@ -805,8 +887,9 @@ void Heard(string text, float[] speech, bool desktop)
     // No desktop stream (off, or its transcriber failed to load): nothing to compare with.
     if (machineEars is not { } ears) return null;
     if (machineSaid.Share(text) is { } said && said >= config.DesktopEchoShare) return (said, null);
-    // How long ago this clip began: its length, then the mic's own pause and flush, and a margin for its decode.
-    var since = clipSeconds + config.PauseMilliseconds / 1000.0 + config.FlushSeconds + 2;
+    // How long ago this clip began: its length, then the mic's own wait for the end of speech (the longer of the pause and
+    // the flush, which both count from when the speech stopped), and a margin for its decode.
+    var since = clipSeconds + Math.Max(config.PauseMilliseconds / 1000.0, config.FlushSeconds) + 2;
     if ((DateTime.Now - machineAudibleAt).TotalSeconds > since) return null;
     var asked = DateTime.Now;
     string? unsaid = null;

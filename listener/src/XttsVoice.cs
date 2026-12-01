@@ -198,17 +198,65 @@ public sealed class XttsVoice : IDisposable
         }
     }
 
+    public int SampleRate => _m?.SampleRate ?? 24000;
+
+    /// <summary>One piece of text, streamed: emit gets each new run of 24 kHz samples as soon as HiFi-GAN has made it,
+    /// while the GPT is still sampling the rest, so the first word plays about a second after the call instead of
+    /// after the whole piece (a 9 s sentence took 7.5 s). buffered says how many seconds of audio are still queued to
+    /// play: the windows stay small while playback is close behind and grow once it is well ahead. False when it failed
+    /// before any audio came out (the caller has SAPI say the piece); a failure after that ends the piece where it got
+    /// to, since the start of it has already been heard.</summary>
+    public bool GenerateStreaming(string text, Action<float[]> emit, Func<double> buffered, StreamStats? stats = null)
+    {
+        if (!_ready) return false;
+        var any = false;
+        try
+        {
+            Speak(text, Voice, Temperature, Speed, new Streamer(this, s => { any = true; emit(s); }, buffered, stats));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"XTTS couldn't speak that ({ex.GetType().Name}: {ex.Message}); " +
+                         (any ? "the rest of it is left unsaid" : "SAPI covers it"));
+            return any;
+        }
+    }
+
+    /// <summary>For xtts-say --stream: streams one piece as GenerateStreaming does, then voices the same latents in one
+    /// pass and returns that, so the windows' seams can be measured against unbroken audio.</summary>
+    internal float[] StreamAndWhole(string text, Action<float[]> emit, Func<double> buffered, StreamStats stats)
+    {
+        var streamer = new Streamer(this, emit, buffered, stats);
+        Speak(text, Voice, Temperature, Speed, streamer);
+        lock (_gate) return streamer.VoiceWhole();
+    }
+
+    /// <summary>What one streamed piece cost, for timing it (xtts-say --stream).</summary>
+    public sealed class StreamStats
+    {
+        public int Steps, Windows, WindowRows;
+        public double PrefixSeconds, StepSeconds, VocoderSeconds, FirstAudioSeconds = -1;
+        /// <summary>Over each seam's blend, the energy of the earlier window's audio over how far the later one's differs (dB).</summary>
+        public double WorstSeamDb = double.PositiveInfinity;
+        /// <summary>Each seam: that agreement, the tail's zero crossings a second (hiss is in the thousands), and its RMS level.</summary>
+        public readonly List<(double Db, double Crossings, double Rms)> Seams = new();
+    }
+
     /// <summary>The token ids XTTS would read for this text (for checking the tokenizer against Python's).</summary>
     public static List<int> Tokens(string modelDir, string text) =>
         new XttsTokenizer(Path.Combine(modelDir, "vocab.json")).Encode(text.Trim().ToLowerInvariant());
 
-    float[] Speak(string text, string voiceName, float temperature, float speed = 1f)
+    /// <summary>The whole piece's samples; or, with a streamer, nothing returned: the streamer is handed the latents as they
+    /// are made and voices them in windows.</summary>
+    float[] Speak(string text, string voiceName, float temperature, float speed = 1f, Streamer? streamer = null)
     {
         var (latent, speaker) = LoadVoice(voiceName);
         var ids = _tokenizer!.Encode(text.Trim().ToLowerInvariant());
         if (ids.Count >= _m.MaxTextTokens) throw new ArgumentException($"{ids.Count} tokens; XTTS takes at most {_m.MaxTextTokens}");
         lock (_gate)
         {
+            var clock = Stopwatch.StartNew();
             int dim = _m.Dim;
             // The prefix: the voice's 32 conditioning latents, then [START] text [STOP] (+ text positions),
             // then the start-of-audio code at audio position 0.
@@ -227,6 +275,7 @@ public sealed class XttsVoice : IDisposable
             var latents = new List<float>(dim * 256);
             var logits = new float[_m.AudioVocab];
             Prefix(embeds, prefix, latents, logits);
+            streamer?.Begin(speaker, speed, clock.Elapsed.TotalSeconds);
             int filled = prefix;
             var step = new float[dim];
             for (var i = 0; i < _m.MaxGen; i++)
@@ -236,17 +285,225 @@ public sealed class XttsVoice : IDisposable
                 seen.Add(code);
                 AddRows(step, 0, _melEmb, code, _melPos, i + 1, dim);
                 Step(step, ref filled, latents, logits);
+                streamer?.Offer(latents, final: false);
             }
 
+            if (streamer != null)
+            {
+                streamer.Offer(latents, final: true);
+                return [];
+            }
             // One latent per input code (start + each code but the stop) -> HiFi-GAN with the speaker's embedding.
             int T = latents.Count / dim;
             var lat = latents.ToArray();
             if (speed > 0 && Math.Abs(speed - 1f) > 0.001f) (lat, T) = Stretch(lat, T, dim, 1f / speed);
-            using var latValue = OrtValue.CreateTensorValueFromMemory(lat, new long[] { 1, T, dim });
-            using var spkValue = OrtValue.CreateTensorValueFromMemory((float[])speaker.Clone(), new long[] { 1, 512, 1 });
-            using var run = new RunOptions();
-            using var outputs = _vocoder!.Run(run, ["latents", "speaker"], [latValue, spkValue], ["wav"]);
-            return outputs[0].GetTensorDataAsSpan<float>().ToArray();
+            return Vocode(lat, T, speaker);
+        }
+    }
+
+    /// <summary>HiFi-GAN: T latents (rows of lat) and the speaker's embedding -> 24 kHz samples.</summary>
+    float[] Vocode(float[] lat, int T, float[] speaker)
+    {
+        using var latValue = OrtValue.CreateTensorValueFromMemory(lat, new long[] { 1, T, _m.Dim });
+        using var spkValue = OrtValue.CreateTensorValueFromMemory((float[])speaker.Clone(), new long[] { 1, 512, 1 });
+        using var run = new RunOptions();
+        using var outputs = _vocoder!.Run(run, ["latents", "speaker"], [latValue, spkValue], ["wav"]);
+        return outputs[0].GetTensorDataAsSpan<float>().ToArray();
+    }
+
+    // ---- Streaming: HiFi-GAN run on overlapping windows of the latents while the GPT is still sampling. HiFi-GAN is
+    // convolutional, so a stretch of audio depends only on the latents around it (about Margin either way): each
+    // window starts LeftContext latents back, and its last Holdback latents are held back, unplayed, until the next
+    // window has voiced them again with what follows them known. The next window is spliced in somewhere in that
+    // held stretch.
+    // Where a latent lands in a window's audio: the vocoder stretches the latents 4x, resamples 22050 -> 24000 Hz, then
+    // upsamples 256x, all by fixed scale factors, so latent k is at sample k * SamplesPerLatent wherever the window
+    // starts (a window from latent 0 matches the one-pass audio sample for sample). But a window that starts mid-piece
+    // lays HiFi-GAN's frame grid 4.35 frames a latent from its own start, a fraction of a frame off the last window's,
+    // and the same sound comes out with its pitch pulses moved: blended at a fixed point, the two copies agreed to only
+    // -3 dB over the seam. Three things put that right, measured on the seams that can be heard (voiced and loud):
+    // starting each window where its grid lines up with a whole frame (GridStart: median agreement 25 dB, but some
+    // seams still near 0), sliding the new window by a few samples to match (AlignRange), and choosing the splice point
+    // in the held stretch where the two copies differ least (Splice): where they agree, or the speech is quiet.
+    const double SamplesPerLatent = 4 * (24000.0 / 22050.0) * 256;   // 1114.56: 46 ms of speech per latent
+    const int FirstRows = 12;      // latents a reply's first sound waits for, beyond the held ones (about 0.9 s in all)
+    const int MinRows = 10;        // the smallest later window, used while playback is close behind
+    const int MaxRows = 48;        // the largest, once playback is well ahead (fewer windows, less voiced twice)
+    const double LowWater = 0.8;   // seconds of queued audio under which a window goes out as soon as MinRows are ready
+    const int LeftContext = 8;     // latents a window starts before its new ones
+    const int Holdback = 10;       // latents at a window's end held back for the next window to be spliced in among
+    const int Margin = 3;          // latents at a window's edge too near it to trust
+    const int GridSearch = 10;     // latents a window may start earlier than LeftContext asks, to line its frame grid up
+    const int AlignRange = 24;     // samples the new window may slide at a splice (the grid leaves them at most 22 apart)
+    const int Crossfade = 480;     // 20 ms
+    const int SpliceStep = 24;     // 1 ms between the splice points tried
+
+    /// <summary>Takes one piece's latents as the GPT makes them, voices them window by window, and emits the audio.</summary>
+    internal sealed class Streamer(XttsVoice x, Action<float[]> emit, Func<double> buffered, StreamStats? stats)
+    {
+        float[] _speaker = [];
+        double _scale = 1;          // latents in per latent voiced: 1 / Speed
+        readonly List<float> _z = new();   // the latents to voice: the GPT's, or stretched in time for Speed
+        int _done;                  // latents played up to (exclusive): the held audio starts there
+        float[]? _held;             // the last window's audio from _done to its end, not yet played
+        int _heldTrusted;           // how much of it lies far enough from that window's end to splice in
+        readonly Stopwatch _clock = Stopwatch.StartNew();
+        double _lastStep;
+
+        public void Begin(float[] speaker, float speed, double prefixSeconds)
+        {
+            _speaker = speaker;
+            _scale = speed > 0 && Math.Abs(speed - 1f) > 0.001f ? 1.0 / speed : 1;
+            if (stats != null) stats.PrefixSeconds = prefixSeconds;
+            _lastStep = _clock.Elapsed.TotalSeconds;
+        }
+
+        public void Offer(List<float> latents, bool final)
+        {
+            int dim = x._m.Dim;
+            if (stats != null && !final)
+            {
+                var now = _clock.Elapsed.TotalSeconds;
+                stats.Steps++;
+                stats.StepSeconds += now - _lastStep;
+                _lastStep = now;
+            }
+            Extend(latents, latents.Count / dim, final);
+            int have = _z.Count / dim;
+            if (final)
+            {
+                if (have > _done) Voice(_done, have, have, final: true);
+                else if (_held is { Length: > 0 } held) emit(held);
+                return;
+            }
+            int ready = have - Holdback;   // latents whose right-hand context is known
+            int fresh = ready - _done;
+            bool go = _done == 0
+                ? fresh >= FirstRows && buffered() < LowWater || fresh >= MaxRows
+                : fresh >= MaxRows || fresh >= MinRows && buffered() < LowWater;
+            if (go) Voice(_done, ready, have, final: false);
+            _lastStep = _clock.Elapsed.TotalSeconds;   // a window's time is the vocoder's, not the next step's
+        }
+
+        /// <summary>Brings _z up to date with T latents: the latents themselves at Speed 1, else Stretch's rows (the same
+        /// linear interpolation, one row at a time) for every row whose two source latents are already made.</summary>
+        void Extend(List<float> latents, int T, bool final)
+        {
+            int dim = x._m.Dim;
+            if (_scale == 1)
+            {
+                for (var i = _z.Count; i < T * dim; i++) _z.Add(latents[i]);
+                return;
+            }
+            int total = final ? Math.Max(1, (int)Math.Floor(T * _scale)) : int.MaxValue;
+            for (var row = _z.Count / dim; row < total; row++)
+            {
+                var src = Math.Max(0, (row + 0.5) / _scale - 0.5);
+                int a = (int)src;
+                if (!final && a + 1 > T - 1) break;   // its right-hand source isn't made yet
+                a = Math.Min(a, T - 1);
+                int b = Math.Min(a + 1, T - 1);
+                var w = (float)(src - a);
+                for (var c = 0; c < dim; c++) _z.Add(latents[a * dim + c] * (1 - w) + latents[b * dim + c] * w);
+            }
+            if (final && _z.Count > total * dim) _z.RemoveRange(total * dim, _z.Count - total * dim);
+        }
+
+        /// <summary>The window's first latent: at most `latest`, and of the GridSearch before that, the one whose frame grid
+        /// falls nearest a whole frame of a window started at 0 (4.354 frames a latent: 17 latents is 74.01 frames).</summary>
+        static int GridStart(int latest)
+        {
+            if (latest <= 0) return 0;
+            int best = latest;
+            double bestOff = 1;
+            for (var w = latest; w >= Math.Max(0, latest - GridSearch); w--)
+            {
+                var frames = w * 4 * (24000.0 / 22050.0);
+                var off = Math.Abs(frames - Math.Round(frames));
+                if (off < bestOff - 1e-9) { bestOff = off; best = w; }
+            }
+            return best;
+        }
+
+        /// <summary>Where to splice the new window's audio (wav, whose sample `start` is where held starts) into the held
+        /// audio: the point q in held's trusted stretch, every SpliceStep, and the slide d within AlignRange, where the two
+        /// differ least over a Crossfade (summed squared difference: small where they agree, or where it is quiet).</summary>
+        static (int Q, int D, int K) Splice(float[] held, int trusted, float[] wav, int start, int stop)
+        {
+            int k = Math.Min(Crossfade, Math.Min(held.Length, stop - start - AlignRange));
+            if (k <= 0) return (0, 0, Math.Max(0, Math.Min(held.Length, stop - start)));
+            int lastQ = Math.Min(Math.Min(trusted, held.Length) - k, stop - start - AlignRange - k);
+            if (lastQ < 0) lastQ = 0;
+            (int Q, int D) best = (0, 0);
+            var bestApart = double.PositiveInfinity;
+            for (var q = 0; q <= lastQ; q += SpliceStep)
+                for (var d = -AlignRange; d <= AlignRange; d++)
+                {
+                    if (start + q + d < 0 || start + q + d + k > wav.Length) continue;
+                    double apart = 0;
+                    for (var i = 0; i < k && apart < bestApart; i++)
+                    {
+                        var diff = held[q + i] - wav[start + q + d + i];
+                        apart += diff * (double)diff;
+                    }
+                    if (apart < bestApart) { bestApart = apart; best = (q, d); }
+                }
+            return (best.Q, best.D, k);
+        }
+
+        /// <summary>Every latent of the piece in one HiFi-GAN pass (for comparing against the windows).</summary>
+        public float[] VoiceWhole() => x.Vocode(_z.ToArray(), _z.Count / x._m.Dim, _speaker);
+
+        /// <summary>Voices latents [from, end) with context before them, plays what is held from the last window up to the
+        /// splice, then this window's audio to latent `to`, and holds the rest back for the next window.</summary>
+        void Voice(int from, int to, int end, bool final)
+        {
+            int dim = x._m.Dim;
+            int w0 = GridStart(from - LeftContext);
+            var started = _clock.Elapsed.TotalSeconds;
+            var rows = end - w0;
+            var wav = x.Vocode(_z.GetRange(w0 * dim, rows * dim).ToArray(), rows, _speaker);
+            if (stats != null) { stats.Windows++; stats.WindowRows += rows; stats.VocoderSeconds += _clock.Elapsed.TotalSeconds - started; }
+            var origin = Math.Round(w0 * SamplesPerLatent);
+            int Pos(int latent) => Math.Clamp((int)(Math.Round(latent * SamplesPerLatent) - origin), 0, wav.Length);
+            int start = Pos(from);
+            int stop = final ? wav.Length : Pos(to);
+            float[] output;
+            if (_held is { } held)
+            {
+                var (q, d, k) = Splice(held, _heldTrusted, wav, start, stop);
+                int resume = Math.Min(stop, start + q + d + k);   // this window's audio carries on from here
+                output = new float[q + k + (stop - resume)];
+                held.AsSpan(0, q).CopyTo(output);
+                double same = 0, apart = 0;
+                for (var i = 0; i < k; i++)
+                {
+                    float a = held[q + i], b = wav[start + q + d + i];
+                    same += a * (double)a;
+                    apart += (a - b) * (double)(a - b);
+                    var w = (i + 0.5f) / k;
+                    output[q + i] = a * (1 - w) + b * w;
+                }
+                wav.AsSpan(resume, stop - resume).CopyTo(output.AsSpan(q + k));
+                if (stats != null && k > 0)
+                {
+                    var crossings = 0;
+                    for (var i = 1; i < k; i++) if (held[q + i - 1] < 0 != held[q + i] < 0) crossings++;
+                    var db = same > 1e-6 ? 10 * Math.Log10(same / Math.Max(apart, 1e-12)) : 99;
+                    stats.Seams.Add((db, crossings / (double)k * x.SampleRate, Math.Sqrt(same / k)));
+                    if (same > 1e-4) stats.WorstSeamDb = Math.Min(stats.WorstSeamDb, db);
+                }
+            }
+            else output = wav[start..stop];
+            if (final) _held = null;
+            else
+            {
+                _held = wav[stop..];
+                _heldTrusted = Math.Max(0, Pos(end - Margin) - stop);
+            }
+            _done = to;
+            if (stats is { FirstAudioSeconds: < 0 }) stats.FirstAudioSeconds = _clock.Elapsed.TotalSeconds;
+            if (output.Length > 0) emit(output);
         }
     }
 

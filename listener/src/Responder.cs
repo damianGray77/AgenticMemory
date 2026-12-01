@@ -385,7 +385,7 @@ public sealed partial class Responder : IDisposable
         if (stream.SpokeAnything)
         {
             // Already spoken, sentence by sentence; just roll the conversation window forward.
-            _log?.Invoke($"Reply in {clock.Elapsed.TotalSeconds:0.0}s (streamed): {reply ?? "(no final text)"}");
+            _log?.Invoke($"Reply in {clock.Elapsed.TotalSeconds:0.0}s (streamed{stream.Timing}): {reply ?? "(no final text)"}");
             _engagedUntil = DateTime.Now.AddSeconds(_conversationSeconds);
             _exchanged?.Invoke();
             return;
@@ -465,8 +465,69 @@ public sealed partial class Responder : IDisposable
     void Speak(string text)
     {
         _speaking(true);
-        try { PlayChunk(TryGenerateWav(text, 0), text); }
+        try
+        {
+            if (_xtts is { } xtts && OpenPlayer(xtts) is { } pcm)
+                using (pcm)
+                {
+                    SpeakStreamed(xtts, pcm, text);
+                    if (!pcm.Drain(_hush)) _log?.Invoke("Do not disturb: cut off mid-reply.");
+                }
+            else PlayChunk(TryGenerateWav(text, 0), text);
+        }
         finally { _speaking(false); }
+    }
+
+    /// <summary>The streamed voice's output, or null (and the wav path) when the sound device won't open.</summary>
+    PcmPlayer? OpenPlayer(XttsVoice xtts)
+    {
+        try { return new PcmPlayer(xtts.SampleRate); }
+        catch (Exception ex) { _log?.Invoke($"Streamed playback unavailable ({ex.Message}); whole sentences instead"); return null; }
+    }
+
+    /// <summary>
+    /// XTTS, streamed into pcm: each piece is played while the GPT is still making it (XttsVoice.GenerateStreaming), so
+    /// the first word sounds about a second after the text arrives instead of after the whole sentence is made (a 9 s
+    /// sentence took 7.5 s, most of the 10-20 s between a question and the answer). The next piece is made while this
+    /// one plays. A piece that fails before any of it was heard is said by SAPI once what is queued has played; one that
+    /// fails partway ends there. onFirstSound runs when the text's first audio is queued.
+    /// </summary>
+    void SpeakStreamed(XttsVoice xtts, PcmPlayer pcm, string text, Action? onFirstSound = null)
+    {
+        if (_dnd) return;
+        if (!xtts.WaitReady(TimeSpan.FromSeconds(30)))
+        {
+            _log?.Invoke("XTTS isn't ready; SAPI speaks this one");
+            pcm.Drain(_hush);
+            PlayChunk(null, text);
+            return;
+        }
+        _said.Add(text);
+        var heard = false;
+        foreach (var piece in SplitForXtts(NormalizeForXtts(text)))
+        {
+            var started = false;
+            var ok = xtts.GenerateStreaming(piece, samples =>
+            {
+                if (_dnd) return;
+                started = true;
+                if (!heard)
+                {
+                    heard = true;
+                    _log?.Invoke($"Speaking (XTTS {xtts.Voice}): {text}");
+                    onFirstSound?.Invoke();
+                }
+                pcm.Write(samples);
+            }, () => pcm.Buffered);
+            if (_dnd) return;
+            if (!ok && !started)
+            {
+                if (!pcm.Drain(_hush)) return;
+                PlayChunk(null, piece);
+                continue;
+            }
+            pcm.Write(new float[xtts.SampleRate / 12]);   // ~80 ms between pieces, as the whole-sentence path leaves
+        }
     }
 
     /// <summary>
@@ -687,8 +748,10 @@ public sealed partial class Responder : IDisposable
     {
         const int MinChunk = 30;   // merge tiny fragments ("Ha.") into the next sentence
         readonly System.Collections.Concurrent.BlockingCollection<Task<(string? Wav, string Text)>> _queue = new();
+        readonly System.Collections.Concurrent.BlockingCollection<string> _sentences = new();   // XTTS: streamed in order
         readonly System.Text.StringBuilder _buf = new();
         readonly object _gate = new();
+        readonly Stopwatch _clock = Stopwatch.StartNew();   // from the ask: where the wait goes, for the "Reply in" line
         Task _synthTail = Task.CompletedTask;
         Task? _player;
         int _chunk;
@@ -698,6 +761,14 @@ public sealed partial class Responder : IDisposable
         public SessionCommand? Command { get; private set; }   // a [NEW] / [TELL] line, kept whole and never spoken
         public string? Tail { get; private set; }               // anything the brain said after it (spoken)
         public bool SpokeAnything { get; private set; }
+        public double FirstSentenceAt { get; private set; } = -1;   // seconds from the ask to the first whole sentence
+        public double FirstSoundAt { get; private set; } = -1;      // ... and to its first sound
+
+        /// <summary>Where the wait went: "first sound at 3.1s: 1.9s for the first sentence, 1.2s to voice it".</summary>
+        public string Timing => FirstSoundAt < 0 ? "" :
+            $", first sound at {FirstSoundAt:0.0}s: {FirstSentenceAt:0.0}s for the first sentence, {FirstSoundAt - FirstSentenceAt:0.0}s to voice it";
+
+        void Heard() { if (FirstSoundAt < 0) FirstSoundAt = _clock.Elapsed.TotalSeconds; }
 
         public void OnText(string delta)
         {
@@ -753,6 +824,13 @@ public sealed partial class Responder : IDisposable
         void Enqueue(string sentence)
         {
             SpokeAnything = true;
+            if (FirstSentenceAt < 0) FirstSentenceAt = _clock.Elapsed.TotalSeconds;
+            if (r._xtts != null)
+            {
+                _sentences.Add(sentence);
+                _player ??= Task.Run(StreamLoop);
+                return;
+            }
             _player ??= Task.Run(PlayLoop);
             var n = ++_chunk;
             // Chained, not parallel: one Kokoro at a time, but always one sentence ahead of playback.
@@ -770,10 +848,34 @@ public sealed partial class Responder : IDisposable
                 foreach (var synth in _queue.GetConsumingEnumerable())
                 {
                     var (wav, text) = synth.GetAwaiter().GetResult();
+                    Heard();
                     r.PlayChunk(wav, text);
                 }
             }
             finally { r._speaking(false); }
+        }
+
+        /// <summary>XTTS: one sound device for the whole reply, each sentence streamed into it as it arrives, so sentence
+        /// two is being made while sentence one plays and the reply plays without a gap between files.</summary>
+        void StreamLoop()
+        {
+            r._speaking(true);
+            var pcm = r.OpenPlayer(r._xtts!);
+            try
+            {
+                var n = 0;
+                foreach (var sentence in _sentences.GetConsumingEnumerable())
+                {
+                    if (pcm != null) r.SpeakStreamed(r._xtts!, pcm, sentence, Heard);
+                    else { var wav = r.TryGenerateWav(sentence, ++n); Heard(); r.PlayChunk(wav, sentence); }
+                }
+                if (pcm != null && !pcm.Drain(r._hush)) r._log?.Invoke("Do not disturb: cut off mid-reply.");
+            }
+            finally
+            {
+                pcm?.Dispose();
+                r._speaking(false);
+            }
         }
 
         /// <summary>Flush the tail, close the queue, wait for the last chunk to finish playing.</summary>
@@ -789,6 +891,7 @@ public sealed partial class Responder : IDisposable
                 else if (!_silent) EmitSentences(final: true);
             }
             _queue.CompleteAdding();
+            _sentences.CompleteAdding();
             if (_player is { } p) await p;
         }
     }

@@ -63,6 +63,16 @@ downloaded models (step 2) are always manual.
    `"Maja Ruoho"`), `"XttsTemperature"` and `"XttsSpeed"` (1.33 is a third faster, same pitch). It needs about 2.2 GB of free video memory. If it
    isn't ready, or fails on a line, that line is spoken by Windows' built-in voice (SAPI) instead.
 
+   XTTS speech is streamed: each sentence starts playing about a second after its text arrives,
+   while the rest of it is still being made, instead of once the whole sentence is made. On an RTX
+   3050 Ti it makes speech at about 0.8x real time, so a 9 s sentence used to wait 7.5 s before its
+   first word. HiFi-GAN voices the latents in overlapping windows, and each window is spliced into the
+   last where the two agree or the speech is quiet. `Listener.exe xtts-say --stream <text>` times
+   it (when the first sound came, whether playback ever caught up with the voice) and scores each
+   seam. Add `--no-play` to simulate the playback, or `--silent-device` to feed the sound device
+   silence. Each spoken reply's log line says where the wait went: "Reply in 9.1s (streamed, first
+   sound at 2.9s: 1.9s for the first sentence, 1.0s to voice it)".
+
 3. Build and install:
 
    ```powershell
@@ -92,6 +102,13 @@ downloaded models (step 2) are always manual.
 
 - `Model`: `"parakeet"` (a folder = sherpa-onnx NeMo transducer; does not hallucinate, no prompt
   biasing) or a `ggml-*.bin` file (= Whisper; honors `Prompt`, hallucinates on junk audio).
+- `PauseMilliseconds` and `FlushSeconds`: when you are done speaking. A pause of `PauseMilliseconds`
+  (1400) ends a piece of speech, and once `FlushSeconds` (2.0) have passed since you stopped, with
+  no new speech, the pieces so far are written up as one percept and answered. Both count from the
+  moment you stopped, so the longer of the two (2 s here) is how long you can stop to collect your
+  thoughts mid-sentence, and also the least time an answer waits after you finish. The listener
+  checks at the moment either one runs out. It used to count the flush from the end of the pause
+  (3.4 s in all) and to check only once a second, which added about a second more.
 - `AddresseeMode`: start in `"shadow"` -- the wake word always works, while the learned
   am-I-being-addressed detector trains silently from real exchanges; flip to `"live"` once its
   logged shadow scores look right.

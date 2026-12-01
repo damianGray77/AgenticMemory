@@ -68,6 +68,7 @@
         'src\Hotkey.cs'
         'src\Microphone.cs'
         'src\NowPlaying.cs'
+        'src\PcmPlayer.cs'
         'src\Program.cs'
         'src\PronunciationLexicon.cs'
         'src\Responder.cs'
