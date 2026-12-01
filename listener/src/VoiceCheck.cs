@@ -14,9 +14,9 @@ namespace Listener;
 /// continuity follows the day as it was; only labelled clips are scored. The parts cut from a split clip were never
 /// heard live, so only their parent is replayed (and, labelled Split, not scored). The speaking-window rules need what
 /// Claude's voice was doing (claude_quiet_s, claude_echo): a clip from before those were recorded is replayed as if
-/// Claude was silent, and one labelled Claude is then left out of the score. Desktop clips (voice_clips.source) train the
-/// layers as the daemon's do, but are not replayed: the daemon never runs them through the gate or WhoSpoke, and in the
-/// replay they would break the mic's voice continuity.
+/// Claude was silent, and one labelled Claude is then left out of the score. Desktop clips (voice_clips.source) are
+/// replayed as the daemon runs them: the same chain, on a WhoSpoke of their own (each stream keeps its own continuity),
+/// with no Claude in them and never answered (WhoSpoke's machine rule).
 ///
 /// Training is deterministic, so the same database gives the same numbers: to judge a change, run the installed build
 /// and the new one on the same copy (--save from one, --against in the other). Any number that got worse is marked,
@@ -40,10 +40,10 @@ public static class VoiceCheck
     {
         owner = owner.ToLowerInvariant();
         var rows = Load(dbPath, homeTag);
-        var days = rows.Where(r => r.Owner != null && !r.Part && !r.Desktop).Select(r => r.At.Date).Distinct().Order().ToList();
+        var days = rows.Where(r => r.Owner != null && !r.Part).Select(r => r.At.Date).Distinct().Order().ToList();
         if (days.Count < 2) { say("voice-check needs labelled clips from at least two days."); return 2; }
         say($"voice-check: {rows.Count} clips, {rows.Count(r => r.Print != null)} with home-built prints ({homeTag}), " +
-            $"{rows.Count(r => r.Owner != null)} labelled ({rows.Count(r => r.Owner != null && r.Desktop)} from desktop audio, trained on only), " +
+            $"{rows.Count(r => r.Owner != null)} labelled ({rows.Count(r => r.Owner != null && r.Desktop)} from desktop audio), " +
             $"over {days.Count} days; each day replayed with the candidate and the gate trained on the others.");
 
         // The tallies, named once here so the report, --save and --against agree.
@@ -67,9 +67,10 @@ public static class VoiceCheck
             gateHead.Train(training.Where(r => !IsAny(r.Owner!, "Unclear"))
                 .Select(r => (IsAny(r.Owner!, "Not speech") ? "Not speech" : "Speech", r.Print!)).ToList());
             var who = rules();
+            var machineWho = rules();   // desktop audio's own continuity, as the daemon keeps it
             var naming = voiceHead.Classes.Count > 0;
 
-            foreach (var r in rows.Where(r => r.At.Date == day && !r.Part && !r.Desktop))
+            foreach (var r in rows.Where(r => r.At.Date == day && !r.Part))
             {
                 // The chain, as the daemon runs it.
                 var gated = gateOn && r.Print != null && ClipStore.GateCall(gateHead, r.Print, gateBar) is { Skip: true };
@@ -79,7 +80,8 @@ public static class VoiceCheck
                 {
                     var print = r.Seconds >= 1 ? r.Print : null;   // ClipStore.HomePrint: voices are told apart on a second or more
                     var tag = print != null && naming ? ClipStore.Tag(voiceHead, print, trainedBar) : null;
-                    v = who.Decide(new WhoSpoke.Clip(print, tag, r.Seconds, r.At, r.ClaudeQuiet, r.Echo, naming));
+                    v = (r.Desktop ? machineWho : who).Decide(new WhoSpoke.Clip(print, tag, r.Seconds, r.At, r.ClaudeQuiet, r.Echo,
+                        naming, Machine: r.Desktop));
                 }
 
                 if (r.Owner == null || IsAny(r.Owner, "Split", "Unclear")) continue;

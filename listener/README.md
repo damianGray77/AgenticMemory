@@ -171,17 +171,28 @@ downloaded models (step 2) are always manual.
   program's sound except the listener's own, on whichever output it plays. With no process
   loopback, the stream falls back to the default output as a whole, and drops audio while
   Claude speaks.
-  - **Transcribing it.** The stream has its own transcriber and writes `speech` percepts with
-    `source` `desktop`. A voice the home-trained candidate knows is named (the far end of a call);
-    any other voice is `other`. It is never named as you or Claude, and never answered.
+  - **Transcribing it.** The stream goes through the same transcription pass and the same code as
+    the mic. Both streams use the same quiet-speech lift, speaker-turn splits, speech cleanup,
+    hotwords and speech gate, and their clips go through the same handlers (`Heard`,
+    `NotSpeechHeard`). The stream has its own transcriber instance, so neither waits on the
+    other's decode. It writes percepts with `source` `desktop`: `speech`, or `sound` for a clip
+    that is not speech. Its voices are named by the same WhoSpoke rules (the far end of a call by
+    name). The stream differs from the mic only where the source makes it differ:
+    - It has its own voice continuity (a WhoSpoke instance of its own).
+    - Claude is never in it, so the speaking-window rules never fire and a voice the candidate
+      calls Claude becomes `other`.
+    - It is never answered (WhoSpoke's machine rule), and your voice in it does not count as you
+      being in the room.
   - **Kept for labelling.** Every desktop clip is kept in `voice_clips` with `source` `desktop`
     and shows up in VoiceLabeller marked `[desktop]`. That covers the far end of a meeting, where
     the mic hears only your side, and clean speech and not-speech for the gate. Labelled desktop
-    clips train the voice and gate layers the same way mic clips do. `voice-check` trains on them
-    but does not replay them, because the daemon never runs them through WhoSpoke.
-  - **Not speech.** A clip YAMNet does not hear as speech (music with words in it), noise text, or
-    a clip with no words gets no percept, since a `sight` percept already says what is playing.
-    Its clip is still kept, with no percept, named `d<time>.wav`.
+    clips train the voice and gate layers the same way mic clips do, and `voice-check` replays
+    them the way the daemon runs them.
+  - **Not speech.** A clip the gate turns away, a clip with no words, noise text, or a clip the
+    candidate tags not speech becomes a `sound` percept with `source` `desktop`, as on the mic. It
+    counts as the room not being quiet, so held questions wait while music plays. The salience
+    gate compares each stream's sounds with that stream's own, so a song between two coughs is
+    not two scene changes.
   - **Mic echo.** Keep the mic's own audio enhancements on: they take the machine's sound out of
     what the mic hears. Whatever comes through anyway is dropped. A mic clip counts as the machine
     when at least `DesktopEchoShare` (0.6) of its word pairs are what the machine said in the
@@ -384,10 +395,13 @@ Building: `voiceid\build.ps1 -OutDir C:\Tools\listener\bin -Test` needs Visual S
 Tools with the "Desktop development with C++" workload; install.ps1 runs it after the dotnet
 publish and warns (the listener still runs, but names no voices) when the tools are missing.
 
-`Listener.exe replay <wav> [...]` feeds recorded 16 kHz mono WAVs through the live path at real
-time. It writes real percepts and clips to the configured `Database`, and the responder and
-noticer act on them as usual (the responder may drive the desktop app), so run it from a copy of the listener folder whose
-`listener.json` points at a database copy with those switched off.
+`Listener.exe replay [--desktop] <wav> [...]` feeds recorded 16 kHz mono WAVs through the live path
+at real time, as the mic (or, with `--desktop`, as desktop audio). It writes real percepts and clips
+to the configured `Database`, and the responder and noticer act on them as usual (the responder may
+drive the desktop app), so run it from a copy of the listener folder whose `listener.json` points
+at a database copy with those switched off. The copy's clip paths still point at the real clips
+folder, and startup deletes the audio of labelled clips that are past `ClipCheckedAudioHours`. So
+clear them first (`UPDATE voice_clips SET wav_path = NULL`).
 
 ### Checking a change: voice-check
 
