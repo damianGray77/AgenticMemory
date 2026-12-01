@@ -145,25 +145,42 @@ if (args.Length >= 1 && args[0].Equals("playing", StringComparison.OrdinalIgnore
     return;
 }
 
-// "Listener.exe desktop-test [seconds]" records what the machine plays (DesktopAudio, as the daemon hears it) for the
-// seconds given (default 20): which loopback it got, the level each second, and the recording as desktop-test\<time>.wav
-// beside the listener, to hear. Writes nothing else.
+// "Listener.exe desktop-test [seconds] [--play <wav>]" records what the machine plays (DesktopAudio, as the daemon hears
+// it) for the seconds given (default 20): which loopback it got, the level each second (and the other programs' alone),
+// and the recording as desktop-test\<time>.wav beside the listener, to hear. --play plays a WAV from this process while
+// it records, as the daemon plays Claude's voice. Writes nothing else.
 if (args.Length >= 1 && args[0].Equals("desktop-test", StringComparison.OrdinalIgnoreCase))
 {
-    var testFor = args.Length > 1 && int.TryParse(args[1], out var desktopSeconds) ? desktopSeconds : 20;
+    var testArgs = args.Skip(1).ToList();
+    var playAt = testArgs.FindIndex(a => a.Equals("--play", StringComparison.OrdinalIgnoreCase));
+    string? playFile = null;
+    if (playAt >= 0 && playAt + 1 < testArgs.Count) { playFile = Path.GetFullPath(testArgs[playAt + 1]); testArgs.RemoveRange(playAt, 2); }
+    var testFor = testArgs.Count > 0 && int.TryParse(testArgs[0], out var desktopSeconds) ? desktopSeconds : 20;
     var got = new List<float>();
-    using (var desktop = await DesktopAudio.StartAsync(s => { lock (got) got.AddRange(s); }))
+    var gotOthers = new List<float>();
+    static float Level(List<float> s)
     {
-        Console.WriteLine(desktop.ExcludesSelf
-            ? "Process loopback: everything the machine plays but this listener."
-            : "Whole-device loopback of the default output (no process loopback here): the listener's own voice is in it too.");
+        var last = s.Skip(Math.Max(0, s.Count - Transcriber.SampleRate)).ToArray();
+        var rms = last.Length == 0 ? 0 : MathF.Sqrt(last.Sum(x => x * x) / last.Length);
+        return rms > 0 ? 20 * MathF.Log10(rms) : -120;
+    }
+    using (var desktop = await DesktopAudio.StartAsync((all, others) =>
+           {
+               lock (got) { got.AddRange(all); if (others != null) gotOthers.AddRange(others); }
+           }))
+    {
+        Console.WriteLine(desktop.HearsOwnApart
+            ? "Process loopback: everything the machine plays, this listener's own sound included and heard apart."
+            : "Whole-device loopback of the default output (no process loopback here): the listener's own sound is in it, not apart.");
+        // A file played from this process, to show the listener's own sound is heard: "all" has it, "other programs" not.
+        using var player = playFile != null ? new System.Media.SoundPlayer(playFile) : null;
+        if (player != null) { Console.WriteLine($"Playing {playFile} from this process."); player.Play(); }
         for (var second = 1; second <= testFor; second++)
         {
             await Task.Delay(1000);
-            float[] last;
-            lock (got) last = got.Skip(Math.Max(0, got.Count - Transcriber.SampleRate)).ToArray();
-            var rms = last.Length == 0 ? 0 : MathF.Sqrt(last.Sum(x => x * x) / last.Length);
-            Console.WriteLine($"{second,3}s  {got.Count / (double)Transcriber.SampleRate,6:0.0}s recorded  level {(rms > 0 ? 20 * MathF.Log10(rms) : -120),6:0.0} dBFS");
+            lock (got)
+                Console.WriteLine($"{second,3}s  {got.Count / (double)Transcriber.SampleRate,6:0.0}s recorded  level {Level(got),6:0.0} dBFS" +
+                                  (desktop.HearsOwnApart ? $"  other programs {Level(gotOthers),6:0.0} dBFS" : ""));
         }
     }
     var wav = Path.Combine(Root, "desktop-test", DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".wav");
@@ -530,7 +547,7 @@ DesktopDriver? claudeApp = null;           // the Claude desktop app's window, d
 var machineSaid = new EchoBook(30);      // what the machine said lately (desktop audio), to drop mic clips that repeat it
 var machineAudibleAt = DateTime.MinValue;   // when the machine last played anything above a whisper
 Transcriber? machineEars = null;         // desktop audio's transcriber, once loaded: MachineEcho reads ahead of its write-ups
-var desktopExcludesSelf = true;          // false on whole-device loopback: Claude's own voice is in it, dropped while it speaks
+var desktopHearing = false;              // desktop audio is recording now, Claude's own voice included
 
 object? Scalar(string sql, params (string Name, object Value)[] args)
 {
@@ -634,10 +651,6 @@ static string PerceptSource(bool desktop) => desktop ? "desktop" : "listener";
 // How a stream's lines start in the log, so the two can be told apart.
 static string StreamLog(bool desktop, string line) => desktop ? $"From the machine: {char.ToLowerInvariant(line[0])}{line[1..]}" : line;
 
-// What the speaking-window rules know about Claude's own voice for a clip: what it is doing now for the mic, and nothing
-// for desktop audio, which never has it in it (the loopback leaves the listener out, or is silenced while it speaks).
-ClipStore.ClaudeVoice ClaudeFor(bool desktop, string text) => desktop ? ClipStore.NoClaude : ClaudeNow(text);
-
 // A clip that is not speech before any voice was named for it, from either stream: the gate turned it away, the speech
 // model found no words in it, or its whole text was a known hallucination or a repetition loop. Heard as a sound; kept
 // for labelling with its text, so a wrong call can be corrected. why: null from the transcriber (worked out here).
@@ -655,7 +668,7 @@ void NotSpeechHeard(string text, float[] speech, string? why, bool desktop)
     var said = text.Length > 60 ? text[..60] + "..." : text;
     Log(StreamLog(desktop, $"Not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s, {why}): heard as {sound}" +
         (said.Length > 0 ? $"; read as \"{said}\" for labelling." : ".")));
-    clipStore?.SaveNotSpeech(id, now, text, speech, ClaudeFor(desktop, text), desktop);
+    clipStore?.SaveNotSpeech(id, now, text, speech, ClaudeNow(text), desktop);
 }
 
 // What the speaking-window rules need to know about Claude's own voice right now (WhoSpoke, and stored with the clip).
@@ -664,10 +677,10 @@ ClipStore.ClaudeVoice ClaudeNow(string text) => new(
     responder?.IsEcho(text) == true);
 
 // Each clip with words in it, from either stream: the mic (the room) or desktop audio (what the machine played, heard
-// straight from it: DesktopAudio). Both run the same steps. Where the streams differ is only what each one is:
-// the mic's copy of what the machine just played is dropped (desktop audio is the original); Claude's own voice is never
-// in desktop audio (ClaudeFor); each stream keeps its own voice continuity (whoSpoke, machineWhoSpoke); and what the
-// machine plays is never answered (WhoSpoke's rule 7), nor is it {{USER_NAME}} being in the room (lastOwnerAt).
+// straight from it: DesktopAudio, Claude's own voice included). Both run the same steps. Where the streams differ is only
+// what each one is: the mic's copy of what the machine just played, Claude's voice included, is dropped (desktop audio
+// is the original); each stream keeps its own voice continuity (whoSpoke, machineWhoSpoke); and what the machine plays
+// is never answered (WhoSpoke's rule 7), nor is it {{USER_NAME}} being in the room (lastOwnerAt).
 void Heard(string text, float[] speech, bool desktop)
 {
     text = text.Trim();
@@ -675,6 +688,14 @@ void Heard(string text, float[] speech, bool desktop)
     if (WhoSpoke.NoiseText(text, config.HallucinationFilter) is { } noise)
     {
         NotSpeechHeard(text, speech, noise, desktop);
+        return;
+    }
+    // Claude's own voice coming back through the speakers and the room: desktop audio has it straight from the machine,
+    // so the mic's copy is dropped. Its words are known before it plays (Responder.IsEcho), so no read-ahead. Without
+    // desktop audio the mic's copy is the only record, and goes on to be named Claude (WhoSpoke's echo rule).
+    if (!desktop && Volatile.Read(ref desktopHearing) && responder?.IsEcho(text) == true)
+    {
+        Log($"Claude again, through the mic ({text.Length} chars): dropped.");
         return;
     }
     // The machine's own sound coming back through the speakers and the room (a call's far end, a video): it is already
@@ -693,7 +714,7 @@ void Heard(string text, float[] speech, bool desktop)
     try { print = clipStore?.HomePrint(speech); }
     catch (Exception ex) { Log($"Home-built voiceprint failed: {ex.Message}"); }
     var heardFor = speech.Length / (double)Transcriber.SampleRate;
-    var claude = ClaudeFor(desktop, text);
+    var claude = ClaudeNow(text);
     var who = (desktop ? machineWhoSpoke : whoSpoke).Decide(new WhoSpoke.Clip(print, clipStore?.NameTag(print), heardFor,
         DateTime.Now, claude.Quiet, claude.Echo, clipStore?.Naming == true, Machine: desktop));
     var speaker = who.Speaker;
@@ -1308,7 +1329,8 @@ async Task NoticeAsync(long from, long to, float score)
         {
             using var cmd = db.CreateCommand();
             cmd.CommandText = "SELECT heard_at || ' [' || IFNULL(speaker, kind) || '] ' || " +
-                              "CASE WHEN source = 'desktop' THEN '(from the machine) ' ELSE '' END || content " +
+                              // Claude's own voice is played by the machine too, but it is [claude] already.
+                              "CASE WHEN source = 'desktop' AND IFNULL(speaker, '') <> 'claude' THEN '(from the machine) ' ELSE '' END || content " +
                               "FROM percepts WHERE id BETWEEN @from AND @to ORDER BY id";
             cmd.Parameters.AddWithValue("@from", from);
             cmd.Parameters.AddWithValue("@to", to);
@@ -1377,7 +1399,10 @@ string RecentContext()
     lock (dbGate)
     {
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT heard_at || ' ' || CASE WHEN source = 'desktop' THEN '(from the machine) ' ELSE '' END || content " +
+        // Claude's own voice, heard back (straight from the machine, or through the mic without desktop audio): its own
+        // words, not something a program played.
+        cmd.CommandText = "SELECT heard_at || ' ' || CASE WHEN speaker = 'claude' THEN '(you, aloud) ' " +
+                          "WHEN source = 'desktop' THEN '(from the machine) ' ELSE '' END || content " +
                           "FROM percepts ORDER BY id DESC LIMIT @n";
         cmd.Parameters.AddWithValue("@n", config.ContextPercepts);
         var lines = new List<string>();
@@ -1664,24 +1689,26 @@ if (config.DesktopAudioEnabled)
         {
             try
             {
-                using var desktop = await DesktopAudio.StartAsync(samples =>
+                using var desktop = await DesktopAudio.StartAsync((samples, others) =>
                 {
-                    // Whole-device loopback has Claude's own voice in it: silence while it speaks and just after.
-                    var drop = Volatile.Read(ref muted) || (!desktopExcludesSelf &&
-                        (Volatile.Read(ref speaking) || (DateTime.Now - lastSpokeAt).TotalSeconds < 0.5));
-                    if (drop) { desktopTranscriber.Add(new float[samples.Length]); return; }
-                    HearMachine(samples);
+                    if (Volatile.Read(ref muted)) { desktopTranscriber.Add(new float[samples.Length]); return; }
+                    // MachineEcho reads ahead only for what other programs play: Claude's own words are known before
+                    // they play (Responder.IsEcho). On whole-device loopback the two come as one, so the sound while
+                    // Claude speaks counts as its own.
+                    if (others != null) HearMachine(others);
+                    else if (!Volatile.Read(ref speaking) && (DateTime.Now - lastSpokeAt).TotalSeconds >= 0.5) HearMachine(samples);
                     desktopTranscriber.Add(samples);
                 });
-                desktopExcludesSelf = desktop.ExcludesSelf;
-                Log(desktop.ExcludesSelf
-                    ? "Desktop audio: hearing what the machine plays (every program but the listener), straight from it."
-                    : "Desktop audio: hearing the default output as a whole (no process loopback here); Claude's own voice is dropped while it speaks.");
+                Volatile.Write(ref desktopHearing, true);
+                Log(desktop.HearsOwnApart
+                    ? "Desktop audio: hearing what the machine plays (every program, the listener's own voice included), straight from it."
+                    : "Desktop audio: hearing the default output as a whole (no process loopback here), the listener's own voice included.");
                 await Task.WhenAny(desktop.Stopped, Task.Delay(Timeout.Infinite, desktopCancel.Token));
                 if (desktop.Stopped.IsFaulted) Log($"Desktop audio stopped: {desktop.Stopped.Exception?.InnerException?.Message}");
             }
             catch (OperationCanceledException) { break; }
             catch (Exception ex) { Log($"Desktop audio failed: {ex.Message}"); }
+            finally { Volatile.Write(ref desktopHearing, false); }
             try { await Task.Delay(TimeSpan.FromSeconds(10), desktopCancel.Token); } catch (OperationCanceledException) { break; }
         }
     });

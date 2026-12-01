@@ -8,10 +8,11 @@ namespace Listener;
 /// Records what this machine plays (WASAPI loopback), as the 16 kHz mono samples the transcriber reads: a call's far end,
 /// a video, a game. Heard here as a clean digital copy, instead of through the microphone after the speakers and the
 /// room (where the mic's own echo cancellation fades it out by design).
-/// - Process loopback first: everything every other program plays, on whichever output it plays, leaving out this
-///   process tree, so the listener's own voice is never in it. A headset plugged in mid-call changes nothing.
-/// - Whole-device loopback of the default output when Windows offers no process loopback: then the listener's own
-///   voice is in it too, and <see cref="ExcludesSelf"/> is false for the caller to drop it while it speaks.
+/// - Process loopback first, twice: everything every other program plays, on whichever output it plays, and this
+///   process tree's own sound (Claude's voice), summed into one stream. Kept apart until summed, so the caller is told
+///   which part was the other programs (<see cref="HearsOwnApart"/>). A headset plugged in mid-call changes nothing.
+/// - Whole-device loopback of the default output when Windows offers no process loopback: the listener's own voice is
+///   in it too, but not apart.
 /// Windows sends no packets while nothing plays, and the transcriber only moves on as samples arrive (its pause and
 /// flush clocks run on them), so silence is filled in: once nothing has come for a tenth of a second, that long of zeros.
 /// </summary>
@@ -22,7 +23,7 @@ public sealed class DesktopAudio : IDisposable
     readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly Thread _thread;
 
-    DesktopAudio(Action<float[]> onAudio, int rate)
+    DesktopAudio(Action<float[], float[]?> onAudio, int rate)
     {
         _thread = new Thread(() => Capture(onAudio, rate)) { IsBackground = true, Name = "Desktop audio" };
         _thread.Start();
@@ -30,16 +31,19 @@ public sealed class DesktopAudio : IDisposable
 
     /// <summary>Starts recording what the machine plays. Throws <see cref="MicrophoneException"/> when neither kind of
     /// loopback can be opened.</summary>
-    /// <param name="onAudio">Each packet of samples (about 10 ms, or 100 ms of filled-in silence), on the capture thread.</param>
-    public static async Task<DesktopAudio> StartAsync(Action<float[]> onAudio, int rate = Transcriber.SampleRate)
+    /// <param name="onAudio">Each block of samples (about 10 ms, or 100 ms of filled-in silence), on the capture thread:
+    /// everything the machine played, and the part of it the other programs played (the listener's own sound left out),
+    /// or null when the two cannot be told apart (whole-device loopback).</param>
+    public static async Task<DesktopAudio> StartAsync(Action<float[], float[]?> onAudio, int rate = Transcriber.SampleRate)
     {
         var desktop = new DesktopAudio(onAudio, rate);
         await desktop._started.Task;
         return desktop;
     }
 
-    /// <summary>True when this process's own sound is left out (process loopback); false on the whole-device fallback.</summary>
-    public bool ExcludesSelf { get; private set; }
+    /// <summary>True when the listener's own sound is recorded apart from the other programs' before the two are summed
+    /// (process loopback); false on the whole-device fallback, where they come as one.</summary>
+    public bool HearsOwnApart { get; private set; }
 
     /// <summary>Completes when recording stops: when disposed, or with a <see cref="MicrophoneException"/> if the output
     /// it records goes away (the whole-device fallback only: process loopback follows the programs, not a device).</summary>
@@ -52,13 +56,14 @@ public sealed class DesktopAudio : IDisposable
         _stop.Dispose();
     }
 
-    void Capture(Action<float[]> onAudio, int rate)
+    void Capture(Action<float[], float[]?> onAudio, int rate)
     {
         object? enumerator = null;
         IMMDevice? device = null;
-        IAudioClient? client = null;
-        IAudioCaptureClient? capture = null;
-        using var packetReady = new AutoResetEvent(false);
+        // On process loopback: [0] the other programs, [1] the listener's own sound. Otherwise one: the default output.
+        var clients = new List<IAudioClient>();
+        var captures = new List<IAudioCaptureClient>();
+        var ready = new List<AutoResetEvent>();
         var started = false;
         try
         {
@@ -73,50 +78,84 @@ public sealed class DesktopAudio : IDisposable
             };
             try
             {
-                client = ProcessLoopbackClient();
-                client.Initialize(Shared, Flags, BufferDuration, 0, ref format, IntPtr.Zero);
-                ExcludesSelf = true;
+                foreach (var mode in new[] { ExcludeTree, IncludeTree })
+                {
+                    var client = ProcessLoopbackClient(mode);
+                    clients.Add(client);
+                    client.Initialize(Shared, Flags, BufferDuration, 0, ref format, IntPtr.Zero);
+                }
+                HearsOwnApart = true;
             }
             catch (Exception) when (!_stop.WaitOne(0))
             {
                 // No process loopback (older Windows, or it refused the format): the default output as a whole.
-                if (client != null) Marshal.ReleaseComObject(client);
+                foreach (var client in clients) Marshal.ReleaseComObject(client);
+                clients.Clear();
                 enumerator = Activator.CreateInstance(Type.GetTypeFromCLSID(EnumeratorId)!)!;
                 device = ((IMMDeviceEnumerator)enumerator).GetDefaultAudioEndpoint(RenderFlow, ConsoleRole);
                 var iid = typeof(IAudioClient).GUID;
-                client = (IAudioClient)device.Activate(ref iid, ClsCtxAll, IntPtr.Zero);
-                client.Initialize(Shared, Flags, BufferDuration, 0, ref format, IntPtr.Zero);
-                ExcludesSelf = false;
+                var whole = (IAudioClient)device.Activate(ref iid, ClsCtxAll, IntPtr.Zero);
+                clients.Add(whole);
+                whole.Initialize(Shared, Flags, BufferDuration, 0, ref format, IntPtr.Zero);
+                HearsOwnApart = false;
             }
-            client.SetEventHandle(packetReady.SafeWaitHandle.DangerousGetHandle());
-            var captureId = typeof(IAudioCaptureClient).GUID;
-            capture = (IAudioCaptureClient)client.GetService(ref captureId);
-            client.Start();
+            foreach (var client in clients)
+            {
+                var packetReady = new AutoResetEvent(false);
+                ready.Add(packetReady);
+                client.SetEventHandle(packetReady.SafeWaitHandle.DangerousGetHandle());
+                var captureId = typeof(IAudioCaptureClient).GUID;
+                captures.Add((IAudioCaptureClient)client.GetService(ref captureId));
+            }
+            foreach (var client in clients) client.Start();
             started = true;
             _started.SetResult();
 
+            // Each source's samples wait until every source still playing has some, then go out summed. A source that
+            // has sent nothing for a tenth of a second is silent (Windows sends no packets while a program plays
+            // nothing), and the others go on without it.
             var fillEvery = TimeSpan.FromMilliseconds(100);
             var clock = Stopwatch.StartNew();
-            var lastAudio = clock.Elapsed;
-            var wake = new WaitHandle[] { _stop, packetReady };
+            var waiting = captures.Select(_ => new List<float>()).ToArray();
+            var lastPacket = captures.Select(_ => -fillEvery).ToArray();   // silent until a packet comes
+            var lastOut = clock.Elapsed;
+            var wake = ready.Prepend<WaitHandle>(_stop).ToArray();
             while (WaitHandle.WaitAny(wake, 20) != 0)
             {
-                while (capture.GetNextPacketSize() > 0)
+                for (var i = 0; i < captures.Count; i++)
+                    while (captures[i].GetNextPacketSize() > 0)
+                    {
+                        captures[i].GetBuffer(out var data, out var frames, out var flags, out _, out _);
+                        var samples = new float[frames];
+                        if ((flags & SilentPacket) == 0) Marshal.Copy(data, samples, 0, samples.Length);
+                        captures[i].ReleaseBuffer(frames);
+                        waiting[i].AddRange(samples);
+                        lastPacket[i] = clock.Elapsed;
+                    }
+                var playing = Enumerable.Range(0, captures.Count)
+                    .Where(i => waiting[i].Count > 0 || clock.Elapsed - lastPacket[i] < fillEvery).ToArray();
+                var n = playing.Length == 0 ? 0 : playing.Min(i => waiting[i].Count);
+                if (n > 0)
                 {
-                    capture.GetBuffer(out var data, out var frames, out var flags, out _, out _);
-                    var samples = new float[frames];
-                    if ((flags & SilentPacket) == 0) Marshal.Copy(data, samples, 0, samples.Length);
-                    capture.ReleaseBuffer(frames);
-                    lastAudio = clock.Elapsed;
-                    onAudio(samples);
+                    var all = new float[n];
+                    var others = HearsOwnApart ? new float[n] : null;
+                    foreach (var i in playing)
+                    {
+                        for (var k = 0; k < n; k++) all[k] += waiting[i][k];
+                        if (i == 0 && others != null) waiting[i].CopyTo(0, others, 0, n);
+                        waiting[i].RemoveRange(0, n);
+                    }
+                    lastOut = clock.Elapsed;
+                    onAudio(all, others);
                 }
-                if (clock.Elapsed - lastAudio >= fillEvery)
+                else if (playing.Length == 0 && clock.Elapsed - lastOut >= fillEvery)
                 {
-                    lastAudio += fillEvery;
-                    onAudio(new float[(int)(rate * fillEvery.TotalSeconds)]);
+                    lastOut += fillEvery;
+                    var silence = new float[(int)(rate * fillEvery.TotalSeconds)];
+                    onAudio(silence, HearsOwnApart ? silence : null);
                 }
             }
-            client.Stop();
+            foreach (var client in clients) client.Stop();
             _stopped.SetResult();
         }
         catch (Exception ex)
@@ -127,20 +166,25 @@ public sealed class DesktopAudio : IDisposable
         }
         finally
         {
-            foreach (var com in new[] { capture, client, device, enumerator })
+            foreach (var com in captures.Cast<object?>().Concat(clients).Append(device).Append(enumerator))
                 if (com != null) Marshal.ReleaseComObject(com);
+            foreach (var packetReady in ready) packetReady.Dispose();
         }
     }
 
-    // Process loopback (Windows 10 2004 and later): an IAudioClient on the virtual process-loopback device, for every
-    // program but this one and its children. Activation is asynchronous only; the handler is told when it is done.
-    static IAudioClient ProcessLoopbackClient()
+    const int IncludeTree = 0;   // PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE: this process and its children
+    const int ExcludeTree = 1;   // PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE: every program but those
+
+    // Process loopback (Windows 10 2004 and later): an IAudioClient on the virtual process-loopback device, for this
+    // process tree's own sound or for every program but it. Activation is asynchronous only; the handler is told when
+    // it is done.
+    static IAudioClient ProcessLoopbackClient(int mode)
     {
         var parameters = new ActivationParams
         {
             ActivationType = 1,                          // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
             TargetProcessId = (uint)Environment.ProcessId,
-            ProcessLoopbackMode = 1,                     // PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+            ProcessLoopbackMode = mode,
         };
         var size = Marshal.SizeOf<ActivationParams>();
         var blob = Marshal.AllocHGlobal(size);
