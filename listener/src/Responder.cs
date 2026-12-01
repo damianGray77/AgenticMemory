@@ -566,10 +566,10 @@ public sealed partial class Responder : IDisposable
     // the echo window has closed.
     readonly Queue<(HashSet<string> Pairs, DateTime At)> _said = new();
 
-    static string[] Words(string text) =>
+    internal static string[] Words(string text) =>
         Regex.Matches(text.ToLowerInvariant(), "[a-z0-9']+").Select(m => m.Value).ToArray();
 
-    static IEnumerable<string> Pairs(string[] words) =>
+    internal static IEnumerable<string> Pairs(string[] words) =>
         Enumerable.Range(0, Math.Max(0, words.Length - 1)).Select(i => words[i] + " " + words[i + 1]);
 
     /// <summary>True when a transcribed utterance is mostly what Claude itself said aloud in the last

@@ -118,6 +118,34 @@ if (args.Length >= 1 && args[0].Equals("playing", StringComparison.OrdinalIgnore
     return;
 }
 
+// "Listener.exe desktop-test [seconds]" records what the machine plays (DesktopAudio, as the daemon hears it) for the
+// seconds given (default 20): which loopback it got, the level each second, and the recording as desktop-test\<time>.wav
+// beside the listener, to hear. Writes nothing else.
+if (args.Length >= 1 && args[0].Equals("desktop-test", StringComparison.OrdinalIgnoreCase))
+{
+    var testFor = args.Length > 1 && int.TryParse(args[1], out var desktopSeconds) ? desktopSeconds : 20;
+    var got = new List<float>();
+    using (var desktop = await DesktopAudio.StartAsync(s => { lock (got) got.AddRange(s); }))
+    {
+        Console.WriteLine(desktop.ExcludesSelf
+            ? "Process loopback: everything the machine plays but this listener."
+            : "Whole-device loopback of the default output (no process loopback here): the listener's own voice is in it too.");
+        for (var second = 1; second <= testFor; second++)
+        {
+            await Task.Delay(1000);
+            float[] last;
+            lock (got) last = got.Skip(Math.Max(0, got.Count - Transcriber.SampleRate)).ToArray();
+            var rms = last.Length == 0 ? 0 : MathF.Sqrt(last.Sum(x => x * x) / last.Length);
+            Console.WriteLine($"{second,3}s  {got.Count / (double)Transcriber.SampleRate,6:0.0}s recorded  level {(rms > 0 ? 20 * MathF.Log10(rms) : -120),6:0.0} dBFS");
+        }
+    }
+    var wav = Path.Combine(Root, "desktop-test", DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".wav");
+    Directory.CreateDirectory(Path.GetDirectoryName(wav)!);
+    lock (got) ClipStore.WriteWav(wav, got.ToArray());
+    Console.WriteLine($"Saved {wav}");
+    return;
+}
+
 // "Listener.exe mic-test [seconds] [folder]" records one reading three ways at once, to hear what each step between
 // the mic and a saved clip does to it: 1-as-recorded-48k.wav (the mic as Windows gives it to any app, OBS included),
 // 2-listener-16k.wav (Windows' conversion to the 16 kHz the listener hears), and 3-lifted-16k.wav (that with the
@@ -387,12 +415,18 @@ static (int Said, int Heard, int Invented) WordTally(string reference, string hy
     return (r.Count(w => w == word), heard, invented);
 }
 
+// One writer at a time: two threads appending at once (the mic's and the desktop's transcribers, say) make one of them
+// fail with the file in use, and that line was silently lost.
+var logGate = new object();
 void Log(string line)
 {
     var stamped = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {line}";
-    Console.WriteLine(stamped);
-    try { File.AppendAllText(Path.Combine(Root, "logs", $"listener_{DateTime.Now:yyyyMM}.log"), stamped + Environment.NewLine); }
-    catch { /* a log line is never worth crashing over */ }
+    lock (logGate)
+    {
+        Console.WriteLine(stamped);
+        try { File.AppendAllText(Path.Combine(Root, "logs", $"listener_{DateTime.Now:yyyyMM}.log"), stamped + Environment.NewLine); }
+        catch { /* a log line is never worth crashing over */ }
+    }
 }
 
 using var db = new SqliteConnection($"Data Source={config.Database}");
@@ -469,6 +503,9 @@ var lastReflectionAskCheck = DateTime.MinValue;
 var sessionReportsOn = false;            // Claude Code sessions said aloud (session_reports; set once the responder is up)
 var reporting = 0;                       // 1 while one session report is being narrated and said
 Brain? narrator = null;                  // turns a session's last message into a few spoken sentences (lazy)
+var machineSaid = new EchoBook(30);      // what the machine said lately (desktop audio), to drop mic clips that repeat it
+var machineAudibleAt = DateTime.MinValue;   // when the machine last played anything above a whisper
+var desktopExcludesSelf = true;          // false on whole-device loopback: Claude's own voice is in it, dropped while it speaks
 
 object? Scalar(string sql, params (string Name, object Value)[] args)
 {
@@ -593,6 +630,13 @@ void Heard(string text, float[] speech)
         NotSpeechHeard(text.Trim(), speech, noise);
         return;
     }
+    // The machine's own sound coming back through the speakers and the room (a call's far end, a video): it is already
+    // heard straight from the machine (desktop audio), so the mic's copy is dropped.
+    if (MachineEcho(text, speech.Length / (double)Transcriber.SampleRate) is { } share)
+    {
+        Log($"The machine again, through the mic ({text.Length} chars, {share:P0} of its word pairs just played): dropped.");
+        return;
+    }
     // The home-built describer's voiceprint (null when it is off or the clip is under a second), and the home-trained
     // candidate's tag on it once trained. Who spoke is WhoSpoke's call on that and on what Claude's own voice was doing.
     float[]? print = null;
@@ -654,6 +698,64 @@ void Heard(string text, float[] speech)
     // Do Not Disturb: heard and kept, but never answered, and not taught to the addressee detector as left unanswered.
     if (Volatile.Read(ref dnd)) return;
     Judge(text, perceptId, now);
+}
+
+// A mic clip that only repeats what the machine just said: the share of its word pairs, or null when it is a person. The
+// machine's text may still be on its way (each stream writes a stretch up after its own pause), so while the machine was
+// playing during this clip, this waits up to 5 s for the desktop stream to catch up. That delays only clips heard while
+// the machine plays.
+double? MachineEcho(string text, double clipSeconds)
+{
+    if (!config.DesktopAudioEnabled) return null;
+    var heardAt = DateTime.Now;
+    var playedDuring = (heardAt - machineAudibleAt).TotalSeconds < clipSeconds + 3;
+    var until = heardAt.AddSeconds(playedDuring ? 5 : 0);
+    while (true)
+    {
+        if (machineSaid.Share(text) is { } share && share >= config.DesktopEchoShare) return share;
+        // Done waiting once the desktop stream has written something up since, and the machine has gone quiet.
+        if (DateTime.Now >= until || (machineSaid.LastAt > heardAt && (DateTime.Now - machineAudibleAt).TotalSeconds > 1.5)) return null;
+        Thread.Sleep(250);
+    }
+}
+
+// What the machine played, heard straight from it (DesktopAudio): a 'speech' percept with source 'desktop'. Its voice is
+// named when the home-trained candidate knows it (the far end of a call), but never as {{USER_NAME}} or Claude: the
+// listener's own voice is left out of the recording, and {{USER_NAME}}'s comes from the room. Never judged, never
+// answered. Music and other sounds the speech model made words of (no "Speech" among YAMNet's labels) are not kept: what
+// is playing is already a 'sight' percept.
+void HeardFromMachine(string text, float[] speech)
+{
+    text = text.Trim();
+    if (text.Length == 0 || WhoSpoke.NoiseText(text, config.HallucinationFilter) != null) return;
+    var heardFor = speech.Length / (double)Transcriber.SampleRate;
+    string? sounds = null;
+    try { sounds = soundTagger?.Classify(speech, clipSoundIgnore); }
+    catch (Exception ex) { Log($"Sound tagging a desktop clip failed: {ex.Message}"); }
+    if (sounds != null && !sounds.Contains("Speech", StringComparison.OrdinalIgnoreCase))
+    {
+        Log($"From the machine, not speech ({heardFor:0.0}s, {sounds}): not kept.");
+        return;
+    }
+    float[]? print = null;
+    try { print = clipStore?.HomePrint(speech); }
+    catch (Exception ex) { Log($"Home-built voiceprint (desktop) failed: {ex.Message}"); }
+    var tag = clipStore?.NameTag(print);
+    var speaker = tag is { Name: var name } && name is not ("{{USER_NAME_LOWER}}" or "claude" or "not speech") ? name : "other";
+    var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+    var perceptId = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at, speaker) " +
+                           "VALUES ('speech', @at, @dur, @text, 'desktop', @at, @speaker)",
+        ("@at", now), ("@dur", heardFor), ("@text", text), ("@speaker", speaker));
+    machineSaid.Add(text);
+    lastHeardAt = DateTime.Now;   // a call or a video is going on: not a quiet moment to speak into
+    Log($"From the machine: {text.Length} chars [{speaker}{(tag is { } t ? $" {t.Score:0.00}" : "")}]");
+    if (salience != null)
+    {
+        float[]? emb = null;
+        try { emb = embedder?.Embed(text); }
+        catch (Exception ex) { Log($"Salience embedding failed: {ex.Message}"); }
+        Notice(salience.AddSpeech(emb, speaker, perceptId));
+    }
 }
 
 // The addressee loop for an utterance from {{USER_NAME}} (or an unjudged voice before the home-trained candidate is trained):
@@ -1027,7 +1129,8 @@ async Task NoticeAsync(long from, long to, float score)
         lock (dbGate)
         {
             using var cmd = db.CreateCommand();
-            cmd.CommandText = "SELECT heard_at || ' [' || IFNULL(speaker, kind) || '] ' || content " +
+            cmd.CommandText = "SELECT heard_at || ' [' || IFNULL(speaker, kind) || '] ' || " +
+                              "CASE WHEN source = 'desktop' THEN '(from the machine) ' ELSE '' END || content " +
                               "FROM percepts WHERE id BETWEEN @from AND @to ORDER BY id";
             cmd.Parameters.AddWithValue("@from", from);
             cmd.Parameters.AddWithValue("@to", to);
@@ -1096,7 +1199,8 @@ string RecentContext()
     lock (dbGate)
     {
         using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT heard_at || ' ' || content FROM percepts ORDER BY id DESC LIMIT @n";
+        cmd.CommandText = "SELECT heard_at || ' ' || CASE WHEN source = 'desktop' THEN '(from the machine) ' ELSE '' END || content " +
+                          "FROM percepts ORDER BY id DESC LIMIT @n";
         cmd.Parameters.AddWithValue("@n", config.ContextPercepts);
         var lines = new List<string>();
         using var reader = cmd.ExecuteReader();
@@ -1362,6 +1466,52 @@ using var playing = config.PlayingEnabled
 nowPlaying = playing;
 if (playing != null) Log($"Now playing: watching each app's output (hold {config.PlayingHoldSeconds:0.#} s, at least {config.PlayingMinSeconds:0.#} s to count).");
 
+// What the machine plays, heard straight from it (DesktopAudio): its own transcriber, with no quiet-speech lift (a
+// digital copy is at full level), no speech gate (it learned from mic clips) and no turn splits, writing percepts through
+// HeardFromMachine. Recording restarts after a failure. Muted, it is fed silence, so its pause clock still runs.
+using var desktopCancel = new CancellationTokenSource();
+if (config.DesktopAudioEnabled)
+    _ = Task.Run(async () =>
+    {
+        Transcriber desktopTranscriber;
+        try
+        {
+            desktopTranscriber = new Transcriber(
+                Path.Combine(Root, "models", config.Model), Path.Combine(Root, "models", Transcriber.VadModel),
+                config.Prompt, HeardFromMachine, Log, config.StretchSeconds, config.PauseMilliseconds / 1000.0,
+                liftQuietSpeech: false, keepSpeech: false, config.FlushSeconds, null, null,
+                config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore, desktopCancel.Token,
+                vadThreshold: config.VadThreshold);
+            await desktopTranscriber.Ready;
+        }
+        catch (Exception ex) { Log($"Desktop audio off: its transcriber failed to load: {ex.Message}"); return; }
+        while (!desktopCancel.IsCancellationRequested)
+        {
+            try
+            {
+                using var desktop = await DesktopAudio.StartAsync(samples =>
+                {
+                    // Whole-device loopback has Claude's own voice in it: silence while it speaks and just after.
+                    var drop = Volatile.Read(ref muted) || (!desktopExcludesSelf &&
+                        (Volatile.Read(ref speaking) || (DateTime.Now - lastSpokeAt).TotalSeconds < 0.5));
+                    if (drop) { desktopTranscriber.Add(new float[samples.Length]); return; }
+                    foreach (var sample in samples)
+                        if (Math.Abs(sample) > 0.003f) { machineAudibleAt = DateTime.Now; break; }   // above about -50 dBFS
+                    desktopTranscriber.Add(samples);
+                });
+                desktopExcludesSelf = desktop.ExcludesSelf;
+                Log(desktop.ExcludesSelf
+                    ? "Desktop audio: hearing what the machine plays (every program but the listener), straight from it."
+                    : "Desktop audio: hearing the default output as a whole (no process loopback here); Claude's own voice is dropped while it speaks.");
+                await Task.WhenAny(desktop.Stopped, Task.Delay(Timeout.Infinite, desktopCancel.Token));
+                if (desktop.Stopped.IsFaulted) Log($"Desktop audio stopped: {desktop.Stopped.Exception?.InnerException?.Message}");
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex) { Log($"Desktop audio failed: {ex.Message}"); }
+            try { await Task.Delay(TimeSpan.FromSeconds(10), desktopCancel.Token); } catch (OperationCanceledException) { break; }
+        }
+    });
+
 // Held while the daemon runs: a session hook waits for an answer only when there is a daemon to say its report.
 using var daemonMutex = new Mutex(false, SessionHook.DaemonMutex);
 
@@ -1544,6 +1694,15 @@ sealed class Config
     /// <summary>The system-wide key that toggles Do Not Disturb (the DND file): Ctrl, Alt, Shift, Win and one key name
     /// from System.Windows.Forms.Keys. Empty: no hotkey (the file still works).</summary>
     public string DndHotkey { get; set; } = "Ctrl+Alt+Shift+D";
+
+    // ---- Desktop audio (DesktopAudio.cs: what the machine plays, heard straight from it) ----
+    /// <summary>Also transcribe what this machine plays (a call's far end, a video), from the audio itself rather than
+    /// through the microphone: 'speech' percepts with source 'desktop', never answered. A mic clip that only repeats it
+    /// is dropped. The MUTE file stops it too.</summary>
+    public bool DesktopAudioEnabled { get; set; } = true;
+    /// <summary>A mic clip is the machine coming back through the speakers when at least this share of its word pairs is
+    /// what the machine said in the last half minute.</summary>
+    public double DesktopEchoShare { get; set; } = 0.6;
 
     // ---- Tools only this machine has (empty by default; set in listener.json) ----
     /// <summary>Added to the voice brain's instructions: quick read-only lookups this machine offers, such as a

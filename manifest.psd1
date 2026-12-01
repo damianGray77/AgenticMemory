@@ -58,6 +58,8 @@
         'src\Addressee.cs'
         'src\Brain.cs'
         'src\ClipStore.cs'
+        'src\DesktopAudio.cs'
+        'src\EchoBook.cs'
         'src\Embedder.cs'
         'src\Hotkey.cs'
         'src\Microphone.cs'

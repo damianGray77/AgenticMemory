@@ -161,6 +161,27 @@ downloaded models (step 2) are always manual.
   Add any app whose titles should stay off the log. On one machine it costs about 0.5% of one
   CPU core. `Listener.exe playing [seconds]` prints every app's meter and the name it would get,
   then each change for the seconds given, and writes nothing.
+- `DesktopAudio*`: what this machine plays, heard straight from it. A call's far end or a video
+  reached the listener only through the speakers, the room and the mic, where a laptop mic's echo
+  cancellation fades it out by design. On one machine, the far end of Teams calls lost a median
+  4.3 dB over a clip, and the listener's own voice lost 10.8 dB. A voice in the room lost
+  nothing. Now a second stream records it digitally with Windows' process loopback: every
+  program's sound except the listener's own, on whichever output it plays. With no process
+  loopback, the stream falls back to the default output as a whole, and drops audio while
+  Claude speaks.
+  - **Transcribing it.** The stream has its own transcriber and writes `speech` percepts with
+    `source` `desktop`. A voice the home-trained candidate knows is named (the far end of a call);
+    any other voice is `other`. It is never named as you or Claude, and never answered.
+  - **What is skipped.** A clip YAMNet does not hear as speech (music with words in it) is not kept,
+    since a `sight` percept already says what is playing.
+  - **Mic echo.** Keep the mic's own audio enhancements on: they take the machine's sound out of
+    what the mic hears. Whatever comes through anyway is dropped. A mic clip counts as the machine
+    when at least `DesktopEchoShare` (0.6) of its word pairs are what the machine said in the
+    last 30 s. While the machine plays, the mic waits up to 5 s for that text to come in.
+  - **Readers.** The voice brain and the noticer see these lines marked `(from the machine)`.
+  - **Mute.** `MUTE` silences this stream too.
+  - **Testing.** `Listener.exe desktop-test [seconds]` shows which loopback the stream got and the
+    level each second, and saves what it recorded as a WAV.
 - The self-hearing protections (it leaves the mic open while speaking, for barge-in) are not
   settings: while its TTS plays plus a 4 s echo tail (counted from when the speech was heard, not
   from when its transcription finished), anything scoring close to its own voiceprint is tagged
