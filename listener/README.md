@@ -373,9 +373,16 @@ It can no longer be played, though, or printed by a retrained describer. A negat
 the audio. Clips marked Words unclear keep their audio. `ClipsEnabled: false` turns the whole
 store off.
 
-**`bin\VoiceLabeller.exe`** lists the clips not yet identified, newest first, with each candidate's
-guess and score, and the text. Nothing plays until you press **Play** (or `Ctrl+Space`; `Esc` stops). The owner
-box offers the names already used and is prefilled from the label, the live tag or the `home-trained` guess. Correct the
+**`bin\VoiceLabeller.exe`** lists the clips not yet identified, newest first, with the text and two
+guesses, each beside its confidence in a column of its own. **Live Tag** is the speaker the listener
+tagged the clip with as it heard it. Where it tagged no one, the `home-trained` guess stands in, in
+brackets. That happens when the gate turned the clip away, the clip is a split part, or it was heard
+before the candidate could name anyone. **Gate** is the speech gate's verdict. The live tag and the
+`home-trained` guess agree wherever both exist, except where the live tag overrode the guess: under the
+bar it says Other, and the listener's rules (Claude's own voice, a run of one speaker, self) can name
+someone else. Click a header to sort on it: the confidences highest first, names A first, and again to
+turn it round. Blanks always go last. Heard flips newest and oldest first. Nothing plays until you press **Play** (or `Ctrl+Space`; `Esc` stops). The owner
+box offers the names already used and is prefilled from the label, else from what Live Tag shows. Correct the
 text if speech-to-text got it wrong, then **Identified** (`Ctrl+Enter`); **Save** (`Ctrl+S`) keeps
 the change but leaves the clip open. **Not speech** (`Ctrl+N`) marks clips with no voice in them
 (music, TV, noise) as done: they teach the candidate and the gate what noise sounds like. **Unclear** (`Ctrl+U`) marks speech whose voice you cannot tell (too muddy, too far) as
