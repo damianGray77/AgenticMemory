@@ -1,12 +1,11 @@
 namespace Listener;
 
 /// <summary>
-/// What the machine said lately, as heard straight from it (DesktopAudio), to tell a microphone clip that only repeats
-/// it: the far end of a call, or a video, coming back through the speakers and the room. Two measures, the better one
-/// counts:
-/// - word pairs, as Responder.IsEcho matches Claude's own voice, so someone in the room who reuses a few of the words
-///   still counts as a person;
-/// - the words in order against one stretch of what the machine said (LineUp), for a copy the mic's ASR misheard here and
+/// What a voice from the speakers said lately, to tell a microphone clip that only repeats it, coming back through the
+/// room: the machine's sound as heard straight from it (DesktopAudio: the far end of a call, a video), and Claude's own
+/// replies (Responder.IsEcho). Two measures, the better one counts:
+/// - word pairs, so someone in the room who reuses a few of the words still counts as a person;
+/// - the words in order against one stretch of what was said (LineUp), for a copy the mic's ASR misheard here and
 ///   there: every wrong word breaks two pairs, so "a desktop audio disk of a listener" for "a desktop audio test of the
 ///   listener" kept only half its pairs. It counts only with four words or more matched, so a short reply that reuses a
 ///   three-word phrase ("why can't you use tools?") is still a person.

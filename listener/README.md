@@ -227,8 +227,12 @@ downloaded models (step 2) are always manual.
 - The self-hearing protections (it leaves the mic open while speaking, for barge-in) are not
   settings: while its TTS plays plus a 4 s echo tail (counted from when the speech was heard, not
   from when its transcription finished), anything scoring close to its own voiceprint is tagged
-  `claude` and never answered -- and so is anything that mostly repeats, word pairs in order, what
-  it said aloud in the last 30 s, whatever the voiceprint says.
+  `claude` and never answered -- and so is anything that mostly repeats what it said aloud in the
+  last 30 s, whatever the voiceprint says. "Mostly repeats" is the Mic echo test above, through the
+  same `EchoBook`: 60% of its word pairs, or of its words lined up in order with four or more
+  matched. On the log's replies within 30 s, this caught 63% of the mic copies (pairs alone: 52%).
+  The one more clip tagged `damian` it dropped was Claude's own "On it, I'll have the task look
+  into..." heard back seven seconds later.
 - `ReflectionAsks*`: when an open reflection thread turns on something only you can settle,
   the reflection pass queues one spoken question in `reflection_asks`. The listener puts the oldest
   waiting one at a quiet moment (20 s without speech, your voice heard in the last

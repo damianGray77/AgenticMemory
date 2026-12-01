@@ -621,11 +621,11 @@ public sealed partial class Responder : IDisposable
         catch { return false; }
     }
 
-    // What Claude said aloud lately, as word pairs, so the ears can tell its own voice coming back
+    // What Claude said aloud in the last 30 s, so the ears can tell its own voice coming back
     // through the mic by its WORDS when the voiceprint can't: through room speakers it has scored
     // closer to {{USER_NAME}} (0.83, 0.91) than to itself, and a long reply finishes transcribing after
-    // the echo window has closed.
-    readonly Queue<(HashSet<string> Pairs, DateTime At)> _said = new();
+    // the echo window has closed. The same book and matching as the machine's own sound (EchoBook).
+    readonly EchoBook _said = new(30);
 
     internal static string[] Words(string text) =>
         Regex.Matches(text.ToLowerInvariant(), "[a-z0-9']+").Select(m => m.Value).ToArray();
@@ -634,24 +634,16 @@ public sealed partial class Responder : IDisposable
         Enumerable.Range(0, Math.Max(0, words.Length - 1)).Select(i => words[i] + " " + words[i + 1]);
 
     /// <summary>True when a transcribed utterance is mostly what Claude itself said aloud in the last
-    /// 30 s, word pairs in order -- an echo, whatever the voiceprint says. Pairs, not bare words, so
-    /// a reply that reuses the question's words ("no, it is not a fail") still counts as a person.</summary>
-    public bool IsEcho(string heard)
-    {
-        var pairs = Pairs(Words(heard)).ToArray();
-        if (pairs.Length < 3) return false;   // too short to tell from a real reply
-        lock (_said)
-        {
-            while (_said.Count > 0 && (DateTime.Now - _said.Peek().At).TotalSeconds > 30) _said.Dequeue();
-            if (_said.Count == 0) return false;
-            return pairs.Count(p => _said.Any(s => s.Pairs.Contains(p))) >= 0.6 * pairs.Length;
-        }
-    }
+    /// 30 s -- an echo, whatever the voiceprint says: 60% of its word pairs, or of its words lined up in
+    /// order with four or more matched (EchoBook.Share). Never bare words, so a reply that reuses the
+    /// question's words ("no, it is not a fail") still counts as a person; under three pairs is too
+    /// short to tell from a real reply.</summary>
+    public bool IsEcho(string heard) => _said.Share(heard) is { } share && share >= 0.6;
 
     void PlayChunk(string? wav, string text)
     {
         if (_dnd) return;
-        lock (_said) _said.Enqueue((Pairs(Words(text)).ToHashSet(), DateTime.Now));
+        _said.Add(text);
         // SAPI, as the voice or the fallback: asynchronous, so Do Not Disturb can cancel it.
         void SpeakSapi()
         {
