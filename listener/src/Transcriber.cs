@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -108,6 +109,22 @@ public sealed class Transcriber
     /// <summary>Adds audio that was just heard: 16 kHz mono samples. Returns at once. The array is kept, so don't change it after.</summary>
     public void Add(float[] samples) => _audio.Writer.TryWrite(samples);
 
+    readonly ConcurrentQueue<(double Seconds, TaskCompletionSource<string> Answer)> _peeks = new();
+
+    /// <summary>
+    /// What the speech model makes of the speech heard but not yet written up: the stretch waiting for its pause and
+    /// flush, and any speech still going on, at most its last <paramref name="seconds"/>. For telling whether a clip from
+    /// another stream repeats this one before this one writes it up (a long speech is written up only when it pauses).
+    /// Nothing is emitted and nothing else changes. Answered at the next block of audio, after any write-up in progress;
+    /// empty when nothing is waiting. One decode, on this instance's speech model.
+    /// </summary>
+    public Task<string> PeekAsync(double seconds)
+    {
+        var answer = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _peeks.Enqueue((seconds, answer));
+        return answer.Task;
+    }
+
     /// <summary>
     /// Says there's no more audio and waits for the rest to be transcribed. Returns all the speech heard, with the silence
     /// taken out, for <see cref="CleanUpAsync"/>. Throws whatever stopped the work, like a model that wouldn't load, or
@@ -163,7 +180,7 @@ public sealed class Transcriber
         using var parakeet = whisperFactory != null ? null : BuildParakeet();
         // Both engines read the clip through the cleaner when there is one: speech-only cleanup, the one
         // place it can go without touching what the sound tagger or speaker ID hear.
-        Func<float[], Task<string>> recognize = whisper != null
+        Func<float[], Task<string>> decode = whisper != null
             ? async audio =>
             {
                 var text = new StringBuilder();
@@ -177,6 +194,14 @@ public sealed class Transcriber
                 parakeet.Decode(stream);
                 return stream.Result.Text;
             }, ct);
+        // One decode at a time: eager passes and write-ups already take turns, and a peek (PeekAsync) waits its turn too.
+        var decoding = new SemaphoreSlim(1, 1);
+        Func<float[], Task<string>> recognize = async audio =>
+        {
+            await decoding.WaitAsync(ct);
+            try { return await decode(audio); }
+            finally { decoding.Release(); }
+        };
         using var vadFactory = WhisperVadFactory.FromPath(vadModelPath);
         using var vad = vadFactory.CreateBuilder().WithMaxSpeechDuration(LongestSpeech).WithThreshold(vadThreshold).Build();
         log?.Invoke(whisper != null
@@ -287,6 +312,7 @@ public sealed class Transcriber
             // or two when it goes quiet. Loud speech is left as it is.
             if (liftQuietSpeech) LiftQuietSpeech(block, ref level, ref gain);
             pending.AddRange(block);
+            while (_peeks.TryDequeue(out var peek)) Peek(peek.Seconds, peek.Answer);
             if (pending.Count - looked < SampleRate) continue;   // look again once there's another second
             var had = stretch.Count;
             var speechGoing = TakeSpeech(all: false);
@@ -311,6 +337,7 @@ public sealed class Transcriber
         }
         TakeSpeech(all: true);
         if (stretch.Count > 0) await TranscribeAsync();
+        while (_peeks.TryDequeue(out var late)) late.Answer.TrySetResult("");   // all written up: nothing waits
 
         // All of it in one piece, the stretches apart as their pieces are.
         var whole = new float[stretches.Sum(s => s.Length) + Math.Max(0, stretches.Count - 1) * GapSamples];
@@ -321,6 +348,24 @@ public sealed class Transcriber
             at += piece.Length + GapSamples;
         }
         return whole;
+
+        // A peek (PeekAsync): the newest audio waiting to be written up -- the end of the stretch, then pending (speech
+        // still going on, and the last moments) -- read on the side. The audio loop goes on meanwhile.
+        void Peek(double seconds, TaskCompletionSource<string> answer)
+        {
+            var take = Math.Min(stretch.Count + pending.Count, (int)(seconds * SampleRate));
+            if (take < SampleRate / 4) { answer.TrySetResult(""); return; }
+            var audio = new float[take];
+            var fromPending = Math.Min(take, pending.Count);
+            var fromStretch = take - fromPending;
+            stretch.CopyTo(stretch.Count - fromStretch, audio, 0, fromStretch);
+            pending.CopyTo(pending.Count - fromPending, audio, fromStretch, fromPending);
+            _ = Task.Run(async () =>
+            {
+                try { answer.TrySetResult((await recognize(audio)).Trim()); }
+                catch (Exception ex) { answer.TrySetException(ex); }
+            });
+        }
 
         // Moves speech from pending to the stretch: the speech that has ended, or at the end, all of it.
         // Returns whether someone is still mid-speech (the VAD sees speech running into the lookahead).
