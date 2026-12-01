@@ -1,7 +1,8 @@
 // VoiceLabeller: the labelling window for the listener's kept speech clips. Plain Win32, no UI library.
 //
-// Lists clips (newest first; click the Heard header to flip), each with every candidate model's guess
-// and score, the label and the text. Pick one clip, play it with the Play button (nothing plays on its
+// Lists clips (newest first; click the Heard header to flip, or any other header to sort on it), each with
+// its live tag and the gate's verdict (each with its confidence in a column of its own), the label and the
+// text. Pick one clip, play it with the Play button (nothing plays on its
 // own: not on selecting, not on double-clicking), correct whose voice it is (the owner box
 // offers the names already used, and takes a new one) and correct its text; Identified marks it done,
 // so the voice candidates train on it within a minute. Pick a run of clips (shift-click, or From/To + Select) to
@@ -51,6 +52,19 @@ constexpr UINT_PTR kTimerNewer = 1;
 constexpr int kTrustWindow = 200;   // provisional: the trust rating covers each candidate's last 200 labelled guesses
 constexpr int kTextChars = 32768;
 
+// What a list column shows.
+enum ColKind : int { kColHeard, kColSecs, kColScore, kColGuess, kColConf, kColOwner, kColText };
+struct Col {
+    ColKind kind;
+    int slot;   // kColGuess, kColConf: which guess (App::slots)
+};
+// A guess the list shows: a model's (an index into Clips::model, -1 = none), and the model whose guess stands in where
+// it has none (-1 = none).
+struct Slot {
+    int model, fallback;
+};
+constexpr int kMaxCols = 5 + 2 * labels::kMaxModels;
+
 struct App {
     HINSTANCE inst;
     HWND wnd, filter, refresh, from, to, select, status, list;
@@ -63,8 +77,13 @@ struct App {
     wchar_t db_path[MAX_PATH];
     labels::Clips clips;
     labels::Filter filter_mode;
-    bool newest_first;
+    bool newest_first;                 // the Heard order (the database's: load reads the rows in it)
+    Col cols[kMaxCols];                // the list's columns, in order
     int columns;                       // columns currently in the list
+    Slot slots[labels::kMaxModels];    // the guesses shown, in order (each a name column and a confidence column)
+    int nslots;
+    int sort_col;                      // the column the rows are sorted on (0 = Heard)
+    bool sort_down;                    // a column other than Heard: highest (or Z) first
     wchar_t names[64][labels::kNameChars];
     int nnames;
     int64_t newer;                     // clips that arrived since the last load
@@ -81,7 +100,7 @@ int px(int dips) { return MulDiv(dips, app.dpi, 96); }
 const wchar_t* short_model(const wchar_t* m) {
     if (labels::same_name(m, labels::kHomeModel)) return L"Home-built";
     if (labels::same_name(m, labels::kGateModel)) return L"Gate";
-    if (labels::same_name(m, labels::kLiveModel)) return L"Live tag";
+    if (labels::same_name(m, labels::kLiveModel)) return L"Live Tag";
     return m;
 }
 
@@ -95,44 +114,139 @@ void trim(wchar_t* s) {
 
 // --- columns and cells ---------------------------------------------------------------------------
 
-int col_owner() { return 3 + app.clips.models; }
-int col_text() { return 4 + app.clips.models; }
+// Heard, Secs, Score (a score clip), then the guesses, each as a name column and a confidence column of its own (so
+// either can be sorted on): the Live Tag, the gate, and any other candidate's; then Owner and Text.
+//
+// The Live Tag is the speaker the listener tagged the clip with as it heard it (the "live" guess: WhoSpoke's verdict,
+// made from the home-trained guess). Where it tagged no one (the gate turned the clip away, the clip is a split part,
+// or it was heard before the candidate could name anyone), the home-trained guess stands in, in brackets. Where both exist they agree, except where
+// the live tag overrode the guess: under the bar it says Other, and WhoSpoke's rules (Claude's own voice, the stick,
+// self) can name someone else.
 
-void add_column(int i, const wchar_t* title, int width, bool right) {
+int find_model(const wchar_t* name) {
+    for (int m = 0; m < app.clips.models; ++m)
+        if (labels::same_name(app.clips.model[m], name)) return m;
+    return -1;
+}
+
+// The guess a slot shows for a row: its model's, else the stand-in's (fallback = true). False when neither guessed.
+bool slot_guess(const labels::Row& r, int slot, const wchar_t** name, float* score, bool* fallback) {
+    const Slot& s = app.slots[slot];
+    int m = s.model >= 0 && r.guess[s.model] >= 0 ? s.model : -1;
+    *fallback = m < 0 && s.fallback >= 0 && r.guess[s.fallback] >= 0;
+    if (*fallback) m = s.fallback;
+    if (m < 0) return false;
+    *name = labels::str(&app.clips, r.guess[m]);
+    *score = r.score[m];
+    return true;
+}
+
+// A column's header, with an arrow on the one the rows are sorted on.
+void column_title(int i, wchar_t* out, int n) {
+    const Col& c = app.cols[i];
+    const wchar_t* model = c.kind == kColGuess || c.kind == kColConf
+                               ? (app.slots[c.slot].model >= 0 ? app.clips.model[app.slots[c.slot].model] : labels::kLiveModel)
+                               : L"";
+    int at = 0;
+    switch (c.kind) {
+    case kColHeard: at = swprintf(out, n, L"Heard"); break;
+    case kColSecs: at = swprintf(out, n, L"Secs"); break;
+    case kColScore: at = swprintf(out, n, L"Score"); break;
+    case kColGuess: at = swprintf(out, n, L"%ls", short_model(model)); break;
+    case kColConf:
+        at = swprintf(out, n, L"%ls conf.", labels::same_name(model, labels::kLiveModel) ? L"Live" : short_model(model));
+        break;
+    case kColOwner: at = swprintf(out, n, L"Owner"); break;
+    case kColText: at = swprintf(out, n, L"Text"); break;
+    }
+    bool down = i == 0 ? app.newest_first : app.sort_down;
+    if (i == app.sort_col && at >= 0 && at < n - 2) swprintf(out + at, n - at, down ? L" \x25BC" : L" \x25B2");
+}
+
+void add_column(int i, int width, bool right) {
+    wchar_t t[96];
+    column_title(i, t, 96);
     LVCOLUMNW c = {};
     c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
     c.fmt = right ? LVCFMT_RIGHT : LVCFMT_LEFT;
     c.cx = px(width);
-    c.pszText = (wchar_t*)title;
+    c.pszText = t;
     SendMessageW(app.list, LVM_INSERTCOLUMNW, i, (LPARAM)&c);
+}
+
+// Puts the sort arrow on the right header, leaving the widths as the user dragged them.
+void retitle_columns() {
+    for (int i = 0; i < app.columns; ++i) {
+        wchar_t t[96];
+        column_title(i, t, 96);
+        LVCOLUMNW c = {};
+        c.mask = LVCF_TEXT;
+        c.pszText = t;
+        SendMessageW(app.list, LVM_SETCOLUMNW, i, (LPARAM)&c);
+    }
 }
 
 void build_columns() {
     while (app.columns > 0) SendMessageW(app.list, LVM_DELETECOLUMN, --app.columns, 0);
-    add_column(0, app.newest_first ? L"Heard \x25BC" : L"Heard \x25B2", 112, false);
-    add_column(1, L"Secs", 44, true);
-    add_column(2, L"Score", 44, false);
-    for (int m = 0; m < app.clips.models; ++m) add_column(3 + m, short_model(app.clips.model[m]), 104, false);
-    add_column(col_owner(), L"Owner", 100, false);
-    add_column(col_text(), L"Text", 600, false);
-    app.columns = col_text() + 1;
+    int live = find_model(labels::kLiveModel), home = find_model(labels::kHomeModel), gate = find_model(labels::kGateModel);
+    app.nslots = 0;
+    app.slots[app.nslots++] = live >= 0 ? Slot{live, home} : Slot{home, -1};
+    if (gate >= 0) app.slots[app.nslots++] = Slot{gate, -1};
+    for (int m = 0; m < app.clips.models && app.nslots < labels::kMaxModels; ++m)
+        if (m != live && m != home && m != gate) app.slots[app.nslots++] = Slot{m, -1};
+    int n = 0;
+    app.cols[n++] = Col{kColHeard, 0};
+    app.cols[n++] = Col{kColSecs, 0};
+    app.cols[n++] = Col{kColScore, 0};
+    for (int s = 0; s < app.nslots; ++s) {
+        app.cols[n++] = Col{kColGuess, s};
+        app.cols[n++] = Col{kColConf, s};
+    }
+    app.cols[n++] = Col{kColOwner, 0};
+    app.cols[n++] = Col{kColText, 0};
+    if (app.sort_col >= n) app.sort_col = 0;
+    for (int i = 0; i < n; ++i) {
+        switch (app.cols[i].kind) {
+        case kColHeard: add_column(i, 112, false); break;
+        case kColSecs: add_column(i, 44, true); break;
+        case kColScore: add_column(i, 44, false); break;
+        case kColGuess: add_column(i, 88, false); break;
+        case kColConf: add_column(i, 88, true); break;
+        case kColOwner: add_column(i, 100, false); break;
+        case kColText: add_column(i, 560, false); break;
+        }
+        app.columns = i + 1;
+    }
 }
 
 void cell(const labels::Row& r, int col, wchar_t* out, int n) {
     out[0] = 0;
-    if (col == 0) {
+    if (col < 0 || col >= app.columns || n < 8) return;
+    const Col& c = app.cols[col];
+    const wchar_t* name;
+    float score;
+    bool fallback;
+    switch (c.kind) {
+    case kColHeard: {
         const wchar_t* h = labels::str(&app.clips, r.heard);
         swprintf(out, n, L"%ls", wcslen(h) > 5 ? h + 5 : h);   // drop the year: 11-26 21:10:05
-    } else if (col == 1) {
-        swprintf(out, n, L"%.1f", r.duration);
-    } else if (col == 2) {
+        break;
+    }
+    case kColSecs: swprintf(out, n, L"%.1f", r.duration); break;
+    case kColScore:
         if (r.score_clip) swprintf(out, n, L"\x2605");
-    } else if (col >= 3 && col < col_owner()) {
-        int m = col - 3;
-        if (r.guess[m] >= 0) swprintf(out, n, L"%ls %.2f", labels::str(&app.clips, r.guess[m]), r.score[m]);
-    } else if (col == col_owner()) {
-        swprintf(out, n, L"%ls%ls", labels::str(&app.clips, r.owner), r.identified ? L" \x2713" : L"");
-    } else if (col == col_text()) {
+        break;
+    case kColGuess:
+        // Capitalised, the way names are offered (the live tag says other and claude); a stand-in guess in brackets.
+        if (!slot_guess(r, c.slot, &name, &score, &fallback)) break;
+        swprintf(out, n, fallback ? L"(%ls)" : L"%ls", name);
+        if (out[fallback] >= L'a' && out[fallback] <= L'z') out[fallback] = (wchar_t)(out[fallback] - 32);
+        break;
+    case kColConf:
+        if (slot_guess(r, c.slot, &name, &score, &fallback)) swprintf(out, n, fallback ? L"(%.2f)" : L"%.2f", score);
+        break;
+    case kColOwner: swprintf(out, n, L"%ls%ls", labels::str(&app.clips, r.owner), r.identified ? L" \x2713" : L""); break;
+    case kColText: {
         const wchar_t* t = labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text);
         int i = 0;
         if (r.corrected >= 0 && n > 2) { out[0] = L'\x270E'; out[1] = L' '; i = 2; }   // pencil: text corrected
@@ -141,18 +255,76 @@ void cell(const labels::Row& r, int col, wchar_t* out, int n) {
         if (r.path < 0 && n > i + 20) i += swprintf(out + i, n - i, L"[no audio] ");   // deleted once identified and checked
         for (; *t && i < n - 1; ++t) out[i++] = (*t == L'\r' || *t == L'\n') ? L' ' : *t;
         out[i] = 0;
+        break;
+    }
     }
 }
 
-// The owner a clip would be identified with if left unchanged: its label, else the live tag
-// (capitalised, the way names are offered), else the home-trained guess.
+// --- sorting -------------------------------------------------------------------------------------
+//
+// Heard is the database's own order (load reads the rows in it, newest or oldest first). Any other column sorts the rows
+// in memory: numbers highest first, names A first, on the first click; a second click turns it round. A blank cell
+// sorts last either way, and rows that tie keep the Heard order.
+
+// A row's value in a column: text, or a number, or blank.
+struct Key {
+    bool blank;
+    double num;
+    const wchar_t* text;
+};
+
+Key sort_key(const labels::Row& r, const Col& c) {
+    Key k = {false, 0, nullptr};
+    const wchar_t* name;
+    float score;
+    bool fallback;
+    switch (c.kind) {
+    case kColHeard: k.text = labels::str(&app.clips, r.heard); break;
+    case kColSecs: k.num = r.duration; break;
+    case kColScore: k.num = r.score_clip; break;
+    case kColGuess:
+    case kColConf:
+        if (!slot_guess(r, c.slot, &name, &score, &fallback)) k.blank = true;
+        else if (c.kind == kColGuess) k.text = name;
+        else k.num = score;
+        break;
+    case kColOwner: k.text = labels::str(&app.clips, r.owner); break;
+    case kColText: k.text = labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text); break;
+    }
+    if (k.text && !k.text[0]) k.blank = true;
+    return k;
+}
+
+int compare_rows(const void* pa, const void* pb) {
+    const labels::Row& a = *(const labels::Row*)pa;
+    const labels::Row& b = *(const labels::Row*)pb;
+    const Col& col = app.cols[app.sort_col];
+    Key x = sort_key(a, col), y = sort_key(b, col);
+    if (x.blank != y.blank) return x.blank ? 1 : -1;
+    int c = 0;
+    if (!x.blank) {
+        c = x.text ? _wcsicmp(x.text, y.text) : x.num < y.num ? -1 : x.num > y.num ? 1 : 0;
+        if (app.sort_down) c = -c;
+    }
+    if (c) return c;
+    c = wcscmp(labels::str(&app.clips, a.heard), labels::str(&app.clips, b.heard));
+    if (!c) c = _abs64(a.id) < _abs64(b.id) ? -1 : _abs64(a.id) > _abs64(b.id) ? 1 : 0;   // abs: sort_on marks ids
+    return app.newest_first ? -c : c;
+}
+
+void sort_rows() {
+    if (app.sort_col > 0 && app.sort_col < app.columns && app.clips.count > 1)
+        qsort(app.clips.rows, app.clips.count, sizeof(labels::Row), compare_rows);
+}
+
+// The owner a clip would be identified with if left unchanged: its label, else what the Live Tag column shows (the live
+// tag, else the home-trained guess), capitalised the way names are offered.
 void prefill(const labels::Row& r, wchar_t* out) {
     out[0] = 0;
     const wchar_t* s = r.owner >= 0 ? labels::str(&app.clips, r.owner) : nullptr;
-    for (int m = 0; (!s || !s[0]) && m < app.clips.models; ++m)
-        if ((labels::same_name(app.clips.model[m], labels::kLiveModel) || labels::same_name(app.clips.model[m], labels::kHomeModel)) &&
-            r.guess[m] >= 0)
-            s = labels::str(&app.clips, r.guess[m]);
+    float score;
+    bool fallback;
+    if ((!s || !s[0]) && app.nslots > 0 && !slot_guess(r, 0, &s, &score, &fallback)) s = nullptr;
     if (!s) return;
     wcsncpy_s(out, labels::kNameChars, s, _TRUNCATE);
     // Snap to the spelling already in use, so "alex" and "Alex" stay one person.
@@ -210,7 +382,11 @@ void load(bool keep_position) {
         MessageBoxW(app.wnd, err, L"Voice labels", MB_ICONWARNING);
         app.clips.count = 0;
     }
-    if (app.columns == 0 || old_models != app.clips.models) build_columns();
+    if (app.columns == 0 || old_models != app.clips.models) {
+        if (app.columns != 0) app.sort_col = 0;   // a new candidate moved the columns: back to the Heard order
+        build_columns();
+    }
+    sort_rows();
     app.newer = 0;
     app.edit_id = 0;
     LVITEMW none = {};
@@ -876,6 +1052,64 @@ void select_range() {
     SetFocus(app.owner);
 }
 
+// --- a click on a header -------------------------------------------------------------------------
+
+// Heard flips newest / oldest first (reading the list again, as it always did). Any other column sorts on it, or the
+// other way round when it already does; the same clips stay selected, and the owner box, the text being edited and the
+// cuts in the sound strip are left as they are.
+void sort_on(int col) {
+    if (col < 0 || col >= app.columns) return;
+    if (col == 0) {
+        keep_edited_text();
+        if (app.sort_col == 0) app.newest_first = !app.newest_first;
+        app.sort_col = 0;
+        retitle_columns();
+        load(false);
+        if (app.clips.count > 0) SendMessageW(app.list, LVM_ENSUREVISIBLE, 0, FALSE);   // from the top of the new order
+        return;
+    }
+    if (app.sort_col == col) {
+        app.sort_down = !app.sort_down;
+    } else {
+        ColKind k = app.cols[col].kind;
+        app.sort_col = col;
+        app.sort_down = k == kColSecs || k == kColScore || k == kColConf;
+    }
+    retitle_columns();
+    int focus = (int)SendMessageW(app.list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_FOCUSED);
+    int64_t focus_id = focus >= 0 && focus < app.clips.count ? app.clips.rows[focus].id : 0;
+    // Mark the selected rows (a negative id, as act() marks the rows it drops) to find them again after the sort.
+    for (int i = next_selected(-1); i >= 0; i = next_selected(i)) app.clips.rows[i].id = -app.clips.rows[i].id;
+    sort_rows();
+    // The same clips are selected again, so nothing posts WM_APP_SELECTION (which would refill the owner box).
+    bool posted = app.selection_posted;
+    app.selection_posted = true;
+    LVITEMW none = {};
+    none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+    SendMessageW(app.list, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&none);
+    LVITEMW sel = {};
+    sel.state = sel.stateMask = LVIS_SELECTED;
+    int first = -1;
+    for (int i = 0; i < app.clips.count; ++i) {
+        labels::Row& r = app.clips.rows[i];
+        if (r.id >= 0) continue;
+        r.id = -r.id;
+        SendMessageW(app.list, LVM_SETITEMSTATE, i, (LPARAM)&sel);
+        if (first < 0) first = i;
+    }
+    int f = focus_id ? row_of(focus_id) : -1;
+    if (f >= 0) {
+        LVITEMW fs = {};
+        fs.state = fs.stateMask = LVIS_FOCUSED;
+        SendMessageW(app.list, LVM_SETITEMSTATE, f, (LPARAM)&fs);
+        SendMessageW(app.list, LVM_SETSELECTIONMARK, 0, f);
+    }
+    app.selection_posted = posted;
+    InvalidateRect(app.list, nullptr, FALSE);
+    int show = first >= 0 ? (f >= 0 && SendMessageW(app.list, LVM_GETITEMSTATE, f, LVIS_SELECTED) ? f : first) : 0;
+    if (app.clips.count > 0) SendMessageW(app.list, LVM_ENSUREVISIBLE, show, FALSE);
+}
+
 // --- layout --------------------------------------------------------------------------------------
 
 void apply_font() {
@@ -1033,11 +1267,8 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 app.selection_posted = true;
                 PostMessageW(w, WM_APP_SELECTION, 0, 0);
             }
-        } else if (h->code == LVN_COLUMNCLICK && ((NMLISTVIEW*)lp)->iSubItem == 0) {
-            keep_edited_text();
-            app.newest_first = !app.newest_first;
-            build_columns();
-            load(false);
+        } else if (h->code == LVN_COLUMNCLICK) {
+            sort_on(((NMLISTVIEW*)lp)->iSubItem);
         }
         return 0;
     }
