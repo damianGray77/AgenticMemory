@@ -529,6 +529,7 @@ Brain? narrator = null;                  // turns a session's last message into 
 DesktopDriver? claudeApp = null;           // the Claude desktop app's window, driven for {{USER_NAME}} (DesktopControlEnabled)
 var machineSaid = new EchoBook(30);      // what the machine said lately (desktop audio), to drop mic clips that repeat it
 var machineAudibleAt = DateTime.MinValue;   // when the machine last played anything above a whisper
+Transcriber? machineEars = null;         // desktop audio's transcriber, once loaded: MachineEcho reads ahead of its write-ups
 var desktopExcludesSelf = true;          // false on whole-device loopback: Claude's own voice is in it, dropped while it speaks
 
 object? Scalar(string sql, params (string Name, object Value)[] args)
@@ -678,9 +679,10 @@ void Heard(string text, float[] speech, bool desktop)
     }
     // The machine's own sound coming back through the speakers and the room (a call's far end, a video): it is already
     // heard straight from the machine (desktop audio), so the mic's copy is dropped.
-    if (!desktop && MachineEcho(text, speech.Length / (double)Transcriber.SampleRate) is { } share)
+    if (!desktop && MachineEcho(text, speech.Length / (double)Transcriber.SampleRate) is { } echo)
     {
-        Log($"The machine again, through the mic ({text.Length} chars, {share:P0} of its word pairs just played): dropped.");
+        Log($"The machine again, through the mic ({text.Length} chars, {echo.Share:P0} of its word pairs " +
+            (echo.ReadAhead is { } ahead ? $"playing, read ahead in {ahead:0.0}s" : "just played") + "): dropped.");
         return;
     }
     // What the machine said, for dropping the mic's copy of it (MachineEcho): whatever voice it turns out to be.
@@ -752,23 +754,41 @@ void Heard(string text, float[] speech, bool desktop)
     Judge(text, perceptId, now);
 }
 
-// A mic clip that only repeats what the machine just said: the share of its word pairs, or null when it is a person. The
-// machine's text may still be on its way (each stream writes a stretch up after its own pause), so while the machine was
-// playing during this clip, this waits up to 5 s for the desktop stream to catch up. That delays only clips heard while
-// the machine plays.
-double? MachineEcho(string text, double clipSeconds)
+// A mic clip that only repeats what the machine just said: the share of its word pairs and, when it was matched against
+// speech the desktop stream had not written up yet, how long reading that took; null when it is a person. The desktop
+// stream writes a stretch up only once the machine pauses (its pause and flush) or after 15 s of speech, so while the
+// machine keeps talking its words are not in machineSaid yet, and the mic, hearing only part of it, can be first. So
+// while the machine was playing during this clip, the desktop stream reads what it holds but has not written up
+// (Transcriber.PeekAsync): one decode on its own speech model, the only delay, and only for clips heard while the
+// machine plays.
+(double Share, double? ReadAhead)? MachineEcho(string text, double clipSeconds)
 {
-    if (!config.DesktopAudioEnabled) return null;
-    var heardAt = DateTime.Now;
-    var playedDuring = (heardAt - machineAudibleAt).TotalSeconds < clipSeconds + 3;
-    var until = heardAt.AddSeconds(playedDuring ? 5 : 0);
-    while (true)
+    // No desktop stream (off, or its transcriber failed to load): nothing to compare with.
+    if (machineEars is not { } ears) return null;
+    if (machineSaid.Share(text) is { } said && said >= config.DesktopEchoShare) return (said, null);
+    // How long ago this clip began: its length, then the mic's own pause and flush, and a margin for its decode.
+    var since = clipSeconds + config.PauseMilliseconds / 1000.0 + config.FlushSeconds + 2;
+    if ((DateTime.Now - machineAudibleAt).TotalSeconds > since) return null;
+    var asked = DateTime.Now;
+    string? unsaid = null;
+    try
     {
-        if (machineSaid.Share(text) is { } share && share >= config.DesktopEchoShare) return share;
-        // Done waiting once the desktop stream has written something up since, and the machine has gone quiet.
-        if (DateTime.Now >= until || (machineSaid.LastAt > heardAt && (DateTime.Now - machineAudibleAt).TotalSeconds > 1.5)) return null;
-        Thread.Sleep(250);
+        var peek = ears.PeekAsync(since + 5);
+        if (peek.Wait(TimeSpan.FromSeconds(8))) unsaid = peek.Result;
+        else Log("The machine's unwritten speech took over 8 s to read; the mic clip goes on as heard.");
     }
+    catch (Exception ex) { Log($"Reading the machine's unwritten speech failed: {ex.GetBaseException().Message}"); }
+    // Written up meanwhile or still waiting, the machine's words are in one of the two now.
+    return machineSaid.Share(text, unsaid) is { } share && share >= config.DesktopEchoShare
+        ? (share, (DateTime.Now - asked).TotalSeconds)
+        : null;
+}
+
+// Desktop audio's level, for MachineEcho: when the machine last played anything above a whisper (about -50 dBFS).
+void HearMachine(float[] samples)
+{
+    foreach (var sample in samples)
+        if (Math.Abs(sample) > 0.003f) { machineAudibleAt = DateTime.Now; break; }
 }
 
 // The addressee loop for an utterance from {{USER_NAME}} (or an unjudged voice before the home-trained candidate is trained):
@@ -1560,30 +1580,57 @@ Transcriber NewTranscriber(bool desktop, CancellationToken ct = default) => new(
     notSpeech: config.SpeechGateEnabled ? NotSpeech : null,
     onNotSpeech: (text, speech) => NotSpeechHeard(text, speech, null, desktop), vadThreshold: config.VadThreshold);
 
-// "Listener.exe replay [--desktop] <wav> [...]" feeds recorded 16 kHz mono 16-bit WAVs through the live path in place of
-// the microphone (or, with --desktop, of desktop audio), at real time (the pause and flush rules run on the clock): the
-// transcriber, speaker ID and Heard, so percepts, kept clips and guesses are written exactly as for live speech. For
-// testing against a copy of the database (listener.json Database). Exits when the files are done. Nothing else differs;
-// mute it with a separate config.
+// Feeds samples to a stream at real time, a tenth of a second at a time, as a capture would (replay).
+async Task FeedAsync(float[] samples, Action<float[]> add)
+{
+    var block = Transcriber.SampleRate / 10;
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    for (var from = 0; from < samples.Length; from += block)
+    {
+        add(samples[from..Math.Min(samples.Length, from + block)]);
+        var due = TimeSpan.FromSeconds((from + block) / (double)Transcriber.SampleRate) - clock.Elapsed;
+        if (due > TimeSpan.Zero) await Task.Delay(due);
+    }
+}
+
+// "Listener.exe replay [--desktop] [--machine <wav>] <wav> [...]" feeds recorded 16 kHz mono 16-bit WAVs through the
+// live path in place of the microphone (or, with --desktop, of desktop audio), at real time (the pause and flush rules
+// run on the clock): the transcriber, speaker ID and Heard, so percepts, kept clips and guesses are written exactly as
+// for live speech. With --machine, that file plays as desktop audio from the same moment, on desktop audio's own
+// transcriber, as the live capture feeds it: the mic's copy of what the machine plays (MachineEcho) is tested this way.
+// For testing against a copy of the database (listener.json Database). Exits when the files are done. Nothing else
+// differs; mute it with a separate config.
 if (args.Length >= 2 && args[0].Equals("replay", StringComparison.OrdinalIgnoreCase))
 {
-    var asDesktop = args.Skip(1).Any(a => a.Equals("--desktop", StringComparison.OrdinalIgnoreCase));
+    var files = args.Skip(1).ToList();
+    var asDesktop = files.RemoveAll(a => a.Equals("--desktop", StringComparison.OrdinalIgnoreCase)) > 0;
+    var machineAt = files.FindIndex(a => a.Equals("--machine", StringComparison.OrdinalIgnoreCase));
+    string? machineFile = null;
+    if (machineAt >= 0 && machineAt + 1 < files.Count) { machineFile = files[machineAt + 1]; files.RemoveRange(machineAt, 2); }
     var replay = NewTranscriber(asDesktop);
     await replay.Ready;
-    var block = Transcriber.SampleRate / 10;
-    foreach (var file in args.Skip(1).Where(a => !a.Equals("--desktop", StringComparison.OrdinalIgnoreCase)))
+    Transcriber? machine = null;
+    var played = Task.CompletedTask;
+    if (machineFile != null)
+    {
+        var ears = NewTranscriber(desktop: true);
+        await ears.Ready;
+        machine = machineEars = ears;
+        var sound = ClipStore.ReadWav(machineFile);
+        Log($"Playing {machineFile} as desktop audio: {sound.Length / (double)Transcriber.SampleRate:0.0}s");
+        played = FeedAsync(sound, samples => { HearMachine(samples); ears.Add(samples); });
+    }
+    foreach (var file in files)
     {
         var samples = ClipStore.ReadWav(file);
         Log($"Replaying {file}: {samples.Length / (double)Transcriber.SampleRate:0.0}s");
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        for (var at = 0; at < samples.Length; at += block)
-        {
-            replay.Add(samples[at..Math.Min(samples.Length, at + block)]);
-            var due = TimeSpan.FromSeconds((at + block) / (double)Transcriber.SampleRate) - clock.Elapsed;
-            if (due > TimeSpan.Zero) await Task.Delay(due);
-        }
+        await FeedAsync(samples, replay.Add);
     }
-    await Task.Delay(TimeSpan.FromSeconds(config.FlushSeconds + 2));   // let the last flush fire on the clock
+    await played;
+    // Then quiet, as each stream hears it live, so the last pause and flush run on the clock.
+    var quiet = new float[(int)((config.FlushSeconds + 3) * Transcriber.SampleRate)];
+    await Task.WhenAll(FeedAsync(quiet, replay.Add), machine != null ? FeedAsync(quiet, machine.Add) : Task.CompletedTask);
+    if (machine != null) await machine.CompleteAsync();
     await replay.CompleteAsync();
     Log("Replay done.");
     return;
@@ -1610,6 +1657,7 @@ if (config.DesktopAudioEnabled)
         {
             desktopTranscriber = NewTranscriber(desktop: true, desktopCancel.Token);
             await desktopTranscriber.Ready;
+            machineEars = desktopTranscriber;
         }
         catch (Exception ex) { Log($"Desktop audio off: its transcriber failed to load: {ex.Message}"); return; }
         while (!desktopCancel.IsCancellationRequested)
@@ -1622,8 +1670,7 @@ if (config.DesktopAudioEnabled)
                     var drop = Volatile.Read(ref muted) || (!desktopExcludesSelf &&
                         (Volatile.Read(ref speaking) || (DateTime.Now - lastSpokeAt).TotalSeconds < 0.5));
                     if (drop) { desktopTranscriber.Add(new float[samples.Length]); return; }
-                    foreach (var sample in samples)
-                        if (Math.Abs(sample) > 0.003f) { machineAudibleAt = DateTime.Now; break; }   // above about -50 dBFS
+                    HearMachine(samples);
                     desktopTranscriber.Add(samples);
                 });
                 desktopExcludesSelf = desktop.ExcludesSelf;

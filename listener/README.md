@@ -196,7 +196,16 @@ downloaded models (step 2) are always manual.
   - **Mic echo.** Keep the mic's own audio enhancements on: they take the machine's sound out of
     what the mic hears. Whatever comes through anyway is dropped. A mic clip counts as the machine
     when at least `DesktopEchoShare` (0.6) of its word pairs are what the machine said in the
-    last 30 s. While the machine plays, the mic waits up to 5 s for that text to come in.
+    last 30 s. The desktop stream writes its text up only once the machine pauses, or after 15 s
+    of speech, so during a long speech the mic's copy of its start would come in first.
+    - When the machine was playing during a mic clip, the desktop transcriber reads what it holds
+      but hasn't written up (`Transcriber.PeekAsync`), and the clip is matched against that too.
+    - The read is one decode, on the desktop stream's own speech model, at most 8 s. It is the
+      only delay, and only clips heard while the machine plays have it.
+    - On a 14.5 s spoken passage, the mic's copy of the first sentence was dropped after a 1.3 s
+      read, 10 s before the desktop stream wrote the passage up.
+    - Your own speech over the same passage was kept, about 1 s later than it would otherwise
+      have been. The previous fixed wait held such clips for up to 5 s.
   - **Readers.** The voice brain and the noticer see these lines marked `(from the machine)`.
   - **Mute.** `MUTE` silences this stream too.
   - **Testing.** `Listener.exe desktop-test [seconds]` shows which loopback the stream got and the
@@ -395,8 +404,10 @@ Building: `voiceid\build.ps1 -OutDir C:\Tools\listener\bin -Test` needs Visual S
 Tools with the "Desktop development with C++" workload; install.ps1 runs it after the dotnet
 publish and warns (the listener still runs, but names no voices) when the tools are missing.
 
-`Listener.exe replay [--desktop] <wav> [...]` feeds recorded 16 kHz mono WAVs through the live path
-at real time, as the mic (or, with `--desktop`, as desktop audio). It writes real percepts and clips
+`Listener.exe replay [--desktop] [--machine <wav>] <wav> [...]` feeds recorded 16 kHz mono WAVs
+through the live path at real time, as the mic (or, with `--desktop`, as desktop audio). With
+`--machine`, that file plays as desktop audio from the same moment, on its own transcriber, as the
+live capture feeds it. Use it to test the mic's copy of what the machine plays. It writes real percepts and clips
 to the configured `Database`, and the responder and noticer act on them as usual (the responder may
 drive the desktop app), so run it from a copy of the listener folder whose `listener.json` points
 at a database copy with those switched off. The copy's clip paths still point at the real clips
