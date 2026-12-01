@@ -183,10 +183,14 @@ downloaded models (step 2) are always manual.
     - It is never answered (WhoSpoke's machine rule), and your voice in it does not count as you
       being in the room.
 
-    Claude's own voice is named as on the mic: by its words (WhoSpoke's echo rule) and the
-    speaking window. So Claude's replies and spoken reports are kept as `desktop` percepts tagged
-    `claude`, a clean copy of what it said, and their clips show up in VoiceLabeller marked
-    `[desktop]`.
+    Claude's own voice is named by the same rules as on the mic: its words (WhoSpoke's echo rule)
+    and the speaking window. On the mic, that window is a guess from when the TTS played, 4 s
+    plus the clip's length. Here it is known: the listener's own sound is recorded apart, so a
+    clip is in the window when that sound played during it, counting the clip, the stream's pause
+    and flush, and 2 s for its decode. A 1.5 s tail ("which is harmless"), written up 6 s after the
+    voice stopped, fell outside the guessed window and came out `other`. So Claude's replies and
+    spoken reports are kept as `desktop` percepts tagged `claude`, a clean copy of what it said,
+    and their clips show up in VoiceLabeller marked `[desktop]`.
   - **Kept for labelling.** Every desktop clip is kept in `voice_clips` with `source` `desktop`
     and shows up in VoiceLabeller marked `[desktop]`. That covers the far end of a meeting, where
     the mic hears only your side, and clean speech and not-speech for the gate. Labelled desktop
@@ -226,8 +230,12 @@ downloaded models (step 2) are always manual.
       have been. The previous fixed wait held such clips for up to 5 s.
     - Claude's own voice needs no read-ahead: its words are known before it plays. While desktop
       audio is recording, a mic clip that repeats what Claude said in the last 30 s
-      (`Responder.IsEcho`, the same `EchoBook` test) is logged as `Claude again, through the mic`
-      and dropped. Only the other programs' part counts as the machine playing, so a reply or
+      (`Responder.IsEcho`, the same `EchoBook` test) is dropped, logged as `Claude again, through
+      the mic (..., by its words)`. So is a mic clip the voice rules name `claude` (voiceprint or
+      speaking window), logged `by its voice`. The mic can mangle Claude's voice past any word
+      test ("The adjanitis memory session festival bond" for "The AgenticMemory session finished
+      making"), and the desktop copy is the record. A clip named as a person, like a barge-in,
+      is kept. Only the other programs' part counts as the machine playing, so a reply or
       barge-in right after Claude speaks never waits for a read.
   - **Readers.** The voice brain and the noticer see these lines marked `(from the machine)`.
     Claude's own lines are not: the voice brain sees them marked `(you, aloud)`, and the noticer
@@ -245,10 +253,9 @@ downloaded models (step 2) are always manual.
   same `EchoBook`: 60% of its word pairs, or of its words lined up in order with four or more
   matched. On the log's replies within 30 s, this caught 63% of the mic copies (pairs alone: 52%).
   The one more clip tagged `damian` it dropped was Claude's own "On it, I'll have the task look
-  into..." heard back seven seconds later. While desktop audio is recording, a mic clip that
-  repeats Claude's words is dropped instead of tagged, since the desktop stream has the clean
-  copy. What the words can't match (a badly misheard copy) is still named by the voiceprint and
-  the speaking window, as before.
+  into..." heard back seven seconds later. While desktop audio is recording, the mic's copy is
+  dropped instead of tagged, whether its words or its voice named it, since the desktop stream
+  has the clean copy. VoiceLabeller then gets Claude's voice as `[desktop]` clips, not room copies.
 - `ReflectionAsks*`: when an open reflection thread turns on something only you can settle,
   the reflection pass queues one spoken question in `reflection_asks`. The listener puts the oldest
   waiting one at a quiet moment (20 s without speech, your voice heard in the last
