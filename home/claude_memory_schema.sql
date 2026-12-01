@@ -203,12 +203,19 @@ CREATE TABLE IF NOT EXISTS file_dependencies (
 CREATE INDEX IF NOT EXISTS ix_file_deps_target ON file_dependencies (target_file_id);
 
 -- ---------------------------------------------------------------------------
--- Transcript retention (lossless raw record) + back-pointers.
+-- Transcript retention (the raw record beneath memories and notes) + back-pointers.
 -- INVARIANT: transcripts.id is stable across re-ingest of a grown jsonl --
 -- archive_transcripts.ps1 upserts the row in place (keyed on source_path,
 -- 1:1 with session_uuid since the file basename IS the uuid). Ingest must never
 -- DELETE+reinsert a transcripts row: memory_sources' ON DELETE CASCADE would
 -- silently destroy back-pointers.
+-- The stored bytes are the .jsonl verbatim except for content that carries no
+-- information, which transcript_trim.cs removes as the transcript is archived
+-- (api-request* log lines, toolUseResult copies, thinking signatures, copies of the
+-- system prompt and tool/skill listings); trim_version says which rules a copy has had.
+-- They live in transcript_blobs, not here: SQLite stores a row's columns in order and
+-- a big value spills into a chain of overflow pages, so any column stored after the
+-- blob could only be read by walking every transcript's chain.
 -- raw_jsonl uses MySQL's COMPRESS() format (memdb's compress()/uncompress()), so
 -- archives move between the two engines byte for byte.
 -- ---------------------------------------------------------------------------
@@ -221,19 +228,25 @@ CREATE TABLE IF NOT EXISTS transcripts (
   kind                TEXT    NOT NULL DEFAULT 'main' COLLATE NOCASE CHECK (kind IN ('main','subagent')),
   parent_session_uuid TEXT    COLLATE NOCASE,                                -- subagents: the parent session
   source_path         TEXT    NOT NULL COLLATE NOCASE UNIQUE,                -- original on-disk path of the .jsonl
-  raw_jsonl           BLOB    NOT NULL,                                      -- verbatim bytes; compress() when is_compressed = 1
-  is_compressed       INTEGER NOT NULL DEFAULT 1,
-  content_sha256      TEXT    NOT NULL COLLATE NOCASE,                       -- of the uncompressed bytes
-  byte_size           INTEGER NOT NULL,                                      -- uncompressed size
+  content_sha256      TEXT    NOT NULL COLLATE NOCASE,                       -- of the stored (uncompressed) bytes
+  byte_size           INTEGER NOT NULL,                                      -- stored (uncompressed) size
   line_count          INTEGER NOT NULL,
   message_count       INTEGER NOT NULL,                                      -- indexed user/assistant messages
   first_message_at    TEXT,
   last_message_at     TEXT,
   captured_at         TEXT    NOT NULL DEFAULT (now()),
-  updated_at          TEXT    NOT NULL DEFAULT (now())
+  updated_at          TEXT    NOT NULL DEFAULT (now()),
+  source_size         INTEGER NOT NULL DEFAULT 0,                            -- size of the .jsonl when archived: the sweep's skip key
+  trim_version       INTEGER NOT NULL DEFAULT 0                             -- TranscriptTrim rules applied; 0 = stored verbatim
 );
 CREATE INDEX IF NOT EXISTS ix_transcript_session_uuid ON transcripts (session_uuid);
 CREATE INDEX IF NOT EXISTS ix_transcript_sha          ON transcripts (content_sha256);
+
+CREATE TABLE IF NOT EXISTS transcript_blobs (
+  transcript_id INTEGER PRIMARY KEY REFERENCES transcripts (id) ON DELETE CASCADE,
+  is_compressed INTEGER NOT NULL DEFAULT 1,
+  raw_jsonl     BLOB    NOT NULL                    -- the stored bytes; compress() when is_compressed = 1
+);
 
 CREATE TABLE IF NOT EXISTS transcript_messages (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -242,7 +255,7 @@ CREATE TABLE IF NOT EXISTS transcript_messages (
   message_uuid  TEXT    NOT NULL COLLATE NOCASE,    -- stable per-message anchor (the back-pointer target)
   parent_uuid   TEXT    COLLATE NOCASE,
   role          TEXT    COLLATE NOCASE,             -- user, assistant
-  byte_offset   INTEGER NOT NULL,                   -- offset of this line in the UNCOMPRESSED raw_jsonl
+  byte_offset   INTEGER NOT NULL,                   -- offset of this line in the UNCOMPRESSED transcript_blobs.raw_jsonl
   byte_length   INTEGER NOT NULL,
   line_number   INTEGER NOT NULL,
   ts            TEXT,                               -- UTC
@@ -465,7 +478,8 @@ WHEN NEW.updated_at IS OLD.updated_at AND (
   OR NEW.session_uuid IS NOT OLD.session_uuid COLLATE BINARY OR NEW.kind IS NOT OLD.kind COLLATE BINARY
   OR NEW.parent_session_uuid IS NOT OLD.parent_session_uuid COLLATE BINARY
   OR NEW.source_path IS NOT OLD.source_path COLLATE BINARY OR NEW.content_sha256 IS NOT OLD.content_sha256 COLLATE BINARY
-  OR NEW.is_compressed IS NOT OLD.is_compressed OR NEW.byte_size IS NOT OLD.byte_size
+  OR NEW.byte_size IS NOT OLD.byte_size OR NEW.source_size IS NOT OLD.source_size
+  OR NEW.trim_version IS NOT OLD.trim_version
   OR NEW.line_count IS NOT OLD.line_count OR NEW.message_count IS NOT OLD.message_count
   OR NEW.first_message_at IS NOT OLD.first_message_at OR NEW.last_message_at IS NOT OLD.last_message_at)
 BEGIN UPDATE transcripts SET updated_at = now() WHERE id = NEW.id; END;

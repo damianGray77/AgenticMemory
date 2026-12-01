@@ -70,10 +70,10 @@ INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES
 
 -- ---------- index ----------
 
--- v_digest_sessions needs each session's newest main-transcript time. last_message_at
--- sits after raw_jsonl in the transcripts row, so reading it from the table walks the
--- overflow pages of every compressed transcript; from this index the per-session MAX
--- is read without touching the table.
+-- v_digest_sessions needs each session's newest main-transcript time; from this index the
+-- per-session MAX is read without touching the table. (It dates from when the compressed
+-- transcript sat in the transcripts row, where reading last_message_at walked every
+-- transcript's overflow pages; the bytes now live in transcript_blobs.)
 CREATE INDEX IF NOT EXISTS ix_transcript_digest ON transcripts (kind, session_uuid, last_message_at);
 
 -- ---------- views ----------

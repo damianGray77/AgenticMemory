@@ -345,6 +345,22 @@ if (-not $SkipDatabase) {
                 Write-Item 'added' "$($c.Table).$($c.Column)"
             }
         }
+        # Restructures a column cannot be added for (the database was backed up above).
+        foreach ($u in $manifest.Upgrades) {
+            $due = (Invoke-MemdbCapture -Memdb $memdb -Arguments @('--db', $DbPath, '-N', '-e', $u.When)).Trim()
+            if ($due -ne '0') {
+                $upgradeSql = Join-Path $tmp 'upgrade.sql'
+                Write-Utf8 $upgradeSql $u.Sql
+                Invoke-MemdbCapture -Memdb $memdb -Arguments @('--db', $DbPath, '-f', $upgradeSql) | Out-Null
+                Write-Item 'upgraded' $u.Name
+            }
+        }
+        $verbatim = (Invoke-MemdbCapture -Memdb $memdb -Arguments @('--db', $DbPath, '-N', '-e',
+            "SELECT count(*) FROM transcripts WHERE trim_version = 0;")).Trim()
+        if ($verbatim -ne '0') {
+            Write-Item 'note' ("$verbatim transcript(s) were archived before trimming; to trim them and return the space run: " +
+                "powershell -NoProfile -ExecutionPolicy Bypass -File `"$($map.CLAUDE_HOME_WIN)\archive_transcripts.ps1`" -Retrim")
+        }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }

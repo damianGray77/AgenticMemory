@@ -1,8 +1,8 @@
 # AgenticMemory
 
 Database-backed long-term memory for Claude Code, in one SQLite file. Every session boots from
-the database and writes back to it as it works; every raw transcript is archived losslessly and
-indexed for full-text search; and a scheduled consolidation pass distils session notes into
+the database and writes back to it as it works; every raw transcript is archived (verbatim apart
+from content that carries no information) and indexed for full-text search; and a scheduled consolidation pass distils session notes into
 memories, checks each memory against the conversation it came from, works out the current
 guidance ("behaviours"), and keeps a per-project digest of recent work that each new session
 opens with.
@@ -19,8 +19,9 @@ few rows of configuration (see [What's in the database](#whats-in-the-database))
 
 ```
  Claude Code session
- ├─ SessionStart ─► archive_transcripts.ps1   sweep ~/.claude/projects/**/*.jsonl into `transcripts`
- │                                            (verbatim, compressed) + `transcript_messages` (FTS5)
+ ├─ SessionStart ─► archive_transcripts.ps1   sweep ~/.claude/projects/**/*.jsonl into `transcripts` +
+ │                                            `transcript_blobs` (trimmed, compressed) +
+ │                                            `transcript_messages` (FTS5)
  ├─ SessionStart ─► session_boot.sh           match the project (SVN UUID or path), open a `sessions`
  │  (startup)                                 row, run the daily mechanical tier, print recent work,
  │                                            behaviours, status and the rules
@@ -75,7 +76,8 @@ compatibility helpers (`LEFT`, `LOCATE`, `DATE_FORMAT`, `TIMESTAMPDIFF`, `REGEXP
 | `home/CLAUDE.md` | `~/.claude/CLAUDE.md` | The global rules (Rules 1-11) |
 | `home/session_boot.sh` | `~/.claude/` | SessionStart boot |
 | `home/session_close.sh` | `~/.claude/` | SessionEnd close of this session's row (opt-in) |
-| `home/archive_transcripts.ps1` | `~/.claude/` | Lossless transcript archive + message index |
+| `home/archive_transcripts.ps1` | `~/.claude/` | Transcript archive + message index; `-Retrim` trims older archives |
+| `home/transcript_trim.cs` | `~/.claude/` | What the archive trims (content that carries no information), compiled by the script |
 | `home/claude_scanner.sh`, `scanner_awk.sh` | `~/.claude/` | Code index scanner (C#, PHP, JS/TS, Python, C++) |
 | `home/claude_memory_schema.sql` | `~/.claude/` | Tables, full-text indexes, triggers |
 | `home/consolidator/*.sql` | `~/.claude/consolidator/` | Views for each consolidation stage, and the design notes for each |

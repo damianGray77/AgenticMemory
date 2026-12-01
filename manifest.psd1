@@ -12,6 +12,7 @@
         'session_boot.sh'
         'session_close.sh'
         'archive_transcripts.ps1'
+        'transcript_trim.cs'
         'claude_scanner.sh'
         'scanner_awk.sh'
         'consolidator\tier1_mechanical.sql'
@@ -137,6 +138,43 @@
     AddedColumns = @(
         @{ Table = 'voice_clips'; Column = 'claude_quiet_s'; Definition = 'REAL' }
         @{ Table = 'voice_clips'; Column = 'claude_echo';    Definition = 'INTEGER NOT NULL DEFAULT 0 CHECK (claude_echo IN (0,1))' }
+        @{ Table = 'transcripts'; Column = 'source_size';    Definition = 'INTEGER NOT NULL DEFAULT 0' }
+        @{ Table = 'transcripts'; Column = 'trim_version';  Definition = 'INTEGER NOT NULL DEFAULT 0' }
+    )
+
+    # Restructures an existing database needs that adding a column cannot do. install.ps1 runs each one's Sql, after
+    # AddedColumns, on a database where When returns a non-zero count; every Sql leaves When at zero, so a re-install
+    # skips it. The schema file already has the result, for a new database.
+    Upgrades = @(
+        @{
+            Name = 'transcripts.raw_jsonl -> transcript_blobs'
+            When = "SELECT count(*) FROM pragma_table_info('transcripts') WHERE name = 'raw_jsonl';"
+            # The touch trigger goes first: it names is_compressed, which blocks DROP COLUMN, and it would
+            # stamp updated_at on every row when source_size is filled in. Until the move, the stored bytes
+            # are the file's own, so source_size = byte_size. archive_transcripts.ps1 -Retrim then trims them.
+            Sql = @'
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS trg_transcripts_touch;
+INSERT INTO transcript_blobs (transcript_id, is_compressed, raw_jsonl)
+  SELECT id, is_compressed, raw_jsonl FROM transcripts WHERE true
+  ON CONFLICT (transcript_id) DO NOTHING;
+UPDATE transcripts SET source_size = byte_size WHERE source_size = 0;
+ALTER TABLE transcripts DROP COLUMN raw_jsonl;
+ALTER TABLE transcripts DROP COLUMN is_compressed;
+CREATE TRIGGER trg_transcripts_touch AFTER UPDATE ON transcripts
+WHEN NEW.updated_at IS OLD.updated_at AND (
+     NEW.project_id IS NOT OLD.project_id OR NEW.session_id IS NOT OLD.session_id
+  OR NEW.session_uuid IS NOT OLD.session_uuid COLLATE BINARY OR NEW.kind IS NOT OLD.kind COLLATE BINARY
+  OR NEW.parent_session_uuid IS NOT OLD.parent_session_uuid COLLATE BINARY
+  OR NEW.source_path IS NOT OLD.source_path COLLATE BINARY OR NEW.content_sha256 IS NOT OLD.content_sha256 COLLATE BINARY
+  OR NEW.byte_size IS NOT OLD.byte_size OR NEW.source_size IS NOT OLD.source_size
+  OR NEW.trim_version IS NOT OLD.trim_version
+  OR NEW.line_count IS NOT OLD.line_count OR NEW.message_count IS NOT OLD.message_count
+  OR NEW.first_message_at IS NOT OLD.first_message_at OR NEW.last_message_at IS NOT OLD.last_message_at)
+BEGIN UPDATE transcripts SET updated_at = now() WHERE id = NEW.id; END;
+COMMIT;
+'@
+        }
     )
 
     # Seed tables exported from a live database by tools\export-from-live.ps1 into db\seed.sql.
@@ -148,5 +186,5 @@
     )
 
     # What a complete install contains, checked at the end of install.ps1.
-    Expect = @{ Tables = 39; FtsIndexes = 9; Views = 14; Procedures = 21 }
+    Expect = @{ Tables = 40; FtsIndexes = 9; Views = 14; Procedures = 21 }
 }
