@@ -595,11 +595,13 @@ void Misfire(string reason)
 }
 
 // The speech gate (SpeechGateEnabled), asked by the transcriber before the speech model reads a clip the VAD let
-// through. Never during a conversation: a one-word reply the gate misjudged would go unanswered, and there is little
-// noise to save then. Unsure (no gate trained yet, a clip too short to print): transcribed, as before the gate.
+// through. During a conversation too: in the window after Claude speaks (a reply, a session report's question) a breath
+// or a stray "okay" would otherwise be taken as {{USER_NAME}}'s answer and typed into a session. A short reply the gate
+// misjudges goes unanswered, but is kept for labelling, and its label teaches the gate short replies. Unsure (no gate
+// trained yet, a clip too short to print): transcribed, as before the gate.
 bool NotSpeech(float[] speech)
 {
-    if (clipStore == null || responder?.Engaged == true) return false;
+    if (clipStore == null) return false;
     return clipStore.Gate(speech, config.SpeechGateBar) is { Skip: true };
 }
 

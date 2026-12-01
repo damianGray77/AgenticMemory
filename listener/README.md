@@ -128,8 +128,10 @@ downloaded models (step 2) are always manual.
   so labelling it corrects the gate and any words in it can be put right. On
   those labels (trained on the earlier 60%, tested on the later 40%), 0.90 turned away 76% of the
   noise and 1.8% of the speech (7 of 385 clips, none addressed to Claude); 0.95 turned away 62% and
-  0.8%. The gate never acts during a conversation, or before it has been trained (it needs the
-  home-built describer). With it on, a lower `VadThreshold` (0.35 on that machine) hears quieter,
+  0.8%. The gate acts during a conversation too, so a breath or a stray "okay" after the listener
+  asks something (a session report's question) is not taken as the answer; a short reply it
+  misjudges goes unanswered, but is kept for labelling. It never acts before it has been trained
+  (it needs the home-built describer). With it on, a lower `VadThreshold` (0.35 on that machine) hears quieter,
   farther speech, and the gate turns away the extra noise that lets in. The sound tagger hears
   the whole room either way.
 - Clips that are not speech are heard as sounds. A clip the gate turns away, one the home-trained
