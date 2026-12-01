@@ -4,9 +4,9 @@ An always-on ambient voice daemon for the claude_memory system: it transcribes t
 utterance with the speaker's voice, writes percepts into the memory database, answers when addressed
 ("Claude, ..."), notices salient moments with a small background brain, and directs your Claude
 Code sessions by voice through the Claude desktop app: it starts new ones, talks to the ones you
-have, answers their questions as you, and settles their permission prompts when you say "approve"
-or "deny" (see Driving the Claude desktop app below). Each speech clip is kept as a WAV for
-labelling (see Voice identification below); the database holds text and voiceprints.
+have, answers their questions as you, and tells you when one waits on a permission, which you
+answer on the screen (see Driving the Claude desktop app below). Each speech clip is kept as a
+WAV for labelling (see Voice identification below); the database holds text and voiceprints.
 
 `src\` here is a **template**, like everything else in this repo: `{{USER_NAME}}` /
 `{{USER_NAME_LOWER}}` and the path tokens are filled on install. `install.ps1` renders the source
@@ -240,10 +240,9 @@ what it finished, or what it needs from you. When it needs an answer, you can gi
     off the screen while the listener reads it out, and it goes ahead of any other report. The
     listener must start saying it within 20 s, or the app shows it as usual. That also happens when
     you are in a conversation with the listener or Do Not Disturb is on.
-  - **Permission prompts** (Notification) are announced with what the session wants to do. For a
-    session in the desktop app, the report ends "Approve or deny?" and you can answer aloud; see
-    Driving the Claude desktop app below for the rules. A terminal session's prompt is answered on
-    the screen.
+  - **Permission prompts** (Notification) are announced with what the session wants to do, and
+    that it waits for you on the screen. Nothing said aloud answers one: you answer it in the app
+    or the terminal.
 - **How it is said.** A small narrator brain (`SessionNarratorModel`, haiku) turns the session's
   last message into at most three short sentences and names the session by its folder. It waits for
   a quiet moment: 10 s with no speech, the listener not talking and not in a conversation, and Do
@@ -489,10 +488,10 @@ Build: `describer\build.ps1 -OutDir <dir>` (MSVC, plus nvcc for the graphics car
 ## Driving the Claude desktop app
 
 The listener directs your Claude Code sessions through the Claude desktop app's own window, with
-Windows UI Automation (`DesktopDriver.cs`). Hooks cannot do this: Claude Code ignores a hook's
-approval while a session is in auto mode, and a message handed back through a hook arrives as an
-automated event, not as your turn. What the listener types arrives as your own message, a session
-it starts is started as if you pressed New, and a permission is settled with the card's own button.
+Windows UI Automation (`DesktopDriver.cs`). Hooks cannot do this: a message handed back through a
+hook arrives as an automated event, not as your turn. What the listener types arrives as your own
+message, and a session it starts is started as if you pressed New. It never presses a permission
+card: those are announced, and you answer them on the screen.
 
 - **Starting a session.** Ask for real work ("Claude, start a session in AgenticMemory to fix the
   hotkey"). The voice brain answers with a `[NEW] <folder> | <first message>` line; the listener
@@ -505,31 +504,14 @@ it starts is started as if you pressed New, and a permission is settled with the
   <message>`, typed into that session and sent. The voice brain is told your recent sessions by
   title and the folders you work in, again only when the list changes. Nothing is typed over a
   draft in the session's box, or into a session waiting on a permission.
-- **Approving or denying.** When a session in the app waits on a permission, the report ends
-  "Approve or deny?". The listener settles it, never the voice brain, only when all of these hold:
-  - it is your voice, named by the trained candidate's own call at `ApprovalVoiceBar` (0.85):
-    not carried over from the last speaker, not leaned towards, not Claude's own voice or just
-    after it spoke;
-  - it is a command, not a sentence: at most eight words, starting with approve, allow, deny or
-    reject, with no negation or condition ("I'll approve it later", "don't allow that" are not
-    answers);
-  - it names the session, by its title, folder or what it waits to do ("approve the WebShop one").
-    A bare "approve" never approves; the listener asks which. A bare "deny" settles the one prompt
-    waiting, if it was put to you in the last `ApprovalBareSeconds` (180 s);
-  - the card is still showing (a prompt answered on the screen is gone).
-  Approve presses the card's **Allow once**, and nothing else: "Always allow" would switch the
-  session to Accept edits. Deny presses **Deny**, which ends the session's turn. The listener says
-  "Allowed." or "Denied.", or why it didn't. A prompt can be answered by voice for
-  `ApprovalWindowMinutes` (30) after it was reported.
 - **The window.** There is one app window, so each action brings the session it acts on to the
   front. Every press is made by the control's exact role and name, after checking that the page is
   still the right session (or the New page).
 - **Trying it by hand.** `Listener.exe desktop sessions | card <session> | send <session> <text> |
-  new <folder> <text> | deny <session>` does what the daemon does by voice. `<session>` is the app's
-  id (`local_...`) or a Claude Code session id. There is no `approve`: Allow once is pressed only
-  for your voice, or by your hand.
+  new <folder> <text>` does what the daemon does by voice. `<session>` is the app's id
+  (`local_...`) or a Claude Code session id. `card` only reads what a waiting permission asks.
 - **Off.** `"DesktopControlEnabled": false` turns it all off: spoken work requests are declined,
-  permission prompts are announced as waiting on the screen, and answers go back through the hook.
+  and answers go back through the hook.
 
 ### Tools only your machine has
 

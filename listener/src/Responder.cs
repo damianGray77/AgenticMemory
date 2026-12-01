@@ -140,9 +140,8 @@ public sealed partial class Responder : IDisposable
         "Never do that work yourself and never claim it is done: the line hands it over. The marker line must be your FIRST " +
         "line (never at the end); anything on the lines AFTER it is spoken aloud as your acknowledgment, in a few words " +
         "(\"Starting that in AgenticMemory.\"). If you can't tell which folder or session he means, ask him instead of " +
-        "guessing. Permission prompts are not yours to settle: he answers them by saying \"approve\" or \"deny\" with " +
-        "the session's name (\"approve the WebShop one\") and the listener presses the button itself. Never pass an approval " +
-        "on with [TELL].\n\n" +
+        "guessing. Permission prompts are not yours to settle, and they can't be answered by voice: he answers them on the " +
+        "screen. Never pass an approval on with [TELL].\n\n" +
         "Reply with just: ready";
 
     public Responder(string claudePath, string model, string settingsPath, string kokoroDir, int kokoroVoice, float kokoroSpeed,

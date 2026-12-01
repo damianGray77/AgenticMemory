@@ -6,16 +6,14 @@ namespace Listener;
 
 /// <summary>
 /// The listener's hands on {{USER_NAME}}'s Claude Code sessions: the Claude desktop app's own window, driven through Windows
-/// UI Automation. Hooks cannot do this job: the CLI ignores a hook's approval while auto mode is on, and a message handed
-/// back through a hook's wake reaches the session as an automated event, not as his turn. What is typed here reaches the
-/// session as his own message, a new session starts as if he pressed New, and a permission is settled with the card's own
-/// buttons.
+/// UI Automation. Hooks cannot do this job: a message handed back through a hook's wake reaches the session as an automated
+/// event, not as his turn. What is typed here reaches the session as his own message, and a new session starts as if he
+/// pressed New.
 /// The rules, all enforced here:
 /// - A control is found by its exact role and accessible name (the app's element ids change on every render), and the
 ///   page is checked again right before every press: the session's title in the window's document name, or the New page.
 /// - One action at a time: there is one window.
-/// - An approval presses "Allow once" and nothing else. "Always allow" switches the session to Accept edits and "Allow
-///   and switch to Auto" changes its mode; neither is ever pressed.
+/// - A permission card is never pressed: {{USER_NAME}} answers it on the screen. It is only read (<see cref="Card"/>).
 /// - A new session starts only when the New page shows "Permissions: Auto". The listener never changes a permission
 ///   mode: a folder the app would start in another mode is left for {{USER_NAME}} to set.
 /// - A link to a folder is never opened (the app answers one with "Trust this workspace?"), and that dialog, should it
@@ -111,7 +109,7 @@ public sealed class DesktopDriver
         var w = Open(s, out var why);
         if (w == null) return new(false, why!);
         if (Card(w) is { } card)
-            return new(false, $"{s.Spoken} is waiting on a permission ({What(card)}), so I didn't type into it. Say approve or deny.");
+            return new(false, $"{s.Spoken} is waiting on a permission ({What(card)}), so I didn't type into it. It's on your screen.");
         var box = WaitFor(() => Named(w, ControlType.Edit, "Prompt"), 5);
         if (box == null) return new(false, $"I couldn't find the message box in {s.Spoken}.");
         if (!Type(box, text, out why)) return new(false, why!.Replace("{0}", s.Spoken));
@@ -208,67 +206,6 @@ public sealed class DesktopDriver
         if (w == null) return new(false, why!);
         var card = WaitFor(() => Card(w), 3);
         return card == null ? new(false, $"{s.Spoken} has no permission request showing.") : new(true, What(card), s.Id);
-    });
-
-    /// <summary>Allow the call a session's permission card asks about, this once: the card's "Allow once", and nothing else.</summary>
-    public Outcome Approve(AppSession s) => Act(() =>
-    {
-        var w = Open(s, out var why);
-        if (w == null) return new(false, why!);
-        var card = WaitFor(() => Card(w), 3);
-        if (card == null) return new(false, $"{s.Spoken} has no permission request showing any more.");
-        var what = What(card);
-        // On some cards "Allow once" is a button of its own; on the others it is the first item behind "More allow options".
-        var once = Named(w, ControlType.Button, "Allow once");
-        AutomationElement? more = null;
-        if (once == null)
-        {
-            more = Named(w, ControlType.Button, "More allow options");
-            if (more == null)
-            {
-                _log?.Invoke($"Desktop: card \"{what}\" in \"{s.Title}\" has no Allow once; buttons: {ButtonNames(w)}");
-                return new(false, $"I couldn't find Allow once on {s.Spoken}'s request, so it's still on your screen.");
-            }
-            Expand(more);
-            once = WaitFor(() => Named(w, ControlType.MenuItem, "Allow once"), 3);
-            if (once == null)
-            {
-                _log?.Invoke($"Desktop: no Allow once under More allow options in \"{s.Title}\"; items: " +
-                             string.Join(" | ", OfType(w, ControlType.MenuItem).Select(m => m.Name)));
-                Collapse(more);
-                return new(false, $"I couldn't find Allow once on {s.Spoken}'s request, so it's still on your screen.");
-            }
-        }
-        if (PageTitle(w) != s.Title || Card(w) is not { } still || What(still) != what)
-        {
-            if (more != null) Collapse(more);
-            return new(false, $"{s.Spoken}'s request changed before I could allow it, so I left it.");
-        }
-        Press(once);
-        if (!Until(() => Card(w) is not { } c || What(c) != what, 5))
-            return new(false, $"I pressed Allow once on {s.Spoken}, but the request is still showing.");
-        _log?.Invoke($"Desktop: allowed once in \"{s.Title}\" ({s.Id}): {what}");
-        var next = Card(w) is { } another ? $" It has another request: {What(another)}." : "";
-        return new(true, $"Allowed.{next}", s.Id);
-    });
-
-    /// <summary>Deny the call a session's permission card asks about (the card's "Deny"; the session's turn stops there).</summary>
-    public Outcome Deny(AppSession s) => Act(() =>
-    {
-        var w = Open(s, out var why);
-        if (w == null) return new(false, why!);
-        var card = WaitFor(() => Card(w), 3);
-        if (card == null) return new(false, $"{s.Spoken} has no permission request showing any more.");
-        var what = What(card);
-        var deny = Named(w, ControlType.Button, "Deny");
-        if (deny == null) return new(false, $"I couldn't find Deny on {s.Spoken}'s request, so it's still on your screen.");
-        if (PageTitle(w) != s.Title || Card(w) is not { } still || What(still) != what)
-            return new(false, $"{s.Spoken}'s request changed before I could deny it, so I left it.");
-        Press(deny);
-        if (!Until(() => Card(w) is not { } c || What(c) != what, 5))
-            return new(false, $"I pressed Deny on {s.Spoken}, but the request is still showing.");
-        _log?.Invoke($"Desktop: denied in \"{s.Title}\" ({s.Id}): {what}");
-        return new(true, "Denied.", s.Id);
     });
 
     Outcome Act(Func<Outcome> action)
