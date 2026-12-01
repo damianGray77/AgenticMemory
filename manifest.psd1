@@ -52,6 +52,9 @@
     # builds the listener (-SkipListener to leave it out); the downloaded models stay manual.
     Listener = @(
         'voice-settings.json'
+        # The live view of what the listener hears (M mutes, D is do not disturb). install.ps1 also makes its
+        # "Claude Listener Watch" shortcuts, in the Start menu and on the desktop.
+        'watch-percepts.ps1'
         'src\Listener.csproj'
         'src\nuget.config'
         'src\Addressee.cs'
