@@ -40,7 +40,9 @@ public sealed partial class Responder : IDisposable
     readonly Action<bool> _speaking;
     readonly Action? _exchanged;                   // tells the addressee detector an exchange happened
     readonly Action<string>? _misfire;             // negative feedback: "not_for_me" self-judgment
-    readonly Action<string>? _queueTask;           // [TASK] hand-off: insert into voice_tasks
+    readonly Action<SessionCommand>? _command;     // [NEW] / [TELL]: work handed to the desktop app (DesktopDriver)
+    readonly Func<string>? _sessions;              // the app's sessions and folders, as the brain is told them
+    string? _sessionsSent;                         // the list the brain was last told (sent again only when it changes)
     readonly Action<string>? _log;
     readonly SemaphoreSlim _oneAtATime = new(1, 1);
     DateTime _lastAsked = DateTime.MinValue;       // ambient context goes along only when stale
@@ -127,18 +129,26 @@ public sealed partial class Responder : IDisposable
         "AND it clearly was not addressed to you (overheard conversation, muttering at the screen, media). " +
         "Nothing else. NEVER use it for an unmarked message: those carried your wake word, so they are for " +
         "you even when they talk ABOUT you or your plumbing -- answer them.\n" +
-        "[TASK] <one-line restatement of the request> -- when {{USER_NAME}} asks for real WORK: changing code or " +
-        "files, commits, running or scheduling jobs, tickets, emails, anything beyond conversation and quick " +
-        "lookups. Do not attempt the work; that line hands it to a background worker session that starts on " +
-        "it immediately, speaks its result here when done, and appears in {{USER_NAME}}'s Claude desktop app. The " +
-        "marker and restatement must be your FIRST line (never at the end); anything you put on the lines " +
-        "AFTER it is spoken aloud to {{USER_NAME}} as your acknowledgment.\n\n" +
+        "[NEW] <folder> | <first message> -- when {{USER_NAME}} wants real WORK started (changing code or files, commits, " +
+        "running or scheduling jobs, tickets, emails, anything beyond conversation and quick lookups) and names no existing " +
+        "session for it. It starts a new Claude Code session in his desktop app, in that folder, with that first message, " +
+        "just as if he had typed it there. <folder> is a folder's name from the list you are given, or a full path he says; " +
+        "<first message> is his request restated clearly and completely, in one paragraph, as he would type it.\n" +
+        "[TELL] <session> | <message> -- when he speaks to one of his existing sessions (\"tell the WebShop session to run " +
+        "the tests\", \"ask the EmailTodo one what's left\"). <session> is its title as listed; <message> is what he wants it " +
+        "told, in his words, cleaned of speech-to-text slips.\n" +
+        "Never do that work yourself and never claim it is done: the line hands it over. The marker line must be your FIRST " +
+        "line (never at the end); anything on the lines AFTER it is spoken aloud as your acknowledgment, in a few words " +
+        "(\"Starting that in AgenticMemory.\"). If you can't tell which folder or session he means, ask him instead of " +
+        "guessing. Permission prompts are not yours to settle: he answers them by saying \"approve\" or \"deny\" with " +
+        "the session's name (\"approve the WebShop one\") and the listener presses the button itself. Never pass an approval " +
+        "on with [TELL].\n\n" +
         "Reply with just: ready";
 
     public Responder(string claudePath, string model, string settingsPath, string kokoroDir, int kokoroVoice, float kokoroSpeed,
         double awaitSeconds, double conversationSeconds, string localTools,
-        Func<string> context, Action<bool> speaking, Action? exchanged, Action<string>? misfire, Action<string>? queueTask, Action<string>? log,
-        XttsVoice? xtts = null)
+        Func<string> context, Action<bool> speaking, Action? exchanged, Action<string>? misfire, Action<SessionCommand>? command,
+        Func<string>? sessions, Action<string>? log, XttsVoice? xtts = null)
     {
         _xtts = xtts;
         var instructions = Instructions.Replace(LocalToolsMarker,
@@ -150,7 +160,8 @@ public sealed partial class Responder : IDisposable
         _speaking = speaking;
         _exchanged = exchanged;
         _misfire = misfire;
-        _queueTask = queueTask;
+        _command = command;
+        _sessions = sessions;
         _log = log;
         _ = _brain.WarmUpAsync();   // first question shouldn't pay the spawn cost
         _kokoroVoice = kokoroVoice;
@@ -314,10 +325,11 @@ public sealed partial class Responder : IDisposable
             (asked is { Relayed: true }
                 ? $"(Just before this you read {{USER_NAME}} a question from one of his Claude Code sessions: \"{asked.Question}\" " +
                   "-- this is probably his answer. It goes to that session word for word, and the session acts on it: do not " +
-                  "act on it yourself (no [TASK]), just acknowledge it in a few words.)\n"
+                  "act on it yourself (no [NEW] or [TELL]), just acknowledge it in a few words.)\n"
                 : asked != null ? $"(Just before this you asked {{USER_NAME}} aloud: \"{asked.Question}\" -- this is " +
                                   "probably the answer. Take it as one and acknowledge it in a sentence.)\n" : "") +
             (stale || selfJudge ? "Recent room context (rough transcription):\n" + _context() + "\n\n" : "") +
+            SessionsUpdate(stale) +
             $"{{USER_NAME}} said: \"{query}\"";
 
         var clock = Stopwatch.StartNew();
@@ -355,19 +367,20 @@ public sealed partial class Responder : IDisposable
                 return;
             }
         }
-        if (stream.TaskLine is { Length: > 0 } request)
+        if (stream.Command is { } command)
         {
-            // An answer that went to a session is that session's to act on: a worker doing the same would do it twice.
+            // An answer that went to a session is that session's to act on: handing it on again would do it twice.
             if (took && asked!.Relayed)
             {
-                _log?.Invoke($"Not queued, the answer went to its session: {request}");
-                Answered(stream.TaskTail is { Length: > 0 } said ? said : "Okay, I've passed that on.");
+                _log?.Invoke($"Not handed on, the answer went to its session: [{command.Kind}] {command.Target} | {command.Text}");
+                Answered(stream.Tail is { Length: > 0 } said ? said : "Okay, I've passed that on.");
                 return;
             }
-            // Real work: hand it to the main working session instead of attempting it by voice.
-            _log?.Invoke($"Task queued for the main session ({clock.Elapsed.TotalSeconds:0.0}s): {request}");
-            _queueTask?.Invoke(request);
-            Answered(stream.TaskTail is { Length: > 0 } tail ? tail : "Got it. I've queued that for the main session.");
+            // Real work: handed to the desktop app (a new session, or one of his), not attempted by voice.
+            _log?.Invoke($"[{command.Kind}] {command.Target} | {command.Text} ({clock.Elapsed.TotalSeconds:0.0}s)");
+            _command?.Invoke(command);
+            Answered(stream.Tail is { Length: > 0 } tail ? tail
+                : command.Kind == "NEW" ? "Starting that now." : "Okay, I'll tell it.");
             return;
         }
         if (stream.SpokeAnything)
@@ -381,15 +394,64 @@ public sealed partial class Responder : IDisposable
         // Nothing streamed (no partial events, or an empty turn): fall back to the whole reply.
         if (string.IsNullOrEmpty(reply)) { Answered("Sorry, I couldn't come up with an answer."); return; }
         if (reply.StartsWith("[NOT_FOR_ME]", StringComparison.OrdinalIgnoreCase)) { _engagedUntil = DateTime.MinValue; if (selfJudge) _misfire?.Invoke("not_for_me"); return; }
-        if (reply.StartsWith("[TASK]", StringComparison.OrdinalIgnoreCase))
+        if (ParseCommand(reply) is { } late)
         {
-            var req = reply["[TASK]".Length..].Trim();
-            _queueTask?.Invoke(req.Split('\n')[0].Trim());
-            Answered("Got it. I've queued that for the main session.");
+            if (!(took && asked!.Relayed))
+            {
+                _log?.Invoke($"[{late.Command.Kind}] {late.Command.Target} | {late.Command.Text} ({clock.Elapsed.TotalSeconds:0.0}s)");
+                _command?.Invoke(late.Command);
+            }
+            Answered(late.Tail is { Length: > 0 } t ? t : "Okay.");
             return;
         }
         _log?.Invoke($"Reply in {clock.Elapsed.TotalSeconds:0.0}s: {reply}");
         Answered(reply);
+    }
+
+    /// <summary>Work handed to the desktop app by a control line: NEW starts a session (Target: a folder), TELL messages
+    /// one of {{USER_NAME}}'s sessions (Target: its title as he said it).</summary>
+    public sealed record SessionCommand(string Kind, string Target, string Text);
+
+    static readonly string[] CommandMarkers = ["[NEW]", "[TELL]"];
+
+    /// <summary>A reply that starts with [NEW] or [TELL]: its command (the first line, "target | text") and the lines after
+    /// it, spoken as the acknowledgment. Null for any other reply.</summary>
+    static (SessionCommand Command, string? Tail)? ParseCommand(string reply)
+    {
+        var s = reply.TrimStart();
+        var marker = CommandMarkers.FirstOrDefault(m => s.StartsWith(m, StringComparison.OrdinalIgnoreCase));
+        if (marker == null) return null;
+        var body = s[marker.Length..].Trim();
+        var lineEnd = body.IndexOf('\n');
+        var line = (lineEnd < 0 ? body : body[..lineEnd]).Trim();
+        var tail = lineEnd < 0 ? null : body[(lineEnd + 1)..].Trim();
+        var bar = line.IndexOf('|');
+        var command = new SessionCommand(marker.Trim('[', ']').ToUpperInvariant(),
+            bar < 0 ? "" : line[..bar].Trim().Trim('"', '\''), (bar < 0 ? line : line[(bar + 1)..]).Trim());
+        return (command, tail);
+    }
+
+    /// <summary>The app's sessions and folders for the brain's message: sent when the list changed since the brain last saw
+    /// it, after a quiet spell, or when the brain is about to start afresh (it forgets everything). Kept free of times so
+    /// it changes only when the sessions do.</summary>
+    string SessionsUpdate(bool stale)
+    {
+        string? list;
+        try { list = _sessions?.Invoke(); }
+        catch (Exception ex) { _log?.Invoke($"Listing the app's sessions failed: {ex.Message}"); return ""; }
+        if (string.IsNullOrEmpty(list) || (!stale && list == _sessionsSent && !_brain.WillRestart)) return "";
+        _sessionsSent = list;
+        return list + "\n\n";
+    }
+
+    /// <summary>Say one line aloud now: a short word on something {{USER_NAME}} just asked for ("Allowed."), so even mid-
+    /// conversation. False (not said) while an exchange is running or Do Not Disturb is on. It opens no conversation window.</summary>
+    public bool Say(string line)
+    {
+        if (_dnd || !_oneAtATime.Wait(0)) return false;
+        try { Speak(line); }
+        finally { _oneAtATime.Release(); }
+        return true;
     }
 
     /// <summary>Speak a reply and keep the conversation open: the engagement window rolls forward
@@ -566,10 +628,10 @@ public sealed partial class Responder : IDisposable
     // the echo window has closed.
     readonly Queue<(HashSet<string> Pairs, DateTime At)> _said = new();
 
-    static string[] Words(string text) =>
+    internal static string[] Words(string text) =>
         Regex.Matches(text.ToLowerInvariant(), "[a-z0-9']+").Select(m => m.Value).ToArray();
 
-    static IEnumerable<string> Pairs(string[] words) =>
+    internal static IEnumerable<string> Pairs(string[] words) =>
         Enumerable.Range(0, Math.Max(0, words.Length - 1)).Select(i => words[i] + " " + words[i + 1]);
 
     /// <summary>True when a transcribed utterance is mostly what Claude itself said aloud in the last
@@ -642,8 +704,8 @@ public sealed partial class Responder : IDisposable
         bool _decided, _silent;
 
         public bool NotForMe { get; private set; }
-        public string? TaskLine { get; private set; }    // the [TASK] restatement (first line)
-        public string? TaskTail { get; private set; }    // anything the brain said after it (spoken)
+        public SessionCommand? Command { get; private set; }   // a [NEW] / [TELL] line, kept whole and never spoken
+        public string? Tail { get; private set; }               // anything the brain said after it (spoken)
         public bool SpokeAnything { get; private set; }
 
         public void OnText(string delta)
@@ -656,7 +718,7 @@ public sealed partial class Responder : IDisposable
                     var s = _buf.ToString().TrimStart();
                     if (s.Length == 0) return;
                     if (s.StartsWith("[NOT_FOR_ME]", StringComparison.OrdinalIgnoreCase)) { NotForMe = true; _silent = true; _decided = true; return; }
-                    if (s.StartsWith("[TASK]", StringComparison.OrdinalIgnoreCase)) { _silent = true; _decided = true; return; }
+                    if (CommandMarkers.Any(m => s.StartsWith(m, StringComparison.OrdinalIgnoreCase))) { _silent = true; _decided = true; return; }
                     if (s[0] == '[' && s.Length < 13) return;   // could still become a marker; hold
                     _decided = true;
                 }
@@ -672,7 +734,7 @@ public sealed partial class Responder : IDisposable
             lock (_gate)
             {
                 if (_buf.Length == 0) return;
-                if (!_decided || _silent) { _buf.Append(' '); return; }   // a marker, or a [TASK] kept whole
+                if (!_decided || _silent) { _buf.Append(' '); return; }   // a marker, or a command kept whole
                 EmitSentences(final: true);
             }
         }
@@ -730,11 +792,7 @@ public sealed partial class Responder : IDisposable
             {
                 if (_silent && !NotForMe)
                 {
-                    var s = _buf.ToString().TrimStart();
-                    var body = s["[TASK]".Length..].Trim();
-                    var lineEnd = body.IndexOf('\n');
-                    TaskLine = (lineEnd < 0 ? body : body[..lineEnd]).Trim();
-                    TaskTail = lineEnd < 0 ? null : body[(lineEnd + 1)..].Trim();
+                    if (ParseCommand(_buf.ToString()) is { } parsed) (Command, Tail) = parsed;
                     _buf.Clear();
                 }
                 else if (!_silent) EmitSentences(final: true);

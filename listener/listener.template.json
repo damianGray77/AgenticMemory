@@ -31,6 +31,8 @@
   "SessionReportMinTurnSeconds": 60,
   "SessionReportStaleMinutes": 60,
   "DndHotkey": "Ctrl+Alt+Shift+D",
+  "DesktopAudioEnabled": true,
+  "DesktopEchoShare": 0.6,
   "TtsVoice": 9,
   "TtsEngine": "kokoro",
   "XttsVoice": "Maja Ruoho",
@@ -59,5 +61,8 @@
   "ClipCheckedAudioHours": 24,
   "ClipRetentionDays": 30,
   "ResponderTools": "",
-  "WorkerTools": ""
+  "DesktopControlEnabled": true,
+  "ApprovalVoiceBar": 0.85,
+  "ApprovalWindowMinutes": 30,
+  "ApprovalBareSeconds": 180
 }

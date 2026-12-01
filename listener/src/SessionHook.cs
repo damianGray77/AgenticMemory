@@ -14,8 +14,11 @@ namespace Listener;
 /// - choice (PreToolUse on AskUserQuestion, synchronous): an answer goes back as the tool's answers; with none, the
 ///   question shows in the app as usual. While it waits, the question is not on screen, so it waits only as long as
 ///   the daemon can ask it now.
-/// - permission (Notification permission_prompt): said aloud only. A voice is never an approval: speech-to-text and the
-///   voice naming are not sure enough to let a command run on them (a call or a video saying "yes" would do).
+/// - permission (Notification permission_prompt): reported only; nothing waits. A hook cannot approve while a session is in
+///   auto mode, so a spoken "approve" or "deny" is settled by the daemon with the card's own button in the desktop app
+///   (DesktopDriver, under the rules in VoiceApproval).
+/// A stop's answer for a session in the desktop app is typed in there by the daemon, as {{USER_NAME}}'s own turn; the hook
+/// sees the session move on and lets go. It hands an answer back itself only when typing it failed, or for a terminal.
 /// Only attended sessions (CLAUDE_CODE_SESSION_ATTENDED=1: the desktop app, an interactive terminal) wait for an
 /// answer. An unattended run (claude -p) cannot take one: it ends without reading a wake. It is reported only when it
 /// asks to be (CLAUDE_LISTENER_ANNOUNCE=1, as the todo hand-off does), so the listener's own sessions, the scheduled

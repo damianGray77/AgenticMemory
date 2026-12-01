@@ -52,12 +52,14 @@
     # builds the listener (-SkipListener to leave it out); the downloaded models stay manual.
     Listener = @(
         'voice-settings.json'
-        'worker-settings.json'
         'src\Listener.csproj'
         'src\nuget.config'
         'src\Addressee.cs'
         'src\Brain.cs'
+        'src\DesktopDriver.cs'
         'src\ClipStore.cs'
+        'src\DesktopAudio.cs'
+        'src\EchoBook.cs'
         'src\Embedder.cs'
         'src\Hotkey.cs'
         'src\Microphone.cs'
@@ -69,10 +71,10 @@
         'src\SessionHook.cs'
         'src\SoundTagger.cs'
         'src\Transcriber.cs'
+        'src\VoiceApproval.cs'
         'src\VoiceCheck.cs'
         'src\VoiceHead.cs'
         'src\WhoSpoke.cs'
-        'src\Worker.cs'
         'src\XttsTokenizer.cs'
         'src\XttsVoice.cs'
         # The XTTS-v2 voice's one-time model export (Python, run once with coqui-tts installed; the listener

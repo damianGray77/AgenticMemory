@@ -163,7 +163,7 @@ public sealed class Microphone : IDisposable
     const int DeviceInvalidated = unchecked((int)0x88890004);   // AUDCLNT_E_DEVICE_INVALIDATED
 
     [StructLayout(LayoutKind.Sequential, Pack = 2)]
-    struct WaveFormat
+    internal struct WaveFormat
     {
         public ushort FormatTag;
         public ushort Channels;
@@ -228,7 +228,7 @@ public sealed class Microphone : IDisposable
     }
 
     [ComImport, Guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IAudioClient
+    internal interface IAudioClient
     {
         void Initialize(int shareMode, uint streamFlags, long bufferDuration, long periodicity, ref WaveFormat format, IntPtr sessionGuid);
         uint GetBufferSize();
@@ -246,7 +246,7 @@ public sealed class Microphone : IDisposable
     }
 
     [ComImport, Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IAudioCaptureClient
+    internal interface IAudioCaptureClient
     {
         void GetBuffer(out IntPtr data, out uint frames, out uint flags, out ulong devicePosition, out ulong qpcPosition);
         void ReleaseBuffer(uint frames);

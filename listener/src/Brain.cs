@@ -43,6 +43,10 @@ public sealed class Brain : IDisposable
         _log = log;
     }
 
+    /// <summary>True when the next ask starts a fresh session (none running, or due to be recycled): it will know only its
+    /// standing instructions and that message.</summary>
+    public bool WillRestart => _proc is not { HasExited: false } || _turns >= RecycleTurns || DateTime.Now - _born >= RecycleAge;
+
     /// <summary>Spawn the session now (first reply is slow otherwise) -- safe to call again.</summary>
     public async Task WarmUpAsync()
     {

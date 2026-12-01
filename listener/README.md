@@ -2,8 +2,10 @@
 
 An always-on ambient voice daemon for the claude_memory system: it transcribes the room, tags each
 utterance with the speaker's voice, writes percepts into the memory database, answers when addressed
-("Claude, ..."), notices salient moments with a small background brain, and queues spoken work
-requests into `voice_tasks` for a main session to pick up. Each speech clip is kept as a WAV for
+("Claude, ..."), notices salient moments with a small background brain, and directs your Claude
+Code sessions by voice through the Claude desktop app: it starts new ones, talks to the ones you
+have, answers their questions as you, and settles their permission prompts when you say "approve"
+or "deny" (see Driving the Claude desktop app below). Each speech clip is kept as a WAV for
 labelling (see Voice identification below); the database holds text and voiceprints.
 
 `src\` here is a **template**, like everything else in this repo: `{{USER_NAME}}` /
@@ -82,10 +84,8 @@ downloaded models (step 2) are always manual.
    `schtasks /end /tn ClaudeListener` and then `taskkill /IM Listener.exe /T /F`. The `/end` alone
    only stops the `conhost` wrapper, and `Listener.exe` keeps running; `Stop-Process -Name Listener`
    stops it but leaves its `claude` children (the voice brain, the noticer) running, which `/T`
-   takes with it -- including a voice task the worker is running, cut off with no result on its
-   row. `install.ps1` waits for a running voice task first (up to `WorkerTimeoutMinutes` and a
-   minute more), then stops the listener this way, along with any launcher script in the listener
-   folder that would start it again. It restarts the listener after updating the database, because
+   takes with it. `install.ps1` stops the listener this way, along with any launcher script in the
+   listener folder that would start it again. It restarts the listener after updating the database, because
    the listener checks for its tables only when it starts.
 
 ## Settings worth knowing
@@ -161,6 +161,27 @@ downloaded models (step 2) are always manual.
   Add any app whose titles should stay off the log. On one machine it costs about 0.5% of one
   CPU core. `Listener.exe playing [seconds]` prints every app's meter and the name it would get,
   then each change for the seconds given, and writes nothing.
+- `DesktopAudio*`: what this machine plays, heard straight from it. A call's far end or a video
+  reached the listener only through the speakers, the room and the mic, where a laptop mic's echo
+  cancellation fades it out by design. On one machine, the far end of Teams calls lost a median
+  4.3 dB over a clip, and the listener's own voice lost 10.8 dB. A voice in the room lost
+  nothing. Now a second stream records it digitally with Windows' process loopback: every
+  program's sound except the listener's own, on whichever output it plays. With no process
+  loopback, the stream falls back to the default output as a whole, and drops audio while
+  Claude speaks.
+  - **Transcribing it.** The stream has its own transcriber and writes `speech` percepts with
+    `source` `desktop`. A voice the home-trained candidate knows is named (the far end of a call);
+    any other voice is `other`. It is never named as you or Claude, and never answered.
+  - **What is skipped.** A clip YAMNet does not hear as speech (music with words in it) is not kept,
+    since a `sight` percept already says what is playing.
+  - **Mic echo.** Keep the mic's own audio enhancements on: they take the machine's sound out of
+    what the mic hears. Whatever comes through anyway is dropped. A mic clip counts as the machine
+    when at least `DesktopEchoShare` (0.6) of its word pairs are what the machine said in the
+    last 30 s. While the machine plays, the mic waits up to 5 s for that text to come in.
+  - **Readers.** The voice brain and the noticer see these lines marked `(from the machine)`.
+  - **Mute.** `MUTE` silences this stream too.
+  - **Testing.** `Listener.exe desktop-test [seconds]` shows which loopback the stream got and the
+    level each second, and saves what it recorded as a WAV.
 - The self-hearing protections (it leaves the mic open while speaking, for barge-in) are not
   settings: while its TTS plays plus a 4 s echo tail (counted from when the speech was heard, not
   from when its transcription finished), anything scoring close to its own voiceprint is tagged
@@ -219,9 +240,10 @@ what it finished, or what it needs from you. When it needs an answer, you can gi
     off the screen while the listener reads it out, and it goes ahead of any other report. The
     listener must start saying it within 20 s, or the app shows it as usual. That also happens when
     you are in a conversation with the listener or Do Not Disturb is on.
-  - **Permission prompts** (Notification) are announced, never answered. A spoken "yes" is not
-    permission: speech-to-text and voice naming at the 0.70 bar are not a credential, and a call or a
-    video saying "yes" could approve a command. Answer those on the screen.
+  - **Permission prompts** (Notification) are announced with what the session wants to do. For a
+    session in the desktop app, the report ends "Approve or deny?" and you can answer aloud; see
+    Driving the Claude desktop app below for the rules. A terminal session's prompt is answered on
+    the screen.
 - **How it is said.** A small narrator brain (`SessionNarratorModel`, haiku) turns the session's
   last message into at most three short sentences and names the session by its folder. It waits for
   a quiet moment: 10 s with no speech, the listener not talking and not in a conversation, and Do
@@ -232,17 +254,19 @@ what it finished, or what it needs from you. When it needs an answer, you can gi
 - **Answering.** When a report ends in a question, your reply goes to the session word for word. The
   session is told it came through speech-to-text, so a word may be misheard. The window for a reply
   is the usual conversation window (`ConversationSeconds`) plus 90 s.
-  - For a Stop report, the waiting hook exits with code 2, which wakes the idle session with your
-    answer as its next message.
+  - For a Stop report from a session in the desktop app, your answer is typed into that session
+    and sent, as your own message (prefixed "(by voice)"). If typing fails, or the session is a
+    terminal one, the waiting hook exits with code 2 instead, which wakes the idle session with your
+    answer as a system reminder.
   - For a choice, your answer becomes the question's answer and the session carries on.
-  - The voice brain only acknowledges the answer. It does not act on it itself (no voice task), so
-    the work is not done twice.
+  - The voice brain only acknowledges the answer. It does not hand it on itself (no `[NEW]` or
+    `[TELL]`), so the work is not done twice.
   - If you type into the session before answering, the waiting report is withdrawn.
 - **Which sessions are reported.**
   - Only sessions you are attending: the desktop app and interactive terminals
     (`CLAUDE_CODE_SESSION_ATTENDED=1`).
-  - Unattended `claude -p` runs are silent: the voice brain, the noticer, the worker, consolidation
-    and reflection.
+  - Unattended `claude -p` runs are silent: the voice brain, the noticer, the narrator,
+    consolidation and reflection.
   - A `-p` run that should be reported sets `CLAUDE_LISTENER_ANNOUNCE=1`, as the EmailTodo hand-off
     does. Such a run is reported, but it cannot take an answer: `-p` ends without processing the
     wake.
@@ -342,8 +366,8 @@ Tools with the "Desktop development with C++" workload; install.ps1 runs it afte
 publish and warns (the listener still runs, but names no voices) when the tools are missing.
 
 `Listener.exe replay <wav> [...]` feeds recorded 16 kHz mono WAVs through the live path at real
-time. It writes real percepts and clips to the configured `Database`, and the responder, noticer
-and worker act on them as usual, so run it from a copy of the listener folder whose
+time. It writes real percepts and clips to the configured `Database`, and the responder and
+noticer act on them as usual (the responder may drive the desktop app), so run it from a copy of the listener folder whose
 `listener.json` points at a database copy with those switched off.
 
 ### Checking a change: voice-check
@@ -462,31 +486,59 @@ named far more of them.
 Build: `describer\build.ps1 -OutDir <dir>` (MSVC, plus nvcc for the graphics card backend unless
 `-NoCuda`). Collections, feature stores and models are large and stay outside the repo (on F:).
 
-## The task worker
+## Driving the Claude desktop app
 
-A spoken work request (the voice brain's `[TASK]` hand-off) is not just queued on `voice_tasks` --
-the daemon runs it, one at a time, in its own one-shot headless Claude session (`Worker.cs`):
-`claude -p` in **auto permission mode with prompts auto-denied**, so it can read files, query the
-memory database and run skills on its own, while anything that would need interactive approval is
-refused rather than hung (the prompt tells it to report what was denied). The result is spoken at
-the next quiet moment and saved on the row with the session id; `claude --desktop --resume
-<session id>` opens any run as a full session in the Claude desktop app. Tasks queued while the
-daemon was down are swept at startup (7-day cutoff). `WorkerEnabled` / `WorkerModel` /
-`WorkerTimeoutMinutes` in `listener.json`; the allow list lives in `worker-settings.json` (the
-voice brain's read-only one is `voice-settings.json`).
+The listener directs your Claude Code sessions through the Claude desktop app's own window, with
+Windows UI Automation (`DesktopDriver.cs`). Hooks cannot do this: Claude Code ignores a hook's
+approval while a session is in auto mode, and a message handed back through a hook arrives as an
+automated event, not as your turn. What the listener types arrives as your own message, a session
+it starts is started as if you pressed New, and a permission is settled with the card's own button.
+
+- **Starting a session.** Ask for real work ("Claude, start a session in AgenticMemory to fix the
+  hotkey"). The voice brain answers with a `[NEW] <folder> | <first message>` line; the listener
+  presses New, picks the folder in the app's folder search, and sends the message. The folder must
+  be among the app's recent folders. The session starts only if the New page shows
+  `Permissions: Auto`: the listener never changes a permission mode, so a folder the app remembers
+  in another mode is left for you to set. A "Trust this workspace?" dialog is cancelled, never
+  accepted. Folder links (`claude://code/new?folder=`) are not used, because they always raise it.
+- **Talking to a session.** "Tell the WebShop session to run the tests" becomes `[TELL] <title> |
+  <message>`, typed into that session and sent. The voice brain is told your recent sessions by
+  title and the folders you work in, again only when the list changes. Nothing is typed over a
+  draft in the session's box, or into a session waiting on a permission.
+- **Approving or denying.** When a session in the app waits on a permission, the report ends
+  "Approve or deny?". The listener settles it, never the voice brain, only when all of these hold:
+  - it is your voice, named by the trained candidate's own call at `ApprovalVoiceBar` (0.85):
+    not carried over from the last speaker, not leaned towards, not Claude's own voice or just
+    after it spoke;
+  - it is a command, not a sentence: at most eight words, starting with approve, allow, deny or
+    reject, with no negation or condition ("I'll approve it later", "don't allow that" are not
+    answers);
+  - it names the session, by its title, folder or what it waits to do ("approve the WebShop one").
+    A bare "approve" never approves; the listener asks which. A bare "deny" settles the one prompt
+    waiting, if it was put to you in the last `ApprovalBareSeconds` (180 s);
+  - the card is still showing (a prompt answered on the screen is gone).
+  Approve presses the card's **Allow once**, and nothing else: "Always allow" would switch the
+  session to Accept edits. Deny presses **Deny**, which ends the session's turn. The listener says
+  "Allowed." or "Denied.", or why it didn't. A prompt can be answered by voice for
+  `ApprovalWindowMinutes` (30) after it was reported.
+- **The window.** There is one app window, so each action brings the session it acts on to the
+  front. Every press is made by the control's exact role and name, after checking that the page is
+  still the right session (or the New page).
+- **Trying it by hand.** `Listener.exe desktop sessions | card <session> | send <session> <text> |
+  new <folder> <text> | deny <session>` does what the daemon does by voice. `<session>` is the app's
+  id (`local_...`) or a Claude Code session id. There is no `approve`: Allow once is pressed only
+  for your voice, or by your hand.
+- **Off.** `"DesktopControlEnabled": false` turns it all off: spoken work requests are declined,
+  permission prompts are announced as waiting on the screen, and answers go back through the hook.
 
 ### Tools only your machine has
 
 The source names only the tools every install has (the memory database and its skills). Anything
-else you want the voice brain or the worker to reach for -- a script over your own task list, a
+else you want the voice brain to reach for -- a script over your own task list, a
 skill for one of your apps -- goes in `listener.json`, so it never ships to anyone without it:
 
 - **`ResponderTools`** -- a paragraph added to the voice brain's instructions: what quick read-only
   lookup it can make and the exact command. For example: `For my task list (what's overdue, due
   today), run: python -I "C:\path\to\todo.py" list`.
-- **`WorkerTools`** -- a line added to each task worker's ground rules: which skills it may use
-  and when. For example: `/todo-handoff starts a session on a task from my list -- when I ask to
-  hand one off, run it rather than doing the work yourself.`
-
-Both are empty by default, and a change takes effect when the daemon restarts. Commands the voice
+It is empty by default, and a change takes effect when the daemon restarts. Commands the voice
 brain runs still need a matching allow rule in `voice-settings.json`.
