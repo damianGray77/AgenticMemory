@@ -300,6 +300,18 @@ switches it too, and it survives a restart. If another program already holds the
 the log says so. In that case, set another one in `DndHotkey`: Ctrl, Alt, Shift and Win plus any
 key name from .NET's `Keys` list, such as `"Ctrl+Alt+F12"`.
 
+## Watching it live
+
+`watch-percepts.ps1` in the listener folder is a console view of what the listener hears. install.ps1
+puts it there and makes a **Claude Listener Watch** shortcut in the Start menu and on the desktop.
+- **What it shows.** Each new percept as it lands: `HEARD` lines (speech, with whose voice) and
+  `SCENE` lines (sounds). Between them, in grey, are the listener's own log lines: voice scores,
+  gate and not-speech calls, top sounds, timings, session reports.
+- **Keys.** `M` toggles `MUTE`, `D` toggles `DND`, `Q` closes the view. The listener keeps running
+  either way.
+- **The log.** It is one file a month (`logs\listener_yyyyMM.log`). The view moves to the new month's
+  file when it appears, so it can stay open across the 1st.
+
 ## Voice identification: clips and the labelling window
 
 Stage 1 of teaching the listener whose voice is whose from your own corrections. Every speech percept's

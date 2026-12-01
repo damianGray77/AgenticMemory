@@ -197,6 +197,26 @@ function Set-InstalledFile([string] $Target, [string] $Text, [string] $Root) {
     return 'created'
 }
 
+# A Windows shortcut (.lnk) that runs a PowerShell script in its own window. Saved only when missing or pointing
+# elsewhere, so one already right keeps whatever was set on it by hand (window size, font). Returns what happened.
+function Set-Shortcut([string] $Path, [string] $Script, [string] $WorkDir, [string] $Description, [string] $Icon) {
+    $target = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = "-NoExit -ExecutionPolicy Bypass -File `"$Script`""
+    $existed = Test-Path -LiteralPath $Path
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Path)
+    if ($existed -and $link.TargetPath -eq $target -and $link.Arguments -eq $arguments -and $link.WorkingDirectory -eq $WorkDir) {
+        return 'unchanged'
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    $link.TargetPath = $target
+    $link.Arguments = $arguments
+    $link.WorkingDirectory = $WorkDir
+    $link.Description = $Description
+    $link.IconLocation = $Icon
+    $link.Save()
+    if ($existed) { 'updated' } else { 'created' }
+}
+
 # CLAUDE.md may already hold someone's own instructions. Keep them: the rules go in a marked block
 # that a re-install replaces in place. A CLAUDE.md that IS the rules (an earlier install into an
 # empty folder) is simply replaced.
@@ -378,6 +398,13 @@ if (-not $SkipFiles -and -not $SkipListener) {
         Write-Item 'copied' 'models\describer.model'
     } elseif ((Get-FileHash -LiteralPath $desModel).Hash -ne (Get-FileHash -LiteralPath $repoModel).Hash) {
         Write-Item 'kept' 'models\describer.model (differs from the repo''s)'
+    }
+    # The live view (watch-percepts.ps1), opened from "Claude Listener Watch" in the Start menu and on the desktop.
+    $watch = Join-Path $ListenerRoot 'watch-percepts.ps1'
+    foreach ($place in @('Programs', 'Desktop')) {
+        $lnk = Join-Path ([Environment]::GetFolderPath($place)) 'Claude Listener Watch.lnk'
+        $state = Set-Shortcut $lnk $watch $ListenerRoot "Live view of Claude's ambient listener" "$env:SystemRoot\System32\SndVol.exe,0"
+        Write-Item $state "$lnk"
     }
 
     if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
