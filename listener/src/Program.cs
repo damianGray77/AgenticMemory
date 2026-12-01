@@ -546,6 +546,7 @@ Brain? narrator = null;                  // turns a session's last message into 
 DesktopDriver? claudeApp = null;           // the Claude desktop app's window, driven for {{USER_NAME}} (DesktopControlEnabled)
 var machineSaid = new EchoBook(30);      // what the machine said lately (desktop audio), to drop mic clips that repeat it
 var machineAudibleAt = DateTime.MinValue;   // when the machine last played anything above a whisper
+var ownAudibleAt = DateTime.MinValue;       // when the listener's own sound (Claude's voice) last did, heard straight from it
 Transcriber? machineEars = null;         // desktop audio's transcriber, once loaded: MachineEcho reads ahead of its write-ups
 var desktopHearing = false;              // desktop audio is recording now, Claude's own voice included
 
@@ -668,12 +669,21 @@ void NotSpeechHeard(string text, float[] speech, string? why, bool desktop)
     var said = text.Length > 60 ? text[..60] + "..." : text;
     Log(StreamLog(desktop, $"Not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s, {why}): heard as {sound}" +
         (said.Length > 0 ? $"; read as \"{said}\" for labelling." : ".")));
-    clipStore?.SaveNotSpeech(id, now, text, speech, ClaudeNow(text), desktop);
+    clipStore?.SaveNotSpeech(id, now, text, speech, ClaudeFor(desktop, text, speech.Length / (double)Transcriber.SampleRate), desktop);
 }
 
 // What the speaking-window rules need to know about Claude's own voice right now (WhoSpoke, and stored with the clip).
 ClipStore.ClaudeVoice ClaudeNow(string text) => new(
     Volatile.Read(ref speaking) ? 0 : lastSpokeAt == DateTime.MinValue ? null : (DateTime.Now - lastSpokeAt).TotalSeconds,
+    responder?.IsEcho(text) == true);
+
+// The same for a clip of either stream. The mic guesses Claude was speaking in it from when the TTS played (ClaudeNow:
+// 4 s plus the clip's length). Desktop audio knows: the listener's own sound is recorded apart, so Claude was speaking in
+// a desktop clip when that sound played during it -- the clip, then the stream's pause and flush, and a margin for its
+// decode, as MachineEcho reckons it. A short tail written up late ("which is harmless", 5.97 s after the voice stopped)
+// fell outside the mic's window and was named other.
+ClipStore.ClaudeVoice ClaudeFor(bool desktop, string text, double seconds) => !desktop ? ClaudeNow(text) : new(
+    (DateTime.Now - ownAudibleAt).TotalSeconds < seconds + config.PauseMilliseconds / 1000.0 + config.FlushSeconds + 2 ? 0d : null,
     responder?.IsEcho(text) == true);
 
 // Each clip with words in it, from either stream: the mic (the room) or desktop audio (what the machine played, heard
@@ -695,7 +705,7 @@ void Heard(string text, float[] speech, bool desktop)
     // desktop audio the mic's copy is the only record, and goes on to be named Claude (WhoSpoke's echo rule).
     if (!desktop && Volatile.Read(ref desktopHearing) && responder?.IsEcho(text) == true)
     {
-        Log($"Claude again, through the mic ({text.Length} chars): dropped.");
+        Log($"Claude again, through the mic ({text.Length} chars, by its words): dropped.");
         return;
     }
     // The machine's own sound coming back through the speakers and the room (a call's far end, a video): it is already
@@ -714,11 +724,19 @@ void Heard(string text, float[] speech, bool desktop)
     try { print = clipStore?.HomePrint(speech); }
     catch (Exception ex) { Log($"Home-built voiceprint failed: {ex.Message}"); }
     var heardFor = speech.Length / (double)Transcriber.SampleRate;
-    var claude = ClaudeNow(text);
+    var claude = ClaudeFor(desktop, text, heardFor);
     var who = (desktop ? machineWhoSpoke : whoSpoke).Decide(new WhoSpoke.Clip(print, clipStore?.NameTag(print), heardFor,
         DateTime.Now, claude.Quiet, claude.Echo, clipStore?.Naming == true, Machine: desktop));
     var speaker = who.Speaker;
     var score = who.Score;
+    // Claude's own voice through the mic, named by its voice or the speaking window where its words could not be matched
+    // (a badly misheard copy: "The adjanitis memory session festival bond"): desktop audio has the clean copy, so this one
+    // is dropped too. A clip named as a person (a barge-in) is kept.
+    if (!desktop && speaker == "claude" && Volatile.Read(ref desktopHearing))
+    {
+        Log($"Claude again, through the mic ({text.Length} chars, by its voice: claude {score:0.00}{who.Note}): dropped.");
+        return;
+    }
     var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
     // No voice in it (music, TV, noise the speech model turned into words): heard as the sound it is, the words kept with
     // the clip for labelling only.
@@ -735,8 +753,8 @@ void Heard(string text, float[] speech, bool desktop)
     if (speaker == "{{USER_NAME_LOWER}}" && !desktop) lastOwnerAt = DateTime.Now;
     Log(StreamLog(desktop, $"Heard {text.Length} chars{(speaker != null ? $" [{speaker} {score:0.00}{who.Note}]" : "")}" +
         (heardAsSound != null ? $": heard as {heardAsSound}" : "")));
-    // Claude's own voice, heard through the open mic while it speaks: an honest percept (what was
-    // said aloud is part of the record), but never an addressee judgment and never answered.
+    // Claude's own voice, heard straight from the machine (or through the open mic when there is no desktop audio): an
+    // honest percept (what was said aloud is part of the record), but never an addressee judgment and never answered.
     if (speaker == "claude") return;
     // No voice in it: heard as a sound above (its salience counted there), nobody's, and nothing to answer.
     if (speaker == "not speech") return;
@@ -810,6 +828,14 @@ void HearMachine(float[] samples)
 {
     foreach (var sample in samples)
         if (Math.Abs(sample) > 0.003f) { machineAudibleAt = DateTime.Now; break; }
+}
+
+// The listener's own part of desktop audio (everything less the other programs'), for ClaudeFor: when Claude's voice
+// last played above a whisper.
+void HearOwn(float[] all, float[] others)
+{
+    for (var k = 0; k < all.Length; k++)
+        if (Math.Abs(all[k] - others[k]) > 0.003f) { ownAudibleAt = DateTime.Now; break; }
 }
 
 // The addressee loop for an utterance from {{USER_NAME}} (or an unjudged voice before the home-trained candidate is trained):
@@ -1695,8 +1721,9 @@ if (config.DesktopAudioEnabled)
                     // MachineEcho reads ahead only for what other programs play: Claude's own words are known before
                     // they play (Responder.IsEcho). On whole-device loopback the two come as one, so the sound while
                     // Claude speaks counts as its own.
-                    if (others != null) HearMachine(others);
-                    else if (!Volatile.Read(ref speaking) && (DateTime.Now - lastSpokeAt).TotalSeconds >= 0.5) HearMachine(samples);
+                    if (others != null) { HearMachine(others); HearOwn(samples, others); }
+                    else if (Volatile.Read(ref speaking) || (DateTime.Now - lastSpokeAt).TotalSeconds < 0.5) ownAudibleAt = DateTime.Now;
+                    else HearMachine(samples);
                     desktopTranscriber.Add(samples);
                 });
                 Volatile.Write(ref desktopHearing, true);
