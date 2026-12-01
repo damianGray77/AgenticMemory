@@ -4,7 +4,7 @@ description: Recall past work from the archived session history — full transcr
 argument-hint: <topic or keywords>
 ---
 
-Recall prior work from the lossless session archive (full transcripts) plus the distilled `session_notes` / `memories`, and return the verbatim source with traceable back-pointers. This is the lookup layer for the transcript-retention system — use it instead of reconstructing from a lossy summary or guessing.
+Recall prior work from the raw session archive (full transcripts) plus the distilled `session_notes` / `memories`, and return the verbatim source with traceable back-pointers. This is the lookup layer for the transcript-retention system — use it instead of reconstructing from a lossy summary or guessing.
 
 Use `$ARGUMENTS` as the search keywords when invoked as `/recall`. Otherwise derive 2–5 keywords from the prior work the user referenced (feature name, decision, bug, concept). `fts_any()` matches ANY of the words (3+ characters, common stopwords dropped) and ranks the best matches first; if a search returns nothing, retry with synonyms or fewer/broader terms.
 
@@ -37,7 +37,7 @@ Canonical reference_query: `read-transcript-context`.
 SELECT seq, role, ts, msg_text FROM transcript_messages
 WHERE transcript_id = <transcript_id> AND seq BETWEEN <seq> - 3 AND <seq> + 3 ORDER BY seq;
 ```
-For the full verbatim bytes of a span (including tool calls/results), resolve via offsets: `CAST(substr(uncompress(raw_jsonl), byte_offset + 1, byte_length) AS TEXT)` on `transcripts`. To pull a memory's recorded sources, use reference_query `resolve-memory-sources` (or `resolve-note-sources`).
+For the full verbatim bytes of a span (including tool calls/results), resolve via offsets: `CAST(substr(uncompress(raw_jsonl), byte_offset + 1, byte_length) AS TEXT)` on `transcript_blobs` (one row per transcript, keyed by `transcript_id`). To pull a memory's recorded sources, use reference_query `resolve-memory-sources` (or `resolve-note-sources`).
 
 ## 4. Present the findings
 - Summarize what was discussed or decided, and WHEN (session id + date) — lead with the directly relevant exchange; don't dump raw rows.
