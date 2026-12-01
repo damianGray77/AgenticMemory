@@ -14,7 +14,9 @@ namespace Listener;
 /// continuity follows the day as it was; only labelled clips are scored. The parts cut from a split clip were never
 /// heard live, so only their parent is replayed (and, labelled Split, not scored). The speaking-window rules need what
 /// Claude's voice was doing (claude_quiet_s, claude_echo): a clip from before those were recorded is replayed as if
-/// Claude was silent, and one labelled Claude is then left out of the score.
+/// Claude was silent, and one labelled Claude is then left out of the score. Desktop clips (voice_clips.source) train the
+/// layers as the daemon's do, but are not replayed: the daemon never runs them through the gate or WhoSpoke, and in the
+/// replay they would break the mic's voice continuity.
 ///
 /// Training is deterministic, so the same database gives the same numbers: to judge a change, run the installed build
 /// and the new one on the same copy (--save from one, --against in the other). Any number that got worse is marked,
@@ -25,7 +27,7 @@ public static class VoiceCheck
     const string NotSpeech = "not speech";
 
     sealed record Row(long Id, DateTime At, double Seconds, string Text, string? Owner, bool Part, float[]? Print,
-        double? ClaudeQuiet, bool Echo);
+        double? ClaudeQuiet, bool Echo, bool Desktop);
 
     /// <summary>One number: how many of how many, and whether more is better.</summary>
     sealed record Count(string Name, int Of, int In, bool HigherIsBetter)
@@ -38,10 +40,10 @@ public static class VoiceCheck
     {
         owner = owner.ToLowerInvariant();
         var rows = Load(dbPath, homeTag);
-        var days = rows.Where(r => r.Owner != null && !r.Part).Select(r => r.At.Date).Distinct().Order().ToList();
+        var days = rows.Where(r => r.Owner != null && !r.Part && !r.Desktop).Select(r => r.At.Date).Distinct().Order().ToList();
         if (days.Count < 2) { say("voice-check needs labelled clips from at least two days."); return 2; }
         say($"voice-check: {rows.Count} clips, {rows.Count(r => r.Print != null)} with home-built prints ({homeTag}), " +
-            $"{rows.Count(r => r.Owner != null)} labelled, " +
+            $"{rows.Count(r => r.Owner != null)} labelled ({rows.Count(r => r.Owner != null && r.Desktop)} from desktop audio, trained on only), " +
             $"over {days.Count} days; each day replayed with the candidate and the gate trained on the others.");
 
         // The tallies, named once here so the report, --save and --against agree.
@@ -67,7 +69,7 @@ public static class VoiceCheck
             var who = rules();
             var naming = voiceHead.Classes.Count > 0;
 
-            foreach (var r in rows.Where(r => r.At.Date == day && !r.Part))
+            foreach (var r in rows.Where(r => r.At.Date == day && !r.Part && !r.Desktop))
             {
                 // The chain, as the daemon runs it.
                 var gated = gateOn && r.Print != null && ClipStore.GateCall(gateHead, r.Print, gateBar) is { Skip: true };
@@ -151,10 +153,13 @@ public static class VoiceCheck
         using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT count(*) FROM pragma_table_info('voice_clips') WHERE name IN ('claude_quiet_s', 'claude_echo')";
         var claudeColumns = Convert.ToInt32(cmd.ExecuteScalar()) == 2;
+        cmd.CommandText = "SELECT count(*) FROM pragma_table_info('voice_clips') WHERE name = 'source'";
+        var sourceColumn = Convert.ToInt32(cmd.ExecuteScalar()) == 1;
         cmd.CommandText =
             "SELECT c.id, c.heard_at, c.duration_s, c.heard_text, CASE WHEN c.identified_at IS NOT NULL THEN c.owner END, " +
             "EXISTS (SELECT 1 FROM voice_splits s WHERE s.part_id = c.id), p.voiceprint, " +
-            (claudeColumns ? "c.claude_quiet_s, c.claude_echo " : "NULL, 0 ") +
+            (claudeColumns ? "c.claude_quiet_s, c.claude_echo, " : "NULL, 0, ") +
+            (sourceColumn ? "c.source = 'desktop' " : "0 ") +
             "FROM voice_clips c LEFT JOIN voice_prints p ON p.clip_id = c.id AND p.describer = @desc ORDER BY c.heard_at, c.id";
         cmd.Parameters.AddWithValue("@desc", homeTag);
         var rows = new List<Row>();
@@ -170,7 +175,7 @@ public static class VoiceCheck
             }
             rows.Add(new Row(r.GetInt64(0), DateTime.ParseExact(r.GetString(1), "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
                 r.GetDouble(2), r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.GetInt64(5) == 1, print,
-                r.IsDBNull(7) ? null : r.GetDouble(7), !r.IsDBNull(8) && r.GetInt64(8) == 1));
+                r.IsDBNull(7) ? null : r.GetDouble(7), !r.IsDBNull(8) && r.GetInt64(8) == 1, r.GetInt64(9) == 1));
         }
         return rows;
     }

@@ -136,6 +136,7 @@ void cell(const labels::Row& r, int col, wchar_t* out, int n) {
         const wchar_t* t = labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text);
         int i = 0;
         if (r.corrected >= 0 && n > 2) { out[0] = L'\x270E'; out[1] = L' '; i = 2; }   // pencil: text corrected
+        if (r.desktop && n > i + 20) i += swprintf(out + i, n - i, L"[desktop] ");   // what the machine played, not the mic
         if (r.words_unclear && n > i + 20) i += swprintf(out + i, n - i, L"[words unclear] ");
         if (r.path < 0 && n > i + 20) i += swprintf(out + i, n - i, L"[no audio] ");   // deleted once identified and checked
         for (; *t && i < n - 1; ++t) out[i++] = (*t == L'\r' || *t == L'\n') ? L' ' : *t;

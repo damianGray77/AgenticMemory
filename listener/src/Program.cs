@@ -743,22 +743,24 @@ double? MachineEcho(string text, double clipSeconds)
     }
 }
 
-// What the machine played, heard straight from it (DesktopAudio): a 'speech' percept with source 'desktop'. Its voice is
-// named when the home-trained candidate knows it (the far end of a call), but never as {{USER_NAME}} or Claude: the
-// listener's own voice is left out of the recording, and {{USER_NAME}}'s comes from the room. Never judged, never
-// answered. Music and other sounds the speech model made words of (no "Speech" among YAMNet's labels) are not kept: what
-// is playing is already a 'sight' percept.
+// What the machine played, heard straight from it (DesktopAudio): a 'speech' percept with source 'desktop', its clip kept
+// for labelling (ClipStore.SaveDesktop: the far end of a call, which the mic only half hears). Its voice is named when
+// the home-trained candidate knows it, but never as {{USER_NAME}} or Claude: the listener's own voice is left out of the
+// recording, and {{USER_NAME}}'s comes from the room. Never judged, never answered. Music and other sounds the speech model
+// made words of (no "Speech" among YAMNet's labels) get no percept, since what is playing is already a 'sight' percept,
+// but their clip is kept as not speech (MachineNotSpeech).
 void HeardFromMachine(string text, float[] speech)
 {
     text = text.Trim();
-    if (text.Length == 0 || WhoSpoke.NoiseText(text, config.HallucinationFilter) != null) return;
+    if (text.Length == 0) { MachineNotSpeech(text, speech, "no words"); return; }
+    if (WhoSpoke.NoiseText(text, config.HallucinationFilter) is { } noise) { MachineNotSpeech(text, speech, noise); return; }
     var heardFor = speech.Length / (double)Transcriber.SampleRate;
     string? sounds = null;
     try { sounds = soundTagger?.Classify(speech, clipSoundIgnore); }
     catch (Exception ex) { Log($"Sound tagging a desktop clip failed: {ex.Message}"); }
     if (sounds != null && !sounds.Contains("Speech", StringComparison.OrdinalIgnoreCase))
     {
-        Log($"From the machine, not speech ({heardFor:0.0}s, {sounds}): not kept.");
+        MachineNotSpeech(text, speech, sounds);
         return;
     }
     float[]? print = null;
@@ -770,6 +772,9 @@ void HeardFromMachine(string text, float[] speech)
     var perceptId = Insert("INSERT INTO percepts (kind, heard_at, duration_s, content, source, created_at, speaker) " +
                            "VALUES ('speech', @at, @dur, @text, 'desktop', @at, @speaker)",
         ("@at", now), ("@dur", heardFor), ("@text", text), ("@speaker", speaker));
+    // The live guess is the tag stored above; its score only when the candidate named that voice itself.
+    clipStore?.SaveDesktop(perceptId, now, text, speech, print,
+        (speaker, tag is { } named && named.Name.Equals(speaker, StringComparison.OrdinalIgnoreCase) ? named.Score : 0f));
     machineSaid.Add(text);
     lastHeardAt = DateTime.Now;   // a call or a video is going on: not a quiet moment to speak into
     Log($"From the machine: {text.Length} chars [{speaker}{(tag is { } t ? $" {t.Score:0.00}" : "")}]");
@@ -780,6 +785,17 @@ void HeardFromMachine(string text, float[] speech)
         catch (Exception ex) { Log($"Salience embedding failed: {ex.Message}"); }
         Notice(salience.AddSpeech(emb, speaker, perceptId));
     }
+}
+
+// A desktop clip with no speech in it: the speech model found no words, its text was noise, or the sound tagger heard no
+// Speech. No percept (what is playing is already a 'sight' percept), but the clip is kept for labelling with whatever text
+// the speech model made of it: a clean copy of music, a video or a game, to teach the gate what is not speech.
+void MachineNotSpeech(string text, float[] speech, string why)
+{
+    var said = text.Length > 60 ? text[..60] + "..." : text;
+    Log($"From the machine, not speech ({speech.Length / (double)Transcriber.SampleRate:0.0}s, {why}): kept for labelling" +
+        (said.Length > 0 ? $", read as \"{said}\"." : "."));
+    clipStore?.SaveDesktop(null, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), text, speech, null, null);
 }
 
 // The addressee loop for an utterance from {{USER_NAME}} (or an unjudged voice before the home-trained candidate is trained):
@@ -1602,8 +1618,9 @@ nowPlaying = playing;
 if (playing != null) Log($"Now playing: watching each app's output (hold {config.PlayingHoldSeconds:0.#} s, at least {config.PlayingMinSeconds:0.#} s to count).");
 
 // What the machine plays, heard straight from it (DesktopAudio): its own transcriber, with no quiet-speech lift (a
-// digital copy is at full level), no speech gate (it learned from mic clips) and no turn splits, writing percepts through
-// HeardFromMachine. Recording restarts after a failure. Muted, it is fed silence, so its pause clock still runs.
+// digital copy is at full level), no speech gate (it learned from mic clips) and no turn splits, writing percepts and
+// clips through HeardFromMachine, and the clips it found no words in through MachineNotSpeech. Recording restarts after
+// a failure. Muted, it is fed silence, so its pause clock still runs.
 using var desktopCancel = new CancellationTokenSource();
 if (config.DesktopAudioEnabled)
     _ = Task.Run(async () =>
@@ -1616,7 +1633,7 @@ if (config.DesktopAudioEnabled)
                 config.Prompt, HeardFromMachine, Log, config.StretchSeconds, config.PauseMilliseconds / 1000.0,
                 liftQuietSpeech: false, keepSpeech: false, config.FlushSeconds, null, null,
                 config.HotwordsEnabled ? config.Hotwords : null, config.HotwordScore, desktopCancel.Token,
-                vadThreshold: config.VadThreshold);
+                onNotSpeech: (heard, audio) => MachineNotSpeech(heard.Trim(), audio, "no words"), vadThreshold: config.VadThreshold);
             await desktopTranscriber.Ready;
         }
         catch (Exception ex) { Log($"Desktop audio off: its transcriber failed to load: {ex.Message}"); return; }
@@ -1848,8 +1865,9 @@ sealed class Config
 
     // ---- Desktop audio (DesktopAudio.cs: what the machine plays, heard straight from it) ----
     /// <summary>Also transcribe what this machine plays (a call's far end, a video), from the audio itself rather than
-    /// through the microphone: 'speech' percepts with source 'desktop', never answered. A mic clip that only repeats it
-    /// is dropped. The MUTE file stops it too.</summary>
+    /// through the microphone: 'speech' percepts with source 'desktop', never answered, and every clip kept for
+    /// labelling (voice_clips.source 'desktop'), not speech included. A mic clip that only repeats it is dropped. The
+    /// MUTE file stops it too.</summary>
     public bool DesktopAudioEnabled { get; set; } = true;
     /// <summary>A mic clip is the machine coming back through the speakers when at least this share of its word pairs is
     /// what the machine said in the last half minute.</summary>
