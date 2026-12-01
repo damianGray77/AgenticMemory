@@ -494,12 +494,8 @@ clipStore?.StartTraining(CancellationToken.None);
 void Prune()
 {
     object? daysRow = null;
-    try
-    {
-        using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT cfg_value FROM consolidation_config WHERE cfg_key = 'percept_retention_days'";
-        daysRow = cmd.ExecuteScalar();
-    }
+    // Through the gate like every other command: the prune runs on the housekeeping loop, beside the transcribers.
+    try { daysRow = Scalar("SELECT cfg_value FROM consolidation_config WHERE cfg_key = 'percept_retention_days'"); }
     catch { }
     var days = int.TryParse(daysRow?.ToString(), out var d) ? d : config.RetentionDays;
     var cutoff = DateTime.Now.AddDays(-days).ToString("yyyy-MM-dd HH:mm:ss");
@@ -1503,8 +1499,8 @@ if (sessionReportsOn)
 else if (config.SessionReportsEnabled && responder != null)
     Log("Session reports off: the database has no session_reports table yet (install.ps1 adds it).");
 
-// Do Not Disturb: the DND file, toggled by the hotkey or by hand like MUTE. The poll loop follows the file, so it lasts
-// through a restart, and anything that can make a file can set it. The hotkey, the file watcher and the poll loop each
+// Do Not Disturb: the DND file, toggled by the hotkey or by hand like MUTE. The housekeeping loop follows the file, so it lasts
+// through a restart, and anything that can make a file can set it. The hotkey, the file watcher and the housekeeping loop each
 // call this from their own thread, hence the lock: the flag and the responder always agree.
 var dndGate = new object();
 void SetDnd(bool on)
@@ -1529,7 +1525,7 @@ if (!string.IsNullOrWhiteSpace(config.DndHotkey) && Hotkey.Register(config.DndHo
         else { Console.Beep(587, 90); Console.Beep(880, 140); }
     }, Log))
     Log($"Do not disturb: {config.DndHotkey} toggles it ({(dnd ? "on" : "off")} now).");
-// The file acts at once, not on the poll loop's next round (up to 2 s later): watch-percepts' D key makes it, and an
+// The file acts at once, not on the housekeeping loop's next round (up to 2 s later): watch-percepts' D key makes it, and an
 // interrupted reply should stop as soon as the key is pressed.
 using var dndWatch = new FileSystemWatcher(Root, "DND") { NotifyFilter = NotifyFilters.FileName };
 void FollowDndFile()
@@ -1651,6 +1647,59 @@ if (config.DesktopAudioEnabled)
         }
     });
 
+// Housekeeping: the MUTE and DND files, the daily prune and the config reload, every 2 s whatever the microphone is
+// doing. Desktop audio and now-playing hear the machine without the mic, so MUTE has to reach them while the mic is
+// unplugged or its capture is retrying. Read only inside the microphone loop, as it used to be, the file did nothing
+// to them until the mic came back.
+_ = Task.Run(async () =>
+{
+    while (true)
+    {
+        try
+        {
+            var muteNow = File.Exists(mutePath);
+            if (muteNow != Volatile.Read(ref muted))
+            {
+                Volatile.Write(ref muted, muteNow);
+                Log($"Mute {(muteNow ? "ON -- not listening" : "off -- listening again")}");
+            }
+            SetDnd(File.Exists(dndPath));
+        }
+        catch (Exception ex) { Log($"Following MUTE/DND failed: {ex.Message}"); }
+        // Stamped first: a prune that fails waits for tomorrow instead of retrying every 2 s.
+        if (DateTime.Now - lastPrune > TimeSpan.FromHours(24))
+        {
+            lastPrune = DateTime.Now;
+            try { Prune(); } catch (Exception ex) { Log($"Prune failed: {ex.Message}"); }
+        }
+        // Hot-reload the TTS voice when listener.json changes, so voices can be auditioned live.
+        try
+        {
+            var wrote = File.GetLastWriteTimeUtc(configPath);
+            if (wrote != configWrote)
+            {
+                configWrote = wrote;
+                if (responder != null && File.Exists(configPath)
+                    && JsonSerializer.Deserialize<Config>(File.ReadAllText(configPath)) is { } fresh)
+                {
+                    responder.TtsVoice = fresh.TtsVoice;
+                    responder.TtsSpeed = fresh.TtsSpeed;
+                    if (xtts != null && (xtts.Voice != fresh.XttsVoice || Math.Abs(xtts.Temperature - fresh.XttsTemperature) > 0.001f
+                                         || Math.Abs(xtts.Speed - fresh.XttsSpeed) > 0.001f))
+                    {
+                        xtts.Voice = fresh.XttsVoice;
+                        xtts.Temperature = fresh.XttsTemperature;
+                        xtts.Speed = fresh.XttsSpeed;
+                        Log($"XTTS voice -> {xtts.Voice}, temperature {xtts.Temperature:0.0#}, speed {xtts.Speed:0.0#}");
+                    }
+                }
+            }
+        }
+        catch { /* a half-written config file; next poll gets it */ }
+        await Task.Delay(2000);
+    }
+});
+
 // Held while the daemon runs: a session hook waits for an answer only when there is a daemon to say its report.
 using var daemonMutex = new Mutex(false, SessionHook.DaemonMutex);
 
@@ -1681,47 +1730,16 @@ while (true)
         });
         Log("Microphone open; listening.");
 
-        // Watch the mute flag and the daily prune while the capture runs.
+        // The chores that need ears, while the capture runs: each one waits on a lull it has to hear, or on an answer
+        // that has to be heard. MUTE, DND, the prune and the config reload go on without the mic (housekeeping, above).
         while (!microphone.Stopped.IsCompleted)
         {
             await Task.WhenAny(microphone.Stopped, Task.Delay(2000));
-            var muteNow = File.Exists(mutePath);
-            if (muteNow != muted)
-            {
-                Volatile.Write(ref muted, muteNow);
-                Log($"Mute {(muteNow ? "ON -- not listening" : "off -- listening again")}");
-            }
-            SetDnd(File.Exists(dndPath));
-            if (DateTime.Now - lastPrune > TimeSpan.FromHours(24)) { Prune(); lastPrune = DateTime.Now; }
             try { SweepPending(); } catch (Exception ex) { Log($"Pending sweep failed: {ex.Message}"); }
             // A session's report first: it is about work {{USER_NAME}} is waiting on, and a choice holds its question back.
             try { ReportSessionsWhenQuiet(); } catch (Exception ex) { Log($"Session report failed: {ex.Message}"); }
             try { AskWhenQuiet(); } catch (Exception ex) { Log($"Pending ask failed: {ex.Message}"); }
             try { AskReflectionWhenQuiet(); } catch (Exception ex) { Log($"Reflection ask failed: {ex.Message}"); }
-            // Hot-reload the TTS voice when listener.json changes, so voices can be auditioned live.
-            try
-            {
-                var wrote = File.GetLastWriteTimeUtc(configPath);
-                if (wrote != configWrote)
-                {
-                    configWrote = wrote;
-                    if (responder != null && File.Exists(configPath)
-                        && JsonSerializer.Deserialize<Config>(File.ReadAllText(configPath)) is { } fresh)
-                    {
-                        responder.TtsVoice = fresh.TtsVoice;
-                        responder.TtsSpeed = fresh.TtsSpeed;
-                        if (xtts != null && (xtts.Voice != fresh.XttsVoice || Math.Abs(xtts.Temperature - fresh.XttsTemperature) > 0.001f
-                                             || Math.Abs(xtts.Speed - fresh.XttsSpeed) > 0.001f))
-                        {
-                            xtts.Voice = fresh.XttsVoice;
-                            xtts.Temperature = fresh.XttsTemperature;
-                            xtts.Speed = fresh.XttsSpeed;
-                            Log($"XTTS voice -> {xtts.Voice}, temperature {xtts.Temperature:0.0#}, speed {xtts.Speed:0.0#}");
-                        }
-                    }
-                }
-            }
-            catch { /* a half-written config file; next poll gets it */ }
         }
         await microphone.Stopped;   // throws MicrophoneException if the device went away
     }
