@@ -58,17 +58,17 @@ ORDER BY priority ASC;', 'query')
 INSERT INTO reference_queries (name, description, sql_template, category) VALUES ('read-transcript-context', 'Read the messages around a search hit (or any message) to recall the discussion. Replace <transcript_id> and <seq>.', 'SELECT seq, role, ts, msg_text FROM transcript_messages WHERE transcript_id = <transcript_id> AND seq BETWEEN <seq> - 3 AND <seq> + 3 ORDER BY seq;', 'query')
   ON CONFLICT (name) DO UPDATE SET description = excluded.description, sql_template = excluded.sql_template, category = excluded.category;
 INSERT INTO reference_queries (name, description, sql_template, category) VALUES ('resolve-memory-sources', 'Resolve a memory to its verbatim transcript span(s). One memory may have many memory_sources rows (discontiguous spans, even across transcripts) - all are returned, ordered.', 'SELECT ms.id AS source_id, ms.transcript_id, ms.start_message_uuid, ms.end_message_uuid,
-  CAST(substr(uncompress(t.raw_jsonl), sm.byte_offset + 1,
+  CAST(substr(IIF(b.is_compressed, uncompress(b.raw_jsonl), b.raw_jsonl), sm.byte_offset + 1,
        COALESCE(em.byte_offset + em.byte_length, sm.byte_offset + sm.byte_length) - sm.byte_offset) AS TEXT) AS verbatim
-FROM memory_sources ms JOIN transcripts t ON t.id = ms.transcript_id
+FROM memory_sources ms JOIN transcript_blobs b ON b.transcript_id = ms.transcript_id
 JOIN transcript_messages sm ON sm.transcript_id = ms.transcript_id AND sm.message_uuid = ms.start_message_uuid
 LEFT JOIN transcript_messages em ON em.transcript_id = ms.transcript_id AND em.message_uuid = ms.end_message_uuid
 WHERE ms.memory_id = <memory_id> ORDER BY ms.transcript_id, sm.byte_offset;', 'query')
   ON CONFLICT (name) DO UPDATE SET description = excluded.description, sql_template = excluded.sql_template, category = excluded.category;
 INSERT INTO reference_queries (name, description, sql_template, category) VALUES ('resolve-note-sources', 'Same as resolve-memory-sources but for a session_note (memory_sources.note_id).', 'SELECT ms.id AS source_id, ms.transcript_id, ms.start_message_uuid, ms.end_message_uuid,
-  CAST(substr(uncompress(t.raw_jsonl), sm.byte_offset + 1,
+  CAST(substr(IIF(b.is_compressed, uncompress(b.raw_jsonl), b.raw_jsonl), sm.byte_offset + 1,
        COALESCE(em.byte_offset + em.byte_length, sm.byte_offset + sm.byte_length) - sm.byte_offset) AS TEXT) AS verbatim
-FROM memory_sources ms JOIN transcripts t ON t.id = ms.transcript_id
+FROM memory_sources ms JOIN transcript_blobs b ON b.transcript_id = ms.transcript_id
 JOIN transcript_messages sm ON sm.transcript_id = ms.transcript_id AND sm.message_uuid = ms.start_message_uuid
 LEFT JOIN transcript_messages em ON em.transcript_id = ms.transcript_id AND em.message_uuid = ms.end_message_uuid
 WHERE ms.note_id = <note_id> ORDER BY ms.transcript_id, sm.byte_offset;', 'query')
