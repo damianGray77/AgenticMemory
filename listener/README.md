@@ -168,9 +168,10 @@ downloaded models (step 2) are always manual.
   cancellation fades it out by design. On one machine, the far end of Teams calls lost a median
   4.3 dB over a clip, and the listener's own voice lost 10.8 dB. A voice in the room lost
   nothing. Now a second stream records it digitally with Windows' process loopback: every
-  program's sound except the listener's own, on whichever output it plays. With no process
-  loopback, the stream falls back to the default output as a whole, and drops audio while
-  Claude speaks.
+  program's sound, on whichever output it plays, and the listener's own (Claude's voice). The two
+  are recorded apart and summed, so the stream knows which part came from other programs. With no
+  process loopback, the stream falls back to the default output as a whole, the listener's own
+  voice in it but not apart.
   - **Transcribing it.** The stream goes through the same transcription pass and the same code as
     the mic. Both streams use the same quiet-speech lift, speaker-turn splits, speech cleanup,
     hotwords and speech gate, and their clips go through the same handlers (`Heard`,
@@ -179,10 +180,13 @@ downloaded models (step 2) are always manual.
     that is not speech. Its voices are named by the same WhoSpoke rules (the far end of a call by
     name). The stream differs from the mic only where the source makes it differ:
     - It has its own voice continuity (a WhoSpoke instance of its own).
-    - Claude is never in it, so the speaking-window rules never fire and a voice the candidate
-      calls Claude becomes `other`.
     - It is never answered (WhoSpoke's machine rule), and your voice in it does not count as you
       being in the room.
+
+    Claude's own voice is named as on the mic: by its words (WhoSpoke's echo rule) and the
+    speaking window. So Claude's replies and spoken reports are kept as `desktop` percepts tagged
+    `claude`, a clean copy of what it said, and their clips show up in VoiceLabeller marked
+    `[desktop]`.
   - **Kept for labelling.** Every desktop clip is kept in `voice_clips` with `source` `desktop`
     and shows up in VoiceLabeller marked `[desktop]`. That covers the far end of a meeting, where
     the mic hears only your side, and clean speech and not-speech for the gate. Labelled desktop
@@ -220,10 +224,19 @@ downloaded models (step 2) are always manual.
       read, 10 s before the desktop stream wrote the passage up.
     - Your own speech over the same passage was kept, about 1 s later than it would otherwise
       have been. The previous fixed wait held such clips for up to 5 s.
+    - Claude's own voice needs no read-ahead: its words are known before it plays. While desktop
+      audio is recording, a mic clip that repeats what Claude said in the last 30 s
+      (`Responder.IsEcho`, the same `EchoBook` test) is logged as `Claude again, through the mic`
+      and dropped. Only the other programs' part counts as the machine playing, so a reply or
+      barge-in right after Claude speaks never waits for a read.
   - **Readers.** The voice brain and the noticer see these lines marked `(from the machine)`.
+    Claude's own lines are not: the voice brain sees them marked `(you, aloud)`, and the noticer
+    sees them tagged `[claude]`.
   - **Mute.** `MUTE` silences this stream too.
-  - **Testing.** `Listener.exe desktop-test [seconds]` shows which loopback the stream got and the
-    level each second, and saves what it recorded as a WAV.
+  - **Testing.** `Listener.exe desktop-test [seconds] [--play <wav>]` shows which loopback the
+    stream got, the level each second, and the other programs' level on its own. It saves what it
+    recorded as a WAV. `--play` plays a file from the test's own process, as the daemon plays
+    Claude's voice: it shows in the level but not in the other programs' level.
 - The self-hearing protections (it leaves the mic open while speaking, for barge-in) are not
   settings: while its TTS plays plus a 4 s echo tail (counted from when the speech was heard, not
   from when its transcription finished), anything scoring close to its own voiceprint is tagged
@@ -232,7 +245,10 @@ downloaded models (step 2) are always manual.
   same `EchoBook`: 60% of its word pairs, or of its words lined up in order with four or more
   matched. On the log's replies within 30 s, this caught 63% of the mic copies (pairs alone: 52%).
   The one more clip tagged `damian` it dropped was Claude's own "On it, I'll have the task look
-  into..." heard back seven seconds later.
+  into..." heard back seven seconds later. While desktop audio is recording, a mic clip that
+  repeats Claude's words is dropped instead of tagged, since the desktop stream has the clean
+  copy. What the words can't match (a badly misheard copy) is still named by the voiceprint and
+  the speaking window, as before.
 - `ReflectionAsks*`: when an open reflection thread turns on something only you can settle,
   the reflection pass queues one spoken question in `reflection_asks`. The listener puts the oldest
   waiting one at a quiet moment (20 s without speech, your voice heard in the last
