@@ -270,11 +270,19 @@ public sealed class Transcriber
         var pieces = new List<(int Start, int End)>();
         // The stretches transcribed so far, for the clean-up.
         var stretches = new List<float[]>();
-        // How much of pending the VAD has looked at.
+        // How much of pending the VAD has looked at, and how much more to hear before it looks again: a second, or less
+        // when the pause or the flush runs out sooner. Looking once a second left the decision that the speaker was done
+        // up to two seconds late (a second at the pause, another at the flush), about one on average, on top of the
+        // wait they already take; now it looks when they run out, and never more often than before while speech goes on.
         var looked = 0;
+        var lookIn = SampleRate;
         var level = TargetLevel;
         var gain = 1f;
-        var stretchGrewAt = TimeSpan.Zero;
+        // When the speech in the stretch last ended (on the clock): the flush counts from there, not from when the pause
+        // was noticed. Counted from the noticing, the two ran one after the other, 1.4 s and then 2 s, so an answer
+        // waited 3.4 s after the speaker stopped; counted from the end of the speech they overlap, and it waits the
+        // longer of the two (2 s), which is also how long a speaker can stop mid-sentence and still be one percept.
+        var speechEndedAt = TimeSpan.Zero;
         // Eager transcription: the stretch is parsed WHILE the flush clock decides whether the
         // speaker is done, so the finalized text is ready the moment the utterance is declared
         // over, instead of only starting then. Whisper runs are serialized: a new eager pass only
@@ -313,11 +321,17 @@ public sealed class Transcriber
             if (liftQuietSpeech) LiftQuietSpeech(block, ref level, ref gain);
             pending.AddRange(block);
             while (_peeks.TryDequeue(out var peek)) Peek(peek.Seconds, peek.Answer);
-            if (pending.Count - looked < SampleRate) continue;   // look again once there's another second
+            if (pending.Count - looked < lookIn) continue;
             var had = stretch.Count;
-            var speechGoing = TakeSpeech(all: false);
+            var speechGoing = TakeSpeech(all: false, out var pauseEndsIn, out var quietFor);
             looked = pending.Count;
-            if (stretch.Count > had) stretchGrewAt = clock.Elapsed;
+            if (stretch.Count > had) speechEndedAt = clock.Elapsed - TimeSpan.FromSeconds(quietFor);
+            // Next look: when the speech going on would have paused long enough to end its piece, or when the flush
+            // would fire, if either comes within the second (a hair after, so the check is past its threshold).
+            var nextLook = 1.0;
+            if (speechGoing) nextLook = pauseEndsIn + 0.03;
+            else if (flushSeconds > 0 && stretch.Count > 0) nextLook = flushSeconds - (clock.Elapsed - speechEndedAt).TotalSeconds + 0.03;
+            lookIn = (int)(Math.Clamp(nextLook, 0.1, 1.0) * SampleRate);
             // Eager passes only run while WAITING for the speaker to be declared done -- never while
             // speech is still coming in. During a continuous conversation each pass would re-parse the
             // whole growing stretch just to be superseded: measured 4+ cores saturated and real runs
@@ -332,10 +346,10 @@ public sealed class Transcriber
             // thoughts and carries on is still mid-utterance, and flushing then cut one sentence into two
             // percepts (the second often judged not-for-Claude and dropped). The stretch cap still bounds it.
             if (stretch.Count >= stretchSeconds * SampleRate ||
-                (flushSeconds > 0 && !speechGoing && stretch.Count > 0 && (clock.Elapsed - stretchGrewAt).TotalSeconds > flushSeconds))
+                (flushSeconds > 0 && !speechGoing && stretch.Count > 0 && (clock.Elapsed - speechEndedAt).TotalSeconds > flushSeconds))
                 await TranscribeAsync();
         }
-        TakeSpeech(all: true);
+        TakeSpeech(all: true, out _, out _);
         if (stretch.Count > 0) await TranscribeAsync();
         while (_peeks.TryDequeue(out var late)) late.Answer.TrySetResult("");   // all written up: nothing waits
 
@@ -368,12 +382,16 @@ public sealed class Transcriber
         }
 
         // Moves speech from pending to the stretch: the speech that has ended, or at the end, all of it.
-        // Returns whether someone is still mid-speech (the VAD sees speech running into the lookahead).
-        bool TakeSpeech(bool all)
+        // Returns whether someone is still mid-speech (the VAD sees speech running into the lookahead), and then
+        // pauseEndsIn: how many seconds more of quiet would end that speech's piece. quietFor: how long ago the last
+        // piece it moved into the stretch ended.
+        bool TakeSpeech(bool all, out double pauseEndsIn, out double quietFor)
         {
             var heard = pending.Count / (double)SampleRate;
             var taken = 0;
             int? going = null;
+            pauseEndsIn = 0;
+            quietFor = 0;
             foreach (var speech in vad.DetectSpeech(CollectionsMarshal.AsSpan(pending)))
             {
                 // Pre-roll: the VAD latches onto speech a beat late on a far-field mic, clipping the
@@ -382,15 +400,18 @@ public sealed class Transcriber
                 var start = Math.Clamp((int)(speech.Start.TotalSeconds * SampleRate) - (SampleRate * 2 / 5), taken, pending.Count);
                 if (!all && speech.End.TotalSeconds > heard - pauseSeconds)
                 {
-                    going = start;
-                    break;
+                    going ??= start;
+                    pauseEndsIn = speech.End.TotalSeconds + pauseSeconds - heard;   // the last piece's end decides
+                    continue;
                 }
+                if (going != null) continue;
                 var end = Math.Clamp((int)(speech.End.TotalSeconds * SampleRate), start, pending.Count);
                 if (stretch.Count > 0) stretch.AddRange(new float[GapSamples]);
                 var pieceStart = stretch.Count;
                 stretch.AddRange(CollectionsMarshal.AsSpan(pending)[start..end]);
                 pieces.Add((pieceStart, stretch.Count));
                 taken = end;
+                quietFor = Math.Max(0, heard - speech.End.TotalSeconds);
             }
             // What's before speech still going on is done with. With none going on, the last second is kept in case some is starting.
             pending.RemoveRange(0, going ?? Math.Max(taken, pending.Count - SampleRate));
