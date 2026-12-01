@@ -32,6 +32,35 @@ var config = File.Exists(configPath)
 if (args.Length >= 2 && args[0].Equals("session-hook", StringComparison.OrdinalIgnoreCase))
     Environment.Exit(SessionHook.Run(args[1].ToLowerInvariant(), config));
 
+// "Listener.exe desktop sessions | card <session> | send <session> <text> | new <folder> <text> | deny <session>" drives
+// the Claude desktop app by hand as the daemon does by voice (DesktopDriver.cs), to try it out. <session> is the app's id
+// (local_...) or a Claude Code session id. There is no "approve" here on purpose: "Allow once" is pressed only for
+// {{USER_NAME}}'s own voice (TryVoiceApproval), or by his own hand in the app.
+if (args.Length >= 2 && args[0].Equals("desktop", StringComparison.OrdinalIgnoreCase))
+{
+    Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+    var driver = new DesktopDriver(line => Console.WriteLine($"  {line}"));
+    var verb = args[1].ToLowerInvariant();
+    if (verb == "sessions")
+    {
+        foreach (var s in driver.Sessions().Where(s => !s.Archived).Take(30))
+            Console.WriteLine($"{s.Id}  {s.Mode,-8} {s.LastActive:MM-dd HH:mm}  {s.Folder}  \"{s.Title}\"");
+        return;
+    }
+    DesktopDriver.AppSession? SessionArg(int i) => args.Length > i ? driver.ById(args[i]) ?? driver.ByCliId(args[i]) : null;
+    string TextArg(int from) => string.Join(' ', args.Skip(from));
+    var outcome = verb switch
+    {
+        "card" => SessionArg(2) is { } s ? driver.Card(s) : new(false, "No such session."),
+        "send" when args.Length > 3 => SessionArg(2) is { } s ? driver.Send(s, TextArg(3)) : new(false, "No such session."),
+        "new" when args.Length > 3 => driver.NewSession(args[2], TextArg(3)),
+        "deny" => SessionArg(2) is { } s ? driver.Deny(s) : new(false, "No such session."),
+        _ => new DesktopDriver.Outcome(false, "Usage: desktop sessions | card <session> | send <session> <text> | new <folder> <text> | deny <session>"),
+    };
+    Console.WriteLine($"{(outcome.Ok ? "OK" : "FAILED")}: {outcome.Say}{(outcome.SessionId != null ? $" ({outcome.SessionId})" : "")}");
+    Environment.Exit(outcome.Ok ? 0 : 1);
+}
+
 // "Listener.exe asr-test [seconds]" scores the speech path on a read-aloud passage: it records the reading
 // (in memory only -- raw audio never touches disk), then runs that SAME recording through the live
 // transcriber several ways -- as heard, with Hotwords, denoised, and half-and-half -- and reports each one's
@@ -503,6 +532,7 @@ var lastReflectionAskCheck = DateTime.MinValue;
 var sessionReportsOn = false;            // Claude Code sessions said aloud (session_reports; set once the responder is up)
 var reporting = 0;                       // 1 while one session report is being narrated and said
 Brain? narrator = null;                  // turns a session's last message into a few spoken sentences (lazy)
+DesktopDriver? claudeApp = null;           // the Claude desktop app's window, driven for {{USER_NAME}} (DesktopControlEnabled)
 var machineSaid = new EchoBook(30);      // what the machine said lately (desktop audio), to drop mic clips that repeat it
 var machineAudibleAt = DateTime.MinValue;   // when the machine last played anything above a whisper
 var desktopExcludesSelf = true;          // false on whole-device loopback: Claude's own voice is in it, dropped while it speaks
@@ -677,6 +707,9 @@ void Heard(string text, float[] speech)
         catch (Exception ex) { Log($"Salience embedding failed: {ex.Message}"); }
         Notice(salience.AddSpeech(emb, speaker, perceptId));
     }
+    // A spoken "approve" or "deny" for a waiting permission prompt is settled here, never by the voice brain, and only for
+    // {{USER_NAME}}'s own voice at the approval bar (TryVoiceApproval). Do Not Disturb doesn't stop it: it is a command.
+    if (claudeApp != null && TryVoiceApproval(text, who, claude)) return;
     // Only {{USER_NAME}}'s voice wakes the responder (WhoSpoke's owner gate): another voice is heard, never answered.
     if (!who.MayAnswer)
     {
@@ -926,8 +959,9 @@ const string NarratorInstructions =
     "he can answer by saying one. When a finished turn has no such question but its last message asks him something he " +
     "must answer before it can go on, begin your reply with [ASK]; a message that only offers optional next steps does " +
     "not count. For a permission, say in plain words what it wants to do (from its latest tool call, without reading out " +
-    "the command) and that it waits for him on the screen: he cannot answer a permission aloud, so never ask him to, and " +
-    "never begin with [ASK]. Never use tools. Reply 'ready' to this message.";
+    "the command), then follow what the message says about answering: either end with \"Approve or deny?\" (he answers " +
+    "by saying one of those words), or say it waits for him on the screen. Never begin a permission with [ASK]. Never " +
+    "use tools. Reply 'ready' to this message.";
 
 // The gate fired: hand the percept window to the noticer, which writes one noticing row that the
 // daily reflection pass reads first. Fire-and-forget -- noticing must never slow down hearing.
@@ -1029,19 +1063,20 @@ void ReportSessionsWhenQuiet()
     if ((DateTime.Now - lastHeardAt).TotalSeconds < quietSeconds) return;
 
     long id, at;
-    string kind, cwd, path, message;
+    string kind, cwd, path, message, sessionId;
     string? recap, ask, options;
     long? waitingPid;
     lock (dbGate)
     {
         using var cmd = db.CreateCommand();
         cmd.CommandText = "SELECT id, kind, IFNULL(cwd, ''), transcript_path, transcript_at, IFNULL(message, ''), recap, ask, options, " +
-                          "waiting_pid FROM session_reports WHERE status = 'new' ORDER BY kind = 'choice' DESC, id LIMIT 1";
+                          "waiting_pid, session_id FROM session_reports WHERE status = 'new' ORDER BY kind = 'choice' DESC, id LIMIT 1";
         using var r = cmd.ExecuteReader();
         if (!r.Read()) return;
         (id, kind, cwd, path, at, message) = (r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt64(4), r.GetString(5));
         (recap, ask, options) = (r.IsDBNull(6) ? null : r.GetString(6), r.IsDBNull(7) ? null : r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8));
         waitingPid = r.IsDBNull(9) ? null : r.GetInt64(9);
+        sessionId = r.GetString(10);
     }
     if (SessionHook.MovedOn(path, at))
     {
@@ -1060,12 +1095,17 @@ void ReportSessionsWhenQuiet()
             if (waitingPid is { } pid)
                 try { using var p = System.Diagnostics.Process.GetProcessById((int)pid); waiter = !p.HasExited; }
                 catch (ArgumentException) { }
+            // The session as the desktop app holds it: a permission there is answered aloud (the card's own buttons), and
+            // a finished turn's answer is typed in as {{USER_NAME}}'s own turn. A terminal session has only the hook.
+            var app = kind != "choice" ? claudeApp?.ByCliId(sessionId) : null;
             narrator ??= new Brain(config.ClaudePath, config.SessionNarratorModel, Path.Combine(Root, "voice-settings.json"),
                 NarratorInstructions, Log);
             var what = kind switch
             {
                 "choice" => "It is asking {{USER_NAME}} to choose, and waits for his answer.",
-                "permission" => "It is waiting for his permission to go on.",
+                "permission" => app != null
+                    ? "It is waiting for his permission to go on. He can answer aloud: end with \"Approve or deny?\""
+                    : "It is waiting for his permission to go on, on the screen; he can't answer this one aloud.",
                 _ => "It finished its turn.",
             };
             var reply = (await narrator.AskAsync(
@@ -1082,7 +1122,11 @@ void ReportSessionsWhenQuiet()
             }
             var marked = reply.StartsWith("[ASK]", StringComparison.OrdinalIgnoreCase);
             var spoken = marked ? reply["[ASK]".Length..].Trim() : reply;
-            var relay = waiter && kind != "permission" && (kind == "choice" || ask != null || marked);
+            // A question goes to the session: a choice through its waiting hook, a finished turn's typed into the app (or
+            // through its hook, for a session the app doesn't hold). A permission is answered by "approve" or "deny"
+            // (TryVoiceApproval), never relayed.
+            var asks = kind == "choice" || (kind == "stop" && (ask != null || marked));
+            var relay = asks && (waiter || (kind == "stop" && app != null));
             // Stored before it is said: an answer can come back before the row says 'asked', and the hook quotes the question.
             Exec("UPDATE session_reports SET spoken = @spoken WHERE id = @id", ("@spoken", spoken), ("@id", id));
             for (var tries = 0; ; tries++)
@@ -1090,6 +1134,7 @@ void ReportSessionsWhenQuiet()
                 if (Scalar("SELECT status FROM session_reports WHERE id = @id", ("@id", id)) as string != "saying") return;   // withdrawn meanwhile
                 if (responder!.AskAloud(spoken, relay ? answer =>
                     {
+                        if (kind == "stop" && app != null) { AnswerInApp(id, app, path, at, answer, waiter); return; }
                         try
                         {
                             Exec("UPDATE session_reports SET status = 'answered', answer = @a, answered_at = @at " +
@@ -1120,6 +1165,237 @@ void ReportSessionsWhenQuiet()
         finally { Volatile.Write(ref reporting, 0); }
     });
 }
+
+// ---- The desktop app: sessions started, told, answered and settled by voice (DesktopDriver.cs) ----
+
+// The folders a new session can start in: where the app's sessions were started (never a worktree), most recent first.
+List<string> KnownFolders() =>
+    claudeApp!.Sessions().Select(s => s.Folder.TrimEnd('\\', '/'))
+        .Where(f => f.Length > 0 && !f.Contains(@"\.claude\worktrees\", StringComparison.OrdinalIgnoreCase))
+        .Distinct(StringComparer.OrdinalIgnoreCase).Where(Directory.Exists).Take(25).ToList();
+
+// What the voice brain is told of the app (Responder sends it again only when it changes): the sessions {{USER_NAME}} worked
+// in lately, by title, and the folders a new one can start in. Ordered by when each was made, so working in another
+// session doesn't change it.
+string SessionsForBrain()
+{
+    var waiting = WaitingPermissions().Select(w => w.Session.Id).ToHashSet();
+    var recent = claudeApp!.Sessions().Where(s => !s.Archived && s.Title.Length > 0 && s.LastActive > DateTime.Now.AddDays(-3))
+        .Take(12).OrderByDescending(s => s.Created).ToList();
+    var lines = new List<string>();
+    if (recent.Count > 0)
+    {
+        lines.Add("His Claude Code sessions in the desktop app, newest first ([TELL] names one by its title):");
+        lines.AddRange(recent.Select(s => $"- \"{s.Title}\" in {DesktopDriver.FolderName(s.Folder)}" +
+                                          (waiting.Contains(s.Id) ? " (waiting for his permission)" : "")));
+    }
+    var folders = KnownFolders();
+    if (folders.Count > 0)
+        lines.Add("Folders a new session can start in ([NEW] names one): " +
+                  string.Join("; ", folders.Select(f => $"{DesktopDriver.FolderName(f)} ({f})")));
+    return string.Join("\n", lines);
+}
+
+// The folder a spoken name means: a full path; a known folder by its name ("AgenticMemory", "agentic memory"); else by any
+// part of its path ("WebShop" for C:\Projects\WebShop\trunk), several that nest being the outermost; else by its words.
+// Null, with why, when it is none of them or more than one.
+string? ResolveFolder(string said, out string why)
+{
+    said = said.Trim().Trim('"', '\'', '.', ' ');
+    why = said.Length == 0 ? "I didn't catch which folder to start that in." : $"I don't know a folder called {said}.";
+    if (said.Length == 0) return null;
+    if (Path.IsPathRooted(said) && Directory.Exists(said)) return Path.GetFullPath(said).TrimEnd('\\');
+    var known = KnownFolders();
+    var name = VoiceApproval.Squash(said);
+    foreach (var match in new Func<string, bool>[]
+             {
+                 f => VoiceApproval.Squash(DesktopDriver.FolderName(f)) == name,
+                 f => f.Split('\\', '/').Any(part => VoiceApproval.Squash(part) == name),
+             })
+    {
+        var hits = known.Where(match).ToList();
+        if (hits.Count == 0) continue;
+        var outer = hits.OrderBy(h => h.Length).First();
+        if (hits.All(h => h.Equals(outer, StringComparison.OrdinalIgnoreCase) || h.StartsWith(outer + "\\", StringComparison.OrdinalIgnoreCase)))
+            return outer;
+        why = $"More than one folder goes by {said}: {string.Join(" and ", hits.Take(3))}. Say which.";
+        return null;
+    }
+    return VoiceApproval.Pick(known, f => f, VoiceApproval.Words(said));
+}
+
+// The session a spoken name means: one of the app's open sessions by its title (the most recent, if two share it), else by
+// the words of its title and folder.
+DesktopDriver.AppSession? ResolveSession(string said)
+{
+    said = said.Trim().Trim('"', '\'', '.', ' ');
+    if (said.Length == 0) return null;
+    var open = claudeApp!.Sessions().Where(s => !s.Archived && s.Title.Length > 0).Take(40).ToList();
+    if (open.FirstOrDefault(s => s.Id.Equals(said, StringComparison.OrdinalIgnoreCase)
+                                 || VoiceApproval.Squash(s.Title) == VoiceApproval.Squash(said)) is { } exact) return exact;
+    return VoiceApproval.Pick(open, s => $"{s.Title} {DesktopDriver.FolderName(s.Folder)}", VoiceApproval.Words(said));
+}
+
+// Text typed into a session on {{USER_NAME}}'s behalf says it came by voice: speech-to-text can mishear a word.
+static string Typed(string text) => $"(by voice) {text.Trim()}";
+
+// A [NEW] or [TELL] line from the voice brain, carried out in the app off the brain's thread. The brain has acknowledged it
+// aloud already, so only a failure is said.
+void RunSessionCommand(Responder.SessionCommand c) => _ = Task.Run(() =>
+{
+    DesktopDriver.Outcome outcome;
+    try
+    {
+        if (claudeApp == null) outcome = new(false, "I can't reach the Claude app: desktop control is off in my settings.");
+        else if (c.Text.Length == 0) outcome = new(false, "I didn't catch what to say to it.");
+        else if (c.Kind == "NEW")
+            outcome = ResolveFolder(c.Target, out var why) is { } folder ? claudeApp.NewSession(folder, Typed(c.Text)) : new(false, why);
+        else
+            outcome = ResolveSession(c.Target) is { } session ? claudeApp.Send(session, Typed(c.Text))
+                : new(false, c.Target.Length == 0 ? "I didn't catch which session you meant." : $"I couldn't tell which session \"{c.Target}\" is.");
+    }
+    catch (Exception ex)
+    {
+        Log($"Desktop: [{c.Kind}] failed: {ex.Message}");
+        outcome = new(false, "Something went wrong in the Claude app, so that didn't go through.");
+    }
+    Log($"Desktop: [{c.Kind}] {c.Target}: {(outcome.Ok ? "done" : "FAILED")}: {outcome.Say}");
+    if (!outcome.Ok) SayWhenFree(outcome.Say);
+});
+
+// A session's question answered aloud, typed into the app as {{USER_NAME}}'s own turn. Not when the session moved on first
+// (he answered on the screen). A hook still waiting on the row sees the session move on and lets go; when typing fails, it
+// hands the answer back through its wake instead.
+void AnswerInApp(long id, DesktopDriver.AppSession app, string path, long at, string answer, bool hookWaits) => _ = Task.Run(() =>
+{
+    Exec("UPDATE session_reports SET answer = @a, answered_at = @at WHERE id = @id",
+        ("@a", answer), ("@at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")), ("@id", id));
+    if (SessionHook.MovedOn(path, at))
+    {
+        Exec("UPDATE session_reports SET status = 'withdrawn' WHERE id = @id AND status IN ('saying', 'asked')", ("@id", id));
+        Log($"Session report {id} ({app.Spoken}): answered on the screen first; \"{answer}\" not typed.");
+        return;
+    }
+    DesktopDriver.Outcome outcome;
+    try { outcome = claudeApp!.Send(app, Typed(answer)); }
+    catch (Exception ex) { outcome = new(false, $"Something went wrong in the Claude app ({ex.Message})."); }
+    if (outcome.Ok)
+    {
+        Exec("UPDATE session_reports SET status = 'delivered' WHERE id = @id AND status IN ('saying', 'asked', 'withdrawn')", ("@id", id));
+        Log($"Session report {id} ({app.Spoken}) answered aloud, typed into the app: {answer}");
+        return;
+    }
+    Exec("UPDATE session_reports SET status = 'answered' WHERE id = @id AND status IN ('saying', 'asked')", ("@id", id));
+    Log($"Session report {id} ({app.Spoken}): typing the answer failed ({outcome.Say}); " +
+        (hookWaits ? "its hook hands it back instead." : "nobody else can deliver it."));
+    if (!hookWaits) SayWhenFree(outcome.Say);
+});
+
+// Permission prompts that can be settled by voice now: reported within the window, their session in the app, and not moved
+// on since (a prompt answered on the screen is followed by its tool's result). One per session, the newest: a session
+// shows one card at a time. At: when it was put to {{USER_NAME}} (said aloud), or reported if not said yet.
+List<WaitingPrompt> WaitingPermissions()
+{
+    var rows = new List<(long Id, string Session, string Message, string Path, long At, string When)>();
+    lock (dbGate)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT id, session_id, IFNULL(message, ''), transcript_path, transcript_at, IFNULL(spoken_at, created_at) " +
+                          "FROM session_reports WHERE kind = 'permission' AND status IN ('new', 'saying', 'spoken') AND created_at > @since ORDER BY id";
+        cmd.Parameters.AddWithValue("@since", DateTime.Now.AddMinutes(-config.ApprovalWindowMinutes).ToString("yyyy-MM-dd HH:mm:ss"));
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) rows.Add((r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt64(4), r.GetString(5)));
+    }
+    var waiting = new List<WaitingPrompt>();
+    foreach (var row in rows)
+    {
+        if (SessionHook.MovedOn(row.Path, row.At))
+        {
+            Exec("UPDATE session_reports SET status = 'withdrawn' WHERE id = @id AND status IN ('new', 'spoken')", ("@id", row.Id));
+            continue;
+        }
+        if (claudeApp?.ByCliId(row.Session) is not { } app) continue;
+        waiting.Add(new WaitingPrompt(row.Id, app, row.Message,
+            DateTime.TryParse(row.When, out var when) ? when : DateTime.MinValue));
+    }
+    return waiting.GroupBy(w => w.Session.Id).Select(g => g.Last()).ToList();
+}
+
+// A spoken "approve" or "deny" (VoiceApproval.cs has the rules; DesktopDriver presses "Allow once" or "Deny"). True when the
+// clip was such a command while a prompt waits, and it is settled here (pressed, or refused with a word why), so it goes no
+// further; false lets it on as ordinary speech. Silence and anything short of the rules leave the card on the screen.
+bool TryVoiceApproval(string text, WhoSpoke.Verdict who, ClipStore.ClaudeVoice claude)
+{
+    var said = VoiceApproval.Parse(text);
+    if (said.Verb == VoiceApproval.Verb.None) return false;
+    var waiting = WaitingPermissions();
+    if (waiting.Count == 0) return false;
+    // Whose voice: his own, by the candidate's own call at the approval bar. Not a stick, not a lean, not Claude's echo,
+    // not the instant after Claude spoke. (The machine's own audio never gets here: Heard drops it first.)
+    var quiet = claude.Quiet is null || claude.Quiet > 0.5;
+    if (!VoiceApproval.VoiceOk(who.Speaker, who.Score, who.Why == WhoSpoke.Reason.Named, claude.Echo, config.ApprovalVoiceBar) || !quiet)
+    {
+        Log($"\"{text.Trim()}\" heard but not taken as an answer [{who.Speaker ?? "unnamed"} {who.Score:0.00}{who.Note}, " +
+            $"bar {config.ApprovalVoiceBar:0.00}{(quiet ? "" : ", Claude just spoke")}]; the prompt stays on the screen.");
+        if (who.Speaker == "{{USER_NAME_LOWER}}") SayWhenFree("I wasn't sure that was your voice, so I left it on the screen.");
+        return true;
+    }
+    WaitingPrompt? prompt;
+    if (said.Topic.Count > 0)
+    {
+        // Which session: the one his words name (its title, folder, or what it waits to do). Naming none of the waiting
+        // ones, it is not an answer to them.
+        prompt = VoiceApproval.Pick(waiting, w => $"{w.Session.Title} {DesktopDriver.FolderName(w.Session.Folder)} {w.Message}", said.Topic);
+        if (prompt == null) return false;
+    }
+    else if (said.Verb == VoiceApproval.Verb.Approve)
+    {
+        // {{USER_NAME}}'s rule: a bare word never approves. He says what it is about ("approve the WebShop one").
+        SayWhenFree($"Approve which? Say approve with its name: {string.Join(", or ", waiting.Select(w => w.Session.Spoken))}.");
+        return true;
+    }
+    else if (waiting.Count > 1)
+    {
+        SayWhenFree($"{waiting.Count} sessions are waiting: {string.Join(", and ", waiting.Select(w => w.Session.Spoken))}. Say which.");
+        return true;
+    }
+    else if ((DateTime.Now - waiting[0].At).TotalSeconds > config.ApprovalBareSeconds)
+    {
+        // A bare word long after the prompt was put to him may be about something else: the session must be named.
+        SayWhenFree($"Did you mean {waiting[0].Session.Spoken}? Say {(said.Verb == VoiceApproval.Verb.Approve ? "approve" : "deny")} with its name.");
+        return true;
+    }
+    else prompt = waiting[0];
+    var approve = said.Verb == VoiceApproval.Verb.Approve;
+    Exec("UPDATE session_reports SET status = 'answered', answer = @a, answered_at = @at WHERE id = @id AND status IN ('new', 'saying', 'spoken')",
+        ("@a", text.Trim()), ("@at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")), ("@id", prompt.Id));
+    Log($"Voice {(approve ? "approval" : "denial")} of report {prompt.Id} ({prompt.Session.Spoken}) by {{USER_NAME}} " +
+        $"[{who.Score:0.00}]: \"{text.Trim()}\"");
+    _ = Task.Run(() =>
+    {
+        DesktopDriver.Outcome outcome;
+        try { outcome = approve ? claudeApp!.Approve(prompt.Session) : claudeApp!.Deny(prompt.Session); }
+        catch (Exception ex) { outcome = new(false, $"I couldn't reach the Claude app ({ex.Message})."); }
+        Exec("UPDATE session_reports SET status = @st WHERE id = @id AND status = 'answered'",
+            ("@st", outcome.Ok ? "delivered" : "passed"), ("@id", prompt.Id));
+        Log($"Desktop: {(approve ? "approve" : "deny")} in {prompt.Session.Spoken}: {(outcome.Ok ? "done" : "FAILED")}: {outcome.Say}");
+        SayWhenFree(outcome.Say);
+    });
+    return true;
+}
+
+// Said when the mouth is free (no exchange running), retried for a while: a short word about something {{USER_NAME}} just
+// asked for. Do Not Disturb keeps it unsaid.
+void SayWhenFree(string line) => _ = Task.Run(async () =>
+{
+    for (var i = 0; i < 20; i++)
+    {
+        try { if (responder?.Say(line) != false) return; }
+        catch (Exception ex) { Log($"Saying \"{line}\" failed: {ex.Message}"); return; }
+        await Task.Delay(1000);
+    }
+    Log($"Never found a moment to say: {line}");
+});
 
 async Task NoticeAsync(long from, long to, float score)
 {
@@ -1266,24 +1542,11 @@ Log($"Listener starting. Model {config.Model}, stretch {config.StretchSeconds}s,
 Prune();
 var lastPrune = DateTime.Now;
 
-// The hands: each queued voice task runs in its own one-shot headless Claude session (auto
-// permission mode, prompts auto-denied), the result spoken at the next quiet moment and saved on
-// the voice_tasks row with the session id -- `claude --desktop --resume <id>` opens any run in
-// the desktop app. See Worker.cs.
-var worker = config.WorkerEnabled
-    ? new Worker(config.ClaudePath, config.WorkerModel, Path.Combine(Root, "worker-settings.json"),
-        config.WorkerTimeoutMinutes, config.WorkerAdoptSessions, config.WorkerTools, Exec, s => responder?.AskAloud(s) ?? false, Log)
-    : null;
-
-// A spoken work request lands here instead of being attempted by voice: the row is the durable
-// record, and the worker (when enabled) picks it up immediately.
-void QueueTask(string request)
-{
-    var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-    var id = Insert("INSERT INTO voice_tasks (requested_at, request, created_at) VALUES (@at, @req, @at)",
-        ("@at", now), ("@req", request));
-    worker?.Run(id, request);
-}
+// The hands: the Claude desktop app's own window, driven through UI Automation (DesktopDriver.cs). A spoken request for
+// work starts a new session there or is typed into one of {{USER_NAME}}'s ([NEW] / [TELL] from the voice brain), a spoken
+// "approve" or "deny" presses the permission card's own button, and an answer to a session's report is typed in as his
+// turn. Off (DesktopControlEnabled false): requests are declined aloud and reports are answered through the hook.
+claudeApp = config.DesktopControlEnabled ? new DesktopDriver(Log) : null;
 
 string XttsDir() => string.IsNullOrWhiteSpace(config.XttsModelDir) ? Path.Combine(Root, "models", "xtts") : config.XttsModelDir;
 
@@ -1299,29 +1562,8 @@ responder = config.ResponderEnabled
         Path.Combine(Root, "models", "kokoro"), config.TtsVoice, config.TtsSpeed,
         config.AwaitQuerySeconds, config.ConversationSeconds, config.ResponderTools, RecentContext,
         s => { if (!s) lastSpokeAt = DateTime.Now; Volatile.Write(ref speaking, s); },
-        () => addressee?.ExchangeHappened(), Misfire, QueueTask, Log, xtts)
+        () => addressee?.ExchangeHappened(), Misfire, RunSessionCommand, claudeApp != null ? SessionsForBrain : null, Log, xtts)
     : null;
-
-// Tasks queued while the daemon was down are not lost: sweep recent unclaimed rows at startup.
-// The 7-day cutoff keeps a long-forgotten row from suddenly running months later.
-if (worker != null)
-{
-    var queued = new List<(long Id, string Request)>();
-    lock (dbGate)
-    {
-        using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT id, request FROM voice_tasks WHERE status = 'new' " +
-                          "AND requested_at > datetime('now', 'localtime', '-7 days') ORDER BY id";
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read()) queued.Add((reader.GetInt64(0), reader.GetString(1)));
-    }
-    foreach (var (tid, req) in queued)
-    {
-        Log($"Sweeping queued voice task {tid}: {req}");
-        worker.Run(tid, req);
-    }
-}
-
 
 if (config.AddresseeEnabled || config.NoticingEnabled)
     try
@@ -1670,16 +1912,18 @@ sealed class Config
     /// <summary>Follow-up window after each spoken reply (rolling): dialogue without re-waking.</summary>
     public double ConversationSeconds { get; set; } = 30;
 
-    // ---- Voice-task worker (the hands; see Worker.cs) ----
-    /// <summary>Run each queued voice task in its own one-shot headless session.</summary>
-    public bool WorkerEnabled { get; set; } = true;
-    /// <summary>Model for task work: more capable than the mouth's needs to be, still unattended-cheap.</summary>
-    public string WorkerModel { get; set; } = "sonnet";
-    /// <summary>A task session that runs longer than this is killed and the task marked failed.</summary>
-    public int WorkerTimeoutMinutes { get; set; } = 15;
-    /// <summary>Open each finished run in the Claude desktop app (claude --desktop --resume), so
-    /// every voice-created task session is visible there without asking.</summary>
-    public bool WorkerAdoptSessions { get; set; } = true;
+    // ---- The desktop app (DesktopDriver.cs: the hands on Claude Code sessions) ----
+    /// <summary>Drive the Claude desktop app's window: start sessions and message them by voice, answer their reports as
+    /// {{USER_NAME}}'s own turn, and settle permission prompts with a spoken "approve" or "deny".</summary>
+    public bool DesktopControlEnabled { get; set; } = true;
+    /// <summary>The voice score a spoken "approve" or "deny" needs: {{USER_NAME}}'s voice, named by the candidate's own call.
+    /// Higher than what answers a question (SpeakerTrainedBar): this lets a command run.</summary>
+    public float ApprovalVoiceBar { get; set; } = 0.85f;
+    /// <summary>A permission prompt said aloud can be answered by voice for this long (while its card still shows).</summary>
+    public double ApprovalWindowMinutes { get; set; } = 30;
+    /// <summary>A bare "deny" (no session named) settles the one waiting prompt only this soon after it was said aloud. An
+    /// approval always names its session.</summary>
+    public double ApprovalBareSeconds { get; set; } = 180;
 
     // ---- Session reports (SessionHook.cs: Claude Code sessions said aloud, and answered by voice) ----
     /// <summary>Say aloud what Claude Code sessions on this machine finished or need, and pass a spoken answer back. Needs
@@ -1708,9 +1952,6 @@ sealed class Config
     /// <summary>Added to the voice brain's instructions: quick read-only lookups this machine offers, such as a
     /// task list script, and how to run them. Kept out of the source so it names no tool another install lacks.</summary>
     public string ResponderTools { get; set; } = "";
-    /// <summary>Added to each task worker's ground rules as a line of its own: skills this machine has that a
-    /// spoken task may use, and when to reach for them.</summary>
-    public string WorkerTools { get; set; } = "";
 
     // ---- Addressee detector (the learned "was that said TO me?") ----
     /// <summary>The continually-learning no-wake-word detector (models\minilm + addressee-weights.json).</summary>
@@ -1833,3 +2074,7 @@ sealed class Config
         "Outside, urban or manmade", "Outside, rural or natural", "Sound effect", "White noise", "Pink noise", "Static",
     ];
 }
+
+/// <summary>A permission prompt waiting on {{USER_NAME}}, as a spoken "approve" or "deny" can settle it: its session_reports row,
+/// its session in the app, the hook's notification (with its latest tool call), and when it was put to him.</summary>
+sealed record WaitingPrompt(long Id, DesktopDriver.AppSession Session, string Message, DateTime At);

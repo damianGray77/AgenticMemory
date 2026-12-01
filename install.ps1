@@ -103,9 +103,7 @@ function Write-Item([string] $State, [string] $What) { Write-Host ("   {0,-10} {
 # goes with the launchers above it that name the listener folder in their command line -- the task's conhost, or
 # a launcher script that would only start it again, which Register-ScheduledTask -Force leaves running -- and
 # with everything below it: the voice brain and noticer claude sessions, which Stop-Process alone leaves behind.
-# A voice task in progress is waited for first, up to WaitMinutes: stopped mid-run, its work is cut off and its
-# voice_tasks row never gets a result.
-function Stop-Listener([string] $Root, [string] $TaskName, [double] $WaitMinutes) {
+function Stop-Listener([string] $Root, [string] $TaskName) {
     # Native stderr redirected under 'Stop' is a terminating error in Windows PowerShell, and taskkill /T
     # writes to stderr whenever a child exits before it gets there.
     $ErrorActionPreference = 'Continue'
@@ -113,28 +111,6 @@ function Stop-Listener([string] $Root, [string] $TaskName, [double] $WaitMinutes
     $listeners = @(Get-CimInstance Win32_Process -Filter "Name = 'Listener.exe'" | Where-Object {
         -not $_.ExecutablePath -or $_.ExecutablePath.StartsWith($rootDir, [StringComparison]::OrdinalIgnoreCase) })
     if ($listeners.Count -eq 0) { return $false }
-
-    # Worker.cs runs each task as cmd /c claude -p ... --permission-mode auto --name "<title>", then hands the
-    # session to the desktop app with cmd /c claude --desktop --resume; the brain and noticer use neither.
-    $deadline = (Get-Date).AddMinutes($WaitMinutes)
-    $announced = @{}
-    while ($true) {
-        $running = @(foreach ($l in $listeners) {
-            Get-CimInstance Win32_Process -Filter "ParentProcessId = $($l.ProcessId) AND Name = 'cmd.exe'" |
-                Where-Object { $_.CommandLine -match '--permission-mode auto|--desktop --resume' } })
-        if ($running.Count -eq 0) { break }
-        if ((Get-Date) -gt $deadline) {
-            Write-Warning "A voice task was still running after $WaitMinutes minutes; it is stopped with the listener."
-            break
-        }
-        foreach ($t in $running) {
-            if ($announced.ContainsKey($t.ProcessId)) { continue }
-            $announced[$t.ProcessId] = $true
-            $title = if ($t.CommandLine -match '--name\s+"?([^"]+)') { $Matches[1].Trim() } else { 'its hand-off to the desktop app' }
-            Write-Item 'waiting' "for the voice task to finish (up to $WaitMinutes min): $title"
-        }
-        Start-Sleep -Seconds 5
-    }
 
     $tops = foreach ($p in $listeners) {
         $top = $p
@@ -389,7 +365,7 @@ if (-not $SkipFiles -and -not $SkipListener) {
     }
     foreach ($d in @('logs', 'models')) { New-Item -ItemType Directory -Force -Path (Join-Path $ListenerRoot $d) | Out-Null }
     # Source files the listener no longer has (an old install's copy would still be compiled).
-    foreach ($rel in @('src\SpeakerId.cs')) {
+    foreach ($rel in @('src\SpeakerId.cs', 'src\Worker.cs', 'worker-settings.json')) {
         $old = Join-Path $ListenerRoot $rel
         if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old; Write-Item 'removed' $rel }
     }
@@ -408,13 +384,7 @@ if (-not $SkipFiles -and -not $SkipListener) {
         Write-Warning "dotnet SDK not found: listener source installed but not built. Install the .NET 10 SDK, then: dotnet publish $ListenerRoot\src -c Release -o $ListenerRoot\bin"
     } else {
         # A running daemon holds bin\Listener.exe locked; stop it for the publish and restart after.
-        # A voice task is given the worker's own time limit and a minute more: by then the listener has ended it.
-        $workerMinutes = 15
-        try {
-            $configured = (Get-Content -LiteralPath $listenerConfig -Raw | ConvertFrom-Json).WorkerTimeoutMinutes
-            if ($configured) { $workerMinutes = [int] $configured }
-        } catch { }
-        $wasRunning = Stop-Listener $ListenerRoot $ListenerTaskName ($workerMinutes + 1)
+        $wasRunning = Stop-Listener $ListenerRoot $ListenerTaskName
         & dotnet publish (Join-Path $ListenerRoot 'src') -c Release -o (Join-Path $ListenerRoot 'bin') -v q | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Listener build failed; run: dotnet build $ListenerRoot\src -c Release" }
         Write-Item 'built' 'bin\Listener.exe'
