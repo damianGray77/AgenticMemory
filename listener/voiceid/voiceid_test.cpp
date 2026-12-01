@@ -181,8 +181,8 @@ int show(sqlite3* db, labels::Filter f) {
     wprintf(L"%d clips\n", c.count);
     for (int i = 0; i < c.count; ++i) {
         const labels::Row& r = c.rows[i];
-        wprintf(L"  %5lld %ls %5.1fs %ls %ls%ls", (long long)r.id, labels::str(&c, r.heard), r.duration, r.score_clip ? L"S" : L"-",
-                r.identified ? L"I" : L"-", r.words_unclear ? L"W" : L"-");
+        wprintf(L"  %5lld %ls %5.1fs %ls %ls%ls%ls", (long long)r.id, labels::str(&c, r.heard), r.duration, r.score_clip ? L"S" : L"-",
+                r.identified ? L"I" : L"-", r.words_unclear ? L"W" : L"-", r.desktop ? L"D" : L"-");
         for (int m = 0; m < c.models; ++m)
             if (r.guess[m] >= 0) wprintf(L" %ls=%ls %.2f", c.model[m], labels::str(&c, r.guess[m]), r.score[m]);
             else wprintf(L" %ls=.", c.model[m]);

@@ -308,6 +308,13 @@ static bool has_prints(sqlite3* db) {
            st.step() == SQLITE_ROW && sqlite3_column_int(st.s, 0) == 1;
 }
 
+// Whether voice_clips has the source column (mic or desktop; older schemas do not: every clip there is the mic's).
+static bool has_source(sqlite3* db) {
+    Stmt st;
+    return st.prepare(db, L"SELECT count(*) FROM pragma_table_info('voice_clips') WHERE name = 'source'") &&
+           st.step() == SQLITE_ROW && sqlite3_column_int(st.s, 0) == 1;
+}
+
 bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* err, int errn) {
     out->count = 0;
     out->text.n = 0;
@@ -368,9 +375,10 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
 
     at = swprintf(sql, 4096,
                   L"SELECT c.id, c.heard_at, c.duration_s, c.is_score_clip, c.identified_at IS NOT NULL, "
-                  L"%ls, c.wav_path, c.heard_text, c.corrected_text, c.owner, %ls",
+                  L"%ls, c.wav_path, c.heard_text, c.corrected_text, c.owner, %ls, %ls",
                   has_prints(db) ? L"(c.voiceprint IS NOT NULL OR EXISTS (SELECT 1 FROM voice_prints p WHERE p.clip_id = c.id))" : L"c.voiceprint IS NOT NULL",
-                  has_unclear_text(db) ? L"EXISTS (SELECT 1 FROM voice_unclear_text u WHERE u.clip_id = c.id)" : L"0");
+                  has_unclear_text(db) ? L"EXISTS (SELECT 1 FROM voice_unclear_text u WHERE u.clip_id = c.id)" : L"0",
+                  has_source(db) ? L"c.source = 'desktop'" : L"0");
     for (int m = 0; m < out->models; ++m) at += swprintf(sql + at, 4096 - at, L", g%d.guess, g%d.score", m, m);
     at += swprintf(sql + at, 4096 - at, L" FROM voice_clips c");
     for (int m = 0; m < out->models; ++m)
@@ -394,6 +402,7 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
         r.identified = (uint8_t)sqlite3_column_int(st.s, 4);
         r.has_print = (uint8_t)sqlite3_column_int(st.s, 5);
         r.words_unclear = (uint8_t)sqlite3_column_int(st.s, 10);
+        r.desktop = (uint8_t)sqlite3_column_int(st.s, 11);
         r.path = st.null(6) ? -1 : intern(out, st.col_text(6));
         r.heard_text = intern(out, st.col_text(7));
         r.corrected = st.null(8) ? -1 : intern(out, st.col_text(8));
@@ -403,7 +412,7 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
             r.score[m] = 0;
         }
         for (int m = 0; m < out->models; ++m) {
-            int col = 11 + m * 2;
+            int col = 12 + m * 2;
             if (st.null(col)) continue;
             r.guess[m] = intern(out, st.col_text(col));
             r.score[m] = st.null(col + 1) ? 0.0f : (float)sqlite3_column_double(st.s, col + 1);
@@ -582,8 +591,12 @@ bool split(sqlite3* db, int64_t clip_id, const double* cuts, int32_t ncuts, int6
         return false;
     }
     Stmt ins, link, upd;
-    bool ok = ins.prepare(db, L"INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, created_at) "
-                              L"VALUES (NULL, datetime(?1, '+' || ?2 || ' seconds'), ?3, ?4, ?5, 0, now())") &&
+    // A part is heard where its parent was (mic or desktop), when the database records that.
+    bool ok = ins.prepare(db, has_source(db)
+                                  ? L"INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, created_at, source) "
+                                    L"SELECT NULL, datetime(?1, '+' || ?2 || ' seconds'), ?3, ?4, ?5, 0, now(), source FROM voice_clips WHERE id = ?6"
+                                  : L"INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, created_at) "
+                                    L"VALUES (NULL, datetime(?1, '+' || ?2 || ' seconds'), ?3, ?4, ?5, 0, now())") &&
               link.prepare(db, L"INSERT INTO voice_splits (part_id, parent_id, start_s, end_s) VALUES (?1, ?2, ?3, ?4)") &&
               upd.prepare(db, L"UPDATE voice_clips SET owner = ?2, identified_at = coalesce(identified_at, now()), "
                               L"identified_seq = coalesce(identified_seq, (SELECT coalesce(max(identified_seq), 0) + 1 FROM voice_clips)) WHERE id = ?1");
@@ -594,7 +607,8 @@ bool split(sqlite3* db, int64_t clip_id, const double* cuts, int32_t ncuts, int6
         ins.real(3, bound[i + 1] - bound[i]);
         ins.text(4, written.p[i]);
         ins.text(5, text);
-        ok = ins.step() == SQLITE_DONE;
+        if (sqlite3_bind_parameter_count(ins.s) >= 6) ins.i64(6, clip_id);
+        ok = ins.step() == SQLITE_DONE && sqlite3_changes(db) == 1;
         if (!ok) break;
         parts[i] = sqlite3_last_insert_rowid(db);
         link.reset();

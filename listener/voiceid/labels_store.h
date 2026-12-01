@@ -52,6 +52,7 @@ struct Row {
     uint8_t identified;
     uint8_t has_print;
     uint8_t words_unclear;   // the speaker is known but the words are not (voice_unclear_text)
+    uint8_t desktop;         // heard from what the machine played, not the mic (voice_clips.source = 'desktop')
 };
 
 // UTF-16 strings, each NUL-terminated, packed end to end.

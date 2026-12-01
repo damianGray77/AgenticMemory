@@ -711,7 +711,11 @@ CREATE TABLE IF NOT EXISTS voice_clips (
   -- (listener WhoSpoke.cs; Listener.exe voice-check). Added 2026-11-29: older clips have NULL and 0.
   claude_quiet_s REAL,                          -- seconds since Claude's voice last stopped; 0 while it spoke,
                                                 -- NULL when it had not spoken (or not recorded)
-  claude_echo    INTEGER NOT NULL DEFAULT 0 CHECK (claude_echo IN (0,1))  -- 1: the text matched Claude's own recent words
+  claude_echo    INTEGER NOT NULL DEFAULT 0 CHECK (claude_echo IN (0,1)),  -- 1: the text matched Claude's own recent words
+  -- Where the clip was heard. Added 2026-12-01: older clips are all 'mic'. Desktop clips are what the machine
+  -- played (listener DesktopAudio.cs): the far end of a call, a video, music. They are never run through
+  -- WhoSpoke, and a desktop clip heard as not speech has no percept.
+  source         TEXT    NOT NULL DEFAULT 'mic' CHECK (source IN ('mic','desktop'))
 );
 CREATE INDEX IF NOT EXISTS ix_voice_clips_open  ON voice_clips (identified_at, heard_at);
 CREATE INDEX IF NOT EXISTS ix_voice_clips_seq   ON voice_clips (identified_seq);

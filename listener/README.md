@@ -172,8 +172,14 @@ downloaded models (step 2) are always manual.
   - **Transcribing it.** The stream has its own transcriber and writes `speech` percepts with
     `source` `desktop`. A voice the home-trained candidate knows is named (the far end of a call);
     any other voice is `other`. It is never named as you or Claude, and never answered.
-  - **What is skipped.** A clip YAMNet does not hear as speech (music with words in it) is not kept,
-    since a `sight` percept already says what is playing.
+  - **Kept for labelling.** Every desktop clip is kept in `voice_clips` with `source` `desktop`
+    and shows up in VoiceLabeller marked `[desktop]`. That covers the far end of a meeting, where
+    the mic hears only your side, and clean speech and not-speech for the gate. Labelled desktop
+    clips train the voice and gate layers the same way mic clips do. `voice-check` trains on them
+    but does not replay them, because the daemon never runs them through WhoSpoke.
+  - **Not speech.** A clip YAMNet does not hear as speech (music with words in it), noise text, or
+    a clip with no words gets no percept, since a `sight` percept already says what is playing.
+    Its clip is still kept, with no percept, named `d<time>.wav`.
   - **Mic echo.** Keep the mic's own audio enhancements on: they take the machine's sound out of
     what the mic hears. Whatever comes through anyway is dropped. A mic clip counts as the machine
     when at least `DesktopEchoShare` (0.6) of its word pairs are what the machine said in the
@@ -295,7 +301,7 @@ key name from .NET's `Keys` list, such as `"Ctrl+Alt+F12"`.
 ## Voice identification: clips and the labelling window
 
 Stage 1 of teaching the listener whose voice is whose from your own corrections. Every speech percept's
-clip is now kept, as a 16 kHz mono 16-bit WAV, so raw audio does reach disk -- about 115 MB per hour
+clip, from the mic or from desktop audio (`voice_clips.source`), is now kept, as a 16 kHz mono 16-bit WAV, so raw audio does reach disk -- about 115 MB per hour
 of speech, under `clips\yyyy-MM-dd\<percept id>.wav` beside the listener (`ClipFolder` to move it).
 Each clip gets a row in `voice_clips` (heard text, duration), its home-built voiceprint in
 `voice_prints` (below), and, before anyone labels it, a guess from each candidate in `voice_guesses`:

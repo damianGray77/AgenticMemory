@@ -22,6 +22,9 @@ namespace Listener;
 /// live guess kept as "not speech". Clips under one second get a print for the gate but no voice guess.
 /// Each clip also records what WhoSpoke needs to know about Claude's own voice when it was heard (claude_quiet_s,
 /// claude_echo), so Listener.exe voice-check can replay the speaking-window rules on it later.
+/// What the machine plays (desktop audio) is kept too (SaveDesktop), with source 'desktop': the far end of a call the
+/// mic only half hears, and clean speech and not-speech for the gate. Labelled, it trains both layers like a mic clip;
+/// a desktop clip heard as not speech has no percept (what is playing is already a 'sight' percept).
 /// Older rows also hold the guesses of the retired WeSpeaker candidates (wespeaker-enrolled, -learned, -trained) and
 /// WeSpeaker's voiceprint in voice_clips.voiceprint; nothing reads or writes them any more.
 /// Labelling happens in VoiceLabeller.exe. Unlabelled clips and their files go at the retention age (Prune).
@@ -62,8 +65,10 @@ public sealed class ClipStore
     DateTime _audioDroppedAt = DateTime.MinValue;   // DropCheckedAudio runs hourly in the training loop
     readonly Action<string> _log;
     readonly bool _claudeColumns;   // voice_clips has claude_quiet_s and claude_echo (a database older than them does not)
+    readonly bool _sourceColumn;    // voice_clips has source (older databases do not: desktop clips are not kept there)
 
-    ClipStore(SqliteConnection db, object gate, string folder, double scoreShare, double checkedAudioHours, bool claudeColumns, Action<string> log)
+    ClipStore(SqliteConnection db, object gate, string folder, double scoreShare, double checkedAudioHours, bool claudeColumns,
+        bool sourceColumn, Action<string> log)
     {
         _db = db;
         _gate = gate;
@@ -71,6 +76,7 @@ public sealed class ClipStore
         _scoreShare = scoreShare;
         _checkedAudioHours = checkedAudioHours;
         _claudeColumns = claudeColumns;
+        _sourceColumn = sourceColumn;
         _log = log;
     }
 
@@ -91,8 +97,11 @@ public sealed class ClipStore
         if (!claudeColumns)
             log("Clip store: voice_clips has no claude_quiet_s/claude_echo columns yet (apply claude_memory_schema.sql); " +
                 "clips are kept without them, and voice-check cannot replay the speaking window on them.");
+        var sourceColumn = HasColumn(db, gate, "source");
+        if (!sourceColumn)
+            log("Clip store: voice_clips has no source column yet (apply claude_memory_schema.sql); desktop audio is not kept for labelling.");
         Directory.CreateDirectory(folder);
-        var store = new ClipStore(db, gate, folder, scoreShare, checkedAudioHours, claudeColumns, log);
+        var store = new ClipStore(db, gate, folder, scoreShare, checkedAudioHours, claudeColumns, sourceColumn, log);
         log($"Clip store: clips to {folder}, 1 in {(scoreShare > 0 ? 1 / scoreShare : 0):0.#} a score clip" +
             $"{(checkedAudioHours >= 0 ? $", audio deleted {checkedAudioHours:0.#} h after a clip is identified and its text checked" : "")}.");
         return store;
@@ -105,6 +114,17 @@ public sealed class ClipStore
             using var cmd = db.CreateCommand();
             cmd.CommandText = "SELECT count(*) FROM pragma_table_info('voice_clips') WHERE name IN ('claude_quiet_s', 'claude_echo')";
             return Convert.ToInt32(cmd.ExecuteScalar()) == 2;
+        }
+    }
+
+    static bool HasColumn(SqliteConnection db, object gate, string column)
+    {
+        lock (gate)
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT count(*) FROM pragma_table_info('voice_clips') WHERE name = @name";
+            cmd.Parameters.AddWithValue("@name", column);
+            return Convert.ToInt32(cmd.ExecuteScalar()) == 1;
         }
     }
 
@@ -214,24 +234,36 @@ public sealed class ClipStore
     /// </summary>
     public void Save(long perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live,
         ClaudeVoice claude) =>
-        Save((long?)perceptId, heardAt, text, speech, homePrint, live, claude);
+        Save((long?)perceptId, heardAt, text, speech, homePrint, live, claude, desktop: false);
 
     /// <summary>Keeps a clip heard as a sound, not speech, before any voice was named for it (the speech gate turned it
     /// away, or its text was a known hallucination): its sound percept, the speech model's text (for labelling only), the
     /// home-built print, the home-trained guess and the gate's, so labelling it can still correct the gate.</summary>
     public void SaveNotSpeech(long perceptId, string heardAt, string text, float[] speech, ClaudeVoice claude) =>
-        Save(perceptId, heardAt, text, speech, HomePrint(speech), null, claude);
+        Save(perceptId, heardAt, text, speech, HomePrint(speech), null, claude, desktop: false);
+
+    /// <summary>
+    /// Keeps a clip of what the machine played (desktop audio), with source 'desktop'. perceptId: its speech percept, or
+    /// null when it was heard as not speech (no words, noise text, or no Speech among the sound tagger's labels). live:
+    /// the tag stored in percepts.speaker, or null for not speech. Claude's own voice is never in desktop audio, so the
+    /// speaking-window columns say nothing (NULL and 0). Not kept on a database without voice_clips.source.
+    /// </summary>
+    public void SaveDesktop(long? perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live)
+    {
+        if (_sourceColumn) Save(perceptId, heardAt, text, speech, homePrint ?? HomePrint(speech), live, new ClaudeVoice(null, false), desktop: true);
+    }
 
     void Save(long? perceptId, string heardAt, string text, float[] speech, float[]? homePrint, (string Name, float Score)? live,
-        ClaudeVoice claude)
+        ClaudeVoice claude, bool desktop)
     {
         string? path = null;
         try
         {
             var day = Path.Combine(_folder, heardAt[..10]);
             Directory.CreateDirectory(day);
-            // A clip with no percept is named by when it was kept (n for not speech), unique to the millisecond.
-            var name = perceptId?.ToString() ?? $"n{DateTime.Now:HHmmssfff}-{Random.Shared.Next(1000):000}";
+            // A clip with no percept is named by when it was kept (n for not speech from the mic, d for desktop audio),
+            // unique to the millisecond.
+            var name = perceptId?.ToString() ?? $"{(desktop ? "d" : "n")}{DateTime.Now:HHmmssfff}-{Random.Shared.Next(1000):000}";
             path = Path.Combine(day, $"{name}.wav");
             WriteWav(path, speech);
             var home = homePrint != null ? _homeHead.Guess(homePrint) : null;
@@ -244,11 +276,11 @@ public sealed class ClipStore
                 using var tx = _db.BeginTransaction();
                 using var cmd = _db.CreateCommand();
                 cmd.Transaction = tx;
-                cmd.CommandText = _claudeColumns
-                    ? "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, claude_quiet_s, claude_echo, created_at) " +
-                      "VALUES (@pid, @at, @dur, @path, @text, @score, @quiet, @echo, @at); SELECT last_insert_rowid();"
-                    : "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, created_at) " +
-                      "VALUES (@pid, @at, @dur, @path, @text, @score, @at); SELECT last_insert_rowid();";
+                // Mic clips leave source to its default ('mic'), so this runs on a database without the column.
+                cmd.CommandText = "INSERT INTO voice_clips (percept_id, heard_at, duration_s, wav_path, heard_text, is_score_clip, " +
+                                  (_claudeColumns ? "claude_quiet_s, claude_echo, " : "") + (desktop ? "source, " : "") + "created_at) " +
+                                  "VALUES (@pid, @at, @dur, @path, @text, @score, " +
+                                  (_claudeColumns ? "@quiet, @echo, " : "") + (desktop ? "'desktop', " : "") + "@at); SELECT last_insert_rowid();";
                 cmd.Parameters.AddWithValue("@quiet", (object?)claude.Quiet ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@echo", claude.Echo ? 1 : 0);
                 cmd.Parameters.AddWithValue("@pid", (object?)perceptId ?? DBNull.Value);
@@ -286,7 +318,8 @@ public sealed class ClipStore
         }
         catch (Exception ex)
         {
-            _log($"Clip store: {(perceptId is { } pid ? $"clip for percept {pid}" : "a clip the gate turned away")} not kept: {ex.Message}");
+            _log($"Clip store: {(perceptId is { } pid ? $"clip for percept {pid}" : desktop ? "a desktop clip heard as not speech" : "a clip the gate turned away")} " +
+                 $"not kept: {ex.Message}");
             if (path != null) try { File.Delete(path); } catch { /* best effort */ }
         }
     }
