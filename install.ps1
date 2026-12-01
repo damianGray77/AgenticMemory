@@ -365,7 +365,7 @@ if (-not $SkipFiles -and -not $SkipListener) {
     }
     foreach ($d in @('logs', 'models')) { New-Item -ItemType Directory -Force -Path (Join-Path $ListenerRoot $d) | Out-Null }
     # Source files the listener no longer has (an old install's copy would still be compiled).
-    foreach ($rel in @('src\SpeakerId.cs', 'src\Worker.cs', 'worker-settings.json')) {
+    foreach ($rel in @('src\SpeakerId.cs', 'src\Worker.cs', 'worker-settings.json', 'src\VoiceApproval.cs')) {
         $old = Join-Path $ListenerRoot $rel
         if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old; Write-Item 'removed' $rel }
     }

@@ -14,9 +14,8 @@ namespace Listener;
 /// - choice (PreToolUse on AskUserQuestion, synchronous): an answer goes back as the tool's answers; with none, the
 ///   question shows in the app as usual. While it waits, the question is not on screen, so it waits only as long as
 ///   the daemon can ask it now.
-/// - permission (Notification permission_prompt): reported only; nothing waits. A hook cannot approve while a session is in
-///   auto mode, so a spoken "approve" or "deny" is settled by the daemon with the card's own button in the desktop app
-///   (DesktopDriver, under the rules in VoiceApproval).
+/// - permission (Notification permission_prompt): reported only; nothing waits, and nothing said aloud answers it.
+///   {{USER_NAME}} answers it on the screen.
 /// A stop's answer for a session in the desktop app is typed in there by the daemon, as {{USER_NAME}}'s own turn; the hook
 /// sees the session move on and lets go. It hands an answer back itself only when typing it failed, or for a terminal.
 /// Only attended sessions (CLAUDE_CODE_SESSION_ATTENDED=1: the desktop app, an interactive terminal) wait for an

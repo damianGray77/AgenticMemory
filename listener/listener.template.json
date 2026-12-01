@@ -61,8 +61,5 @@
   "ClipCheckedAudioHours": 24,
   "ClipRetentionDays": 30,
   "ResponderTools": "",
-  "DesktopControlEnabled": true,
-  "ApprovalVoiceBar": 0.85,
-  "ApprovalWindowMinutes": 30,
-  "ApprovalBareSeconds": 180
+  "DesktopControlEnabled": true
 }
