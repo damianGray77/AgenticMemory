@@ -189,6 +189,16 @@ downloaded models (step 2) are always manual.
   are recorded apart and summed, so the stream knows which part came from other programs. With no
   process loopback, the stream falls back to the default output as a whole, the listener's own
   voice in it but not apart.
+  - **Mixers are left out.** A mixer such as Elgato Wave Link plays the mic back to the
+    headphones, so with it recorded your own voice came in as the machine. Its wake word was
+    ignored as the machine's, the mic's real copy was dropped as its echo, and nothing was
+    answered. It also plays every other program a second time. The first program in
+    `DesktopLeaveOut` that is running (by default the same mixers as `PlayingIgnore`) is left out
+    of the stream. Windows leaves out one program per stream, so while a mixer runs the stream is
+    one recording of every other program, the listener's own voice in it but not apart, as on the
+    whole-device fallback. A mixer that starts, restarts or quits restarts the stream within
+    about 15 s. On one machine with Wave Link, the stream with nothing playing went from the
+    room's sound (-25 to -55 dBFS) to silence, and other programs' sound still came through.
   - **Transcribing it.** The stream goes through the same transcription pass and the same code as
     the mic. Both streams use the same quiet-speech lift, speaker-turn splits, speech cleanup,
     hotwords and speech gate, and their clips go through the same handlers (`Heard`,

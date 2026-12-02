@@ -33,6 +33,7 @@
   "DndHotkey": "Ctrl+Alt+Shift+D",
   "DesktopAudioEnabled": true,
   "DesktopEchoShare": 0.6,
+  "DesktopLeaveOut": [ "Elgato.WaveLink", "voicemeeter", "voicemeeterpro", "voicemeeter8", "voicemeeter8x64" ],
   "TtsVoice": 9,
   "TtsEngine": "kokoro",
   "XttsVoice": "Maja Ruoho",

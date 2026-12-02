@@ -249,10 +249,12 @@ if (args.Length >= 1 && args[0].Equals("desktop-test", StringComparison.OrdinalI
     using (var desktop = await DesktopAudio.StartAsync((all, others) =>
            {
                lock (got) { got.AddRange(all); if (others != null) gotOthers.AddRange(others); }
-           }))
+           }, config.DesktopLeaveOut))
     {
         Console.WriteLine(desktop.HearsOwnApart
             ? "Process loopback: everything the machine plays, this listener's own sound included and heard apart."
+            : desktop.LeftOut != null
+            ? $"Process loopback: every program but the mixer {desktop.LeftOut}; this listener's own sound is in it, not apart."
             : "Whole-device loopback of the default output (no process loopback here): the listener's own sound is in it, not apart.");
         // A file played from this process, to show the listener's own sound is heard: "all" has it, "other programs" not.
         using var player = playFile != null ? new System.Media.SoundPlayer(playFile) : null;
@@ -1808,10 +1810,12 @@ if (config.DesktopAudioEnabled)
                     else if (Volatile.Read(ref speaking) || (DateTime.Now - lastSpokeAt).TotalSeconds < 0.5) ownAudibleAt = DateTime.Now;
                     else HearMachine(samples);
                     desktopTranscriber.Add(samples);
-                });
+                }, config.DesktopLeaveOut);
                 Volatile.Write(ref desktopHearing, true);
                 Log(desktop.HearsOwnApart
                     ? "Desktop audio: hearing what the machine plays (every program, the listener's own voice included), straight from it."
+                    : desktop.LeftOut != null
+                    ? $"Desktop audio: hearing every program but the mixer {desktop.LeftOut}, which plays the mic back; the listener's own voice is in it, not apart."
                     : "Desktop audio: hearing the default output as a whole (no process loopback here), the listener's own voice included.");
                 await Task.WhenAny(desktop.Stopped, Task.Delay(Timeout.Infinite, desktopCancel.Token));
                 if (desktop.Stopped.IsFaulted) Log($"Desktop audio stopped: {desktop.Stopped.Exception?.InnerException?.Message}");
@@ -2024,6 +2028,10 @@ sealed class Config
     /// <summary>A mic clip is the machine coming back through the speakers when at least this share of its word pairs is
     /// what the machine said in the last half minute.</summary>
     public double DesktopEchoShare { get; set; } = 0.6;
+    /// <summary>Mixers that play the mic back to the headphones, by process name (no .exe): the first one running is left
+    /// out of desktop audio. With Elgato Wave Link in, the speaker's own voice was heard as the machine, the wake word
+    /// was ignored as the machine's, and the mic's real copy was dropped as its echo. Empty: every program is heard.</summary>
+    public string[] DesktopLeaveOut { get; set; } = ["Elgato.WaveLink", "voicemeeter", "voicemeeterpro", "voicemeeter8", "voicemeeter8x64"];
 
     // ---- Tools only this machine has (empty by default; set in listener.json) ----
     /// <summary>Added to the voice brain's instructions: quick read-only lookups this machine offers, such as a
