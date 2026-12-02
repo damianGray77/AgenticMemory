@@ -11,6 +11,11 @@ namespace Listener;
 /// - Process loopback first, twice: everything every other program plays, on whichever output it plays, and this
 ///   process tree's own sound (Claude's voice), summed into one stream. Kept apart until summed, so the caller is told
 ///   which part was the other programs (<see cref="HearsOwnApart"/>). A headset plugged in mid-call changes nothing.
+/// - Process loopback once, every program but a mixer, while a mixer named in leaveOut runs (Elgato Wave Link): a mixer
+///   plays the mic back to the headphones, so with it in, the speaker is heard as the machine, the wake word is ignored
+///   and the mic's real copy is dropped as its echo; it also plays every program a second time. Windows leaves out one
+///   process tree per stream, so the listener's own voice is in this one too, not apart. A mixer starting, restarting
+///   or quitting stops the recording (Stopped faults), for the caller to start it again around the mixer as it is now.
 /// - Whole-device loopback of the default output when Windows offers no process loopback: the listener's own voice is
 ///   in it too, but not apart.
 /// Windows sends no packets while nothing plays, and the transcriber only moves on as samples arrive (its pause and
@@ -23,8 +28,11 @@ public sealed class DesktopAudio : IDisposable
     readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly Thread _thread;
 
-    DesktopAudio(Action<float[], float[]?> onAudio, int rate)
+    readonly IReadOnlyList<string> _leaveOut;
+
+    DesktopAudio(Action<float[], float[]?> onAudio, IReadOnlyList<string> leaveOut, int rate)
     {
+        _leaveOut = leaveOut;
         _thread = new Thread(() => Capture(onAudio, rate)) { IsBackground = true, Name = "Desktop audio" };
         _thread.Start();
     }
@@ -33,17 +41,35 @@ public sealed class DesktopAudio : IDisposable
     /// loopback can be opened.</summary>
     /// <param name="onAudio">Each block of samples (about 10 ms, or 100 ms of filled-in silence), on the capture thread:
     /// everything the machine played, and the part of it the other programs played (the listener's own sound left out),
-    /// or null when the two cannot be told apart (whole-device loopback).</param>
-    public static async Task<DesktopAudio> StartAsync(Action<float[], float[]?> onAudio, int rate = Transcriber.SampleRate)
+    /// or null when the two cannot be told apart (a mixer left out, or whole-device loopback).</param>
+    /// <param name="leaveOut">Process names (no .exe) of mixers that play the mic back, such as Elgato.WaveLink: the
+    /// first one running is left out of the recording.</param>
+    public static async Task<DesktopAudio> StartAsync(Action<float[], float[]?> onAudio, IReadOnlyList<string>? leaveOut = null,
+        int rate = Transcriber.SampleRate)
     {
-        var desktop = new DesktopAudio(onAudio, rate);
+        var desktop = new DesktopAudio(onAudio, leaveOut ?? [], rate);
         await desktop._started.Task;
         return desktop;
     }
 
     /// <summary>True when the listener's own sound is recorded apart from the other programs' before the two are summed
-    /// (process loopback); false on the whole-device fallback, where they come as one.</summary>
+    /// (process loopback); false with a mixer left out, or on the whole-device fallback, where they come as one.</summary>
     public bool HearsOwnApart { get; private set; }
+
+    /// <summary>The mixer left out of the recording ("Elgato.WaveLink (pid 35456)"), or null when none runs.</summary>
+    public string? LeftOut { get; private set; }
+
+    // The first mixer in leaveOut that is running, as (name, process id), or null. Its children go with it (the tree).
+    (string Name, int Id)? RunningMixer()
+    {
+        foreach (var name in _leaveOut)
+        {
+            var found = Process.GetProcessesByName(name);
+            try { if (found.Length > 0) return (name, found.Min(p => p.Id)); }
+            finally { foreach (var p in found) p.Dispose(); }
+        }
+        return null;
+    }
 
     /// <summary>Completes when recording stops: when disposed, or with a <see cref="MicrophoneException"/> if the output
     /// it records goes away (the whole-device fallback only: process loopback follows the programs, not a device).</summary>
@@ -76,21 +102,37 @@ public sealed class DesktopAudio : IDisposable
                 BlockAlign = sizeof(float),
                 BitsPerSample = 8 * sizeof(float),
             };
+            var mixer = RunningMixer();
             try
             {
-                foreach (var mode in new[] { ExcludeTree, IncludeTree })
+                if (mixer is { } m)
                 {
-                    var client = ProcessLoopbackClient(mode);
+                    // Every program but the mixer's tree, the listener's own voice among them: one stream, nothing apart.
+                    var client = ProcessLoopbackClient(ExcludeTree, m.Id);
                     clients.Add(client);
                     client.Initialize(Shared, Flags, BufferDuration, 0, ref format, IntPtr.Zero);
+                    HearsOwnApart = false;
+                    LeftOut = $"{m.Name} (pid {m.Id})";
                 }
-                HearsOwnApart = true;
+                else
+                {
+                    foreach (var mode in new[] { ExcludeTree, IncludeTree })
+                    {
+                        var client = ProcessLoopbackClient(mode, Environment.ProcessId);
+                        clients.Add(client);
+                        client.Initialize(Shared, Flags, BufferDuration, 0, ref format, IntPtr.Zero);
+                    }
+                    HearsOwnApart = true;
+                }
             }
             catch (Exception) when (!_stop.WaitOne(0))
             {
-                // No process loopback (older Windows, or it refused the format): the default output as a whole.
+                // No process loopback (older Windows, or it refused the format): the default output as a whole, the
+                // mixer's copy of the mic in it too when one plays there.
                 foreach (var client in clients) Marshal.ReleaseComObject(client);
                 clients.Clear();
+                LeftOut = null;
+                mixer = null;
                 enumerator = Activator.CreateInstance(Type.GetTypeFromCLSID(EnumeratorId)!)!;
                 device = ((IMMDeviceEnumerator)enumerator).GetDefaultAudioEndpoint(RenderFlow, ConsoleRole);
                 var iid = typeof(IAudioClient).GUID;
@@ -119,9 +161,22 @@ public sealed class DesktopAudio : IDisposable
             var waiting = captures.Select(_ => new List<float>()).ToArray();
             var lastPacket = captures.Select(_ => -fillEvery).ToArray();   // silent until a packet comes
             var lastOut = clock.Elapsed;
+            var mixerCheckEvery = TimeSpan.FromSeconds(5);
+            var mixerCheckedAt = clock.Elapsed;
             var wake = ready.Prepend<WaitHandle>(_stop).ToArray();
             while (WaitHandle.WaitAny(wake, 20) != 0)
             {
+                // A mixer that started, restarted or quit since: the recording no longer leaves out what it should.
+                // Not on the whole-device fallback, which cannot leave anything out.
+                if (_leaveOut.Count > 0 && clock.Elapsed - mixerCheckedAt >= mixerCheckEvery && (mixer != null || HearsOwnApart))
+                {
+                    mixerCheckedAt = clock.Elapsed;
+                    var now = RunningMixer();
+                    if (now?.Id != mixer?.Id)
+                        throw new MicrophoneException(now is { } started2
+                            ? $"{started2.Name} (pid {started2.Id}) is running now; recording again without it"
+                            : $"{mixer!.Value.Name} quit; recording again with every program");
+                }
                 for (var i = 0; i < captures.Count; i++)
                     while (captures[i].GetNextPacketSize() > 0)
                     {
@@ -160,7 +215,8 @@ public sealed class DesktopAudio : IDisposable
         }
         catch (Exception ex)
         {
-            var problem = new MicrophoneException("What the machine plays couldn't be recorded: " + ex.Message, ex);
+            var problem = ex as MicrophoneException
+                          ?? new MicrophoneException("What the machine plays couldn't be recorded: " + ex.Message, ex);
             if (started) _stopped.SetException(problem);
             else _started.SetException(problem);
         }
@@ -175,15 +231,15 @@ public sealed class DesktopAudio : IDisposable
     const int IncludeTree = 0;   // PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE: this process and its children
     const int ExcludeTree = 1;   // PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE: every program but those
 
-    // Process loopback (Windows 10 2004 and later): an IAudioClient on the virtual process-loopback device, for this
-    // process tree's own sound or for every program but it. Activation is asynchronous only; the handler is told when
-    // it is done.
-    static IAudioClient ProcessLoopbackClient(int mode)
+    // Process loopback (Windows 10 2004 and later): an IAudioClient on the virtual process-loopback device, for one
+    // process tree's sound or for every program but it. Activation is asynchronous only; the handler is told when it
+    // is done.
+    static IAudioClient ProcessLoopbackClient(int mode, int processId)
     {
         var parameters = new ActivationParams
         {
             ActivationType = 1,                          // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
-            TargetProcessId = (uint)Environment.ProcessId,
+            TargetProcessId = (uint)processId,
             ProcessLoopbackMode = mode,
         };
         var size = Marshal.SizeOf<ActivationParams>();
