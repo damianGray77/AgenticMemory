@@ -139,6 +139,7 @@
     AddedColumns = @(
         @{ Table = 'voice_clips'; Column = 'claude_quiet_s'; Definition = 'REAL' }
         @{ Table = 'voice_clips'; Column = 'claude_echo';    Definition = 'INTEGER NOT NULL DEFAULT 0 CHECK (claude_echo IN (0,1))' }
+        @{ Table = 'voice_clips'; Column = 'source';         Definition = "TEXT NOT NULL DEFAULT 'mic' CHECK (source IN ('mic','desktop'))" }
         @{ Table = 'transcripts'; Column = 'source_size';    Definition = 'INTEGER NOT NULL DEFAULT 0' }
         @{ Table = 'transcripts'; Column = 'trim_version';  Definition = 'INTEGER NOT NULL DEFAULT 0' }
     )
