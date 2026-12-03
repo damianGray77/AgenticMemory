@@ -468,6 +468,15 @@ as: a voice or not, and its words Clear, Unclear or None. Select a run (shift/ct
 *Identified* view lets you relabel or un-identify; the candidates retrain from the stored prints
 within a minute. The ratings line at the bottom shows each candidate's trust and count.
 
+**Suggest cuts** asks the listener where the selected clip's voice changes and puts a cut at each place
+(`Listener.exe suggest-cuts`: a one-second window slid along the clip, each named by the `home-trained` candidate, a
+cut wherever the name changes). It takes under a second: the running listener keeps its trained candidate on disk (`clips\home-trained.head`,
+rewritten each time the labels change), and the button reads that. With no such file, or one over a day old, it trains
+the candidate from the labels first, which takes about ten seconds. The cuts
+are a start to check by ear, not a verdict: against clips cut by hand it found 27 of 31 cuts within half a second when
+the candidate knew both voices, with about one cut too many per clip. It cannot tell apart a voice it has never been
+taught, and a turn under a second is too short to hear.
+
 A clip with two people in it can be **split** by hand. The strip under the list shows the selected
 clip's sound: click to set where Play starts, double-click to put a cut there (right-click a cut
 to take it out), then **Split**. Each part becomes a clip of its own (`<clip>.p1.wav`, ... beside

@@ -496,11 +496,36 @@ public sealed class ClipStore
     /// and no guess of its own then get one, made before any label of theirs exists, as every guess is. Returns whether
     /// it retrained.
     /// </summary>
-    public bool RefreshHomeHead(bool backfill) =>
-        _homeTag != null && Retrain(_homeHead, ref _homeLabels, HomeModel,
+    public bool RefreshHomeHead(bool backfill)
+    {
+        if (_homeTag == null) return false;
+        var was = _homeLabels;
+        var done = Retrain(_homeHead, ref _homeLabels, HomeModel,
             // Voices are told apart on a second or more: the shorter prints are the gate's.
             "voice_clips c JOIN voice_prints p ON p.clip_id = c.id AND p.describer = @desc AND c.duration_s >= 1", "p.voiceprint", _homeTag, backfill,
             "home-trained candidate", leaveOutNoWords: true);
+        // Kept on disk for LoadHomeHead. A failed write costs suggest-cuts its head start and nothing else.
+        if (_homeLabels != was && _homeHead.Classes.Count > 0)
+            try { _homeHead.Save(HomeHeadFile, _homeTag); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log($"Clip store: could not keep the home-trained candidate on disk: {e.Message}"); }
+        return done;
+    }
+
+    string HomeHeadFile => Path.Combine(_folder, "home-trained.head");
+
+    /// <summary>
+    /// Takes the home-trained candidate as the running listener last trained it (it writes the weights beside the clips
+    /// each time the labels change), instead of training from the labels: a second's work in place of ten. False when
+    /// there is none for this describer, or it is over a day old (no listener has been keeping it): train instead.
+    /// The labels of the last minute may not be in it yet.
+    /// </summary>
+    public bool LoadHomeHead()
+    {
+        if (_homeTag == null) return false;
+        try { if (DateTime.UtcNow - File.GetLastWriteTimeUtc(HomeHeadFile) > TimeSpan.FromDays(1)) return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        return _homeHead.Load(HomeHeadFile, _homeTag);
+    }
 
     /// <summary>RefreshHead for the speech gate: every identified clip with a home-built print, short ones included, as
     /// Speech or Not speech. A cut clip is speech (two voices in it); only Unclear teaches nothing. A person's sound
