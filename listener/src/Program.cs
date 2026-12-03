@@ -389,6 +389,38 @@ if (args.Length >= 3 && args[0].Equals("clip-prints", StringComparison.OrdinalIg
     return;
 }
 
+// "Listener.exe suggest-cuts <database> <clip id>" says where a clip that holds two voices changes from one to the
+// other (CutSuggest.cs), for VoiceLabeller.exe's Suggest cuts button: the window holds no describer and no candidate.
+// It takes the home-trained candidate the daemon keeps on disk (or, with none, trains it from the labels as the daemon
+// does and keeps that), writes nothing to the database, and prints two lines: the
+// cut times in seconds, and the voices in the order heard. Exit 2: no describer, or the candidate is not trained yet;
+// 3: the clip is gone or its audio is.
+if (args.Length >= 3 && args[0].Equals("suggest-cuts", StringComparison.OrdinalIgnoreCase))
+{
+    using var cutsDb = new SqliteConnection($"Data Source={args[1]}");
+    cutsDb.Open();
+    using (var pragma = cutsDb.CreateCommand()) { pragma.CommandText = "PRAGMA busy_timeout = 5000;"; pragma.ExecuteNonQuery(); }
+    var store = ClipStore.Open(cutsDb, new object(), string.IsNullOrWhiteSpace(config.ClipFolder) ? Path.Combine(Root, "clips") : config.ClipFolder,
+        0, -1, Console.Error.WriteLine);
+    if (store == null) { Environment.ExitCode = 2; return; }
+    if (!string.IsNullOrWhiteSpace(config.HomeDescriber)) store.OpenHome(Path.Combine(Root, "models", config.HomeDescriber), onNpu: false);
+    // The running listener keeps its trained candidate on disk: taking that is a second, training here is ten.
+    if (!store.LoadHomeHead()) store.RefreshHomeHead(backfill: false);
+    if (!store.Naming) { Console.Error.WriteLine("The home-trained candidate is not trained yet: no voices to tell apart."); Environment.ExitCode = 2; return; }
+    string? wav;
+    using (var find = cutsDb.CreateCommand())
+    {
+        find.CommandText = "SELECT wav_path FROM voice_clips WHERE id = @id";
+        find.Parameters.AddWithValue("@id", long.Parse(args[2]));
+        wav = find.ExecuteScalar() as string;
+    }
+    if (wav == null || !File.Exists(wav)) { Console.Error.WriteLine("That clip, or its audio, is gone."); Environment.ExitCode = 3; return; }
+    var (cuts, voices) = CutSuggest.Find(ClipStore.ReadWav(wav), w => store.NameTag(store.HomePrint(w)) is { } t ? (t.Guess, t.Score) : null);
+    Console.WriteLine(string.Join(" ", cuts.Select(c => c.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture))));
+    Console.WriteLine(string.Join("|", voices));
+    return;
+}
+
 // "Listener.exe voice-check <database> [--save <file>] [--against <file>]" replays the labelled clips through the
 // speech gate and the naming rules (VoiceCheck.cs) and prints how often each was right. Read only, so it runs alongside
 // the daemon. To judge a change, run the installed build with --save and the new one with --against on the same copy

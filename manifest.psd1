@@ -78,6 +78,7 @@
         'src\SpokenNames.cs'
         'src\Transcriber.cs'
         'src\VoiceCheck.cs'
+        'src\CutSuggest.cs'
         'src\VoiceHead.cs'
         'src\WhoSpoke.cs'
         'src\XttsTokenizer.cs'

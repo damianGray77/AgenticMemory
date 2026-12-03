@@ -49,7 +49,7 @@ enum : int {
     IDC_LIST = 110,
     IDC_WAVE = 111,
     IDC_OWNER = 121, IDC_PLAY, IDC_STOP, IDC_SAVE = 125, IDC_IDENTIFY, IDC_UNIDENTIFY, IDC_NOTSPEECH, IDC_SPLIT,
-    IDC_TEXT = 131, IDC_UNCLEAR, IDC_WORDS, IDC_NOWORDS,
+    IDC_TEXT = 131, IDC_UNCLEAR, IDC_WORDS, IDC_NOWORDS, IDC_SUGGEST,
     IDC_RATINGS = 140,
     IDC_LABEL_SHOW = 150, IDC_LABEL_FROM, IDC_LABEL_TO, IDC_LABEL_OWNER, IDC_LABEL_TEXT,
 };
@@ -74,7 +74,7 @@ constexpr int kMaxCols = 7 + 2 * labels::kMaxModels;
 struct App {
     HINSTANCE inst;
     HWND wnd, filter, refresh, from, to, select, status, list;
-    HWND owner, play, stop, split, save, identify, notspeech, unclear, words, nowords, unidentify, text, ratings, wave;
+    HWND owner, play, stop, split, suggest, save, identify, notspeech, unclear, words, nowords, unidentify, text, ratings, wave;
     bool can_split;                    // the database has voice_splits
     HWND label_show, label_from, label_to, label_owner, label_text;
     HFONT font;
@@ -469,6 +469,7 @@ void play_row(int index) {
 //
 // One selected clip's sound. Click: Play starts there (to the end of that part). Double-click: a cut.
 // Right-click near a cut: remove it. Split turns the cuts into parts, each a clip of its own.
+// Suggest cuts asks the listener where the voice changes and puts a cut at each place: a start, to check by ear.
 
 constexpr UINT_PTR kTimerPlayhead = 2;
 constexpr double kRate = 16000.0;
@@ -496,6 +497,7 @@ double wave_seconds() { return wave.n / kRate; }
 void wave_refresh() {
     if (app.wave) InvalidateRect(app.wave, nullptr, FALSE);
     if (app.split) EnableWindow(app.split, app.can_split && wave.s && wave.ncuts > 0 && !wave.locked);
+    if (app.suggest) EnableWindow(app.suggest, app.can_split && wave.s && !wave.locked && wave_seconds() >= 2 * kMinPart);
 }
 
 void stop_playing() {
@@ -1012,6 +1014,100 @@ int describe_parts(const int64_t* parts, int n) {
     return (int)code;
 }
 
+// Listener.exe suggest-cuts, beside this exe (this window holds no speaker model): where the selected clip's voice
+// changes. Its first line is the cut times in seconds, its second the voices in the order heard. Under a second
+// when the listener has kept its trained candidate on disk; about ten when it has to train one first. Returns its exit code, or -1 when it could not run.
+int ask_for_cuts(int64_t clip_id, char* out, int outn) {
+    out[0] = 0;
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    wchar_t* slash = wcsrchr(exe, L'\\');
+    if (!slash) return -1;
+    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - exe), L"Listener.exe");
+    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) return -1;
+    static wchar_t cmd[2048];
+    swprintf(cmd, 2048, L"\"%ls\" suggest-cuts \"%ls\" %lld", exe, app.db_path, (long long)clip_id);
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOW si = {sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError = nul;   // its log lines
+    si.hStdInput = nullptr;
+    PROCESS_INFORMATION pi = {};
+    BOOL started = CreateProcessW(nullptr, cmd, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!started) {
+        CloseHandle(rd);
+        return -1;
+    }
+    HCURSOR was = SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_WAIT));
+    // Two short lines: read to the end of the pipe (the process closing it), then take its exit code.
+    int at = 0;
+    DWORD got = 0;
+    while (at < outn - 1 && ReadFile(rd, out + at, (DWORD)(outn - 1 - at), &got, nullptr) && got > 0) at += (int)got;
+    out[at] = 0;
+    DWORD code = (DWORD)-1;
+    if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    SetCursor(was);
+    CloseHandle(rd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
+// Suggest cuts: a cut wherever the listener hears the voice change, added to any already there. They are a start:
+// play each part, right-click a cut that is wrong, double-click to add one it missed, then Split.
+void do_suggest() {
+    if (selected_count() != 1 || !wave.s || wave.locked) return;
+    int i = next_selected(-1);
+    if (app.clips.rows[i].id != wave.clip_id) return;
+    swprintf(app.message, 512, L"Listening for a change of voice\x2026");
+    show_status();
+    UpdateWindow(app.status);
+    static char out[4096];
+    int code = ask_for_cuts(wave.clip_id, out, 4096);
+    if (code != 0) {
+        swprintf(app.message, 512,
+                 code == -1  ? L"No Listener.exe beside this window to suggest cuts."
+                 : code == 2 ? L"No cuts suggested: the listener's voice model is not trained yet (or its describer is off)."
+                 : code == 3 ? L"No cuts suggested: this clip's audio is gone."
+                             : L"Listener.exe suggest-cuts failed (exit %d).",
+                 code);
+        show_status();
+        return;
+    }
+    char* line2 = strchr(out, '\n');
+    if (line2) *line2++ = 0;
+    int before = wave.ncuts, offered = 0;
+    for (char* p = out; *p;) {
+        char* end = p;
+        double t = strtod(p, &end);
+        if (end == p) break;
+        ++offered;
+        wave_add_cut(t);
+        p = end;
+    }
+    wchar_t voices[256] = L"";
+    if (line2) {
+        MultiByteToWideChar(CP_UTF8, 0, line2, -1, voices, 255);
+        trim(voices);
+        for (wchar_t* v = voices; *v; ++v)
+            if (*v == L'|') *v = L',';
+    }
+    int added = wave.ncuts - before;
+    if (offered == 0) swprintf(app.message, 512, L"No change of voice found%ls%ls. Double-click the sound to cut it by hand.",
+                               voices[0] ? L": it hears only " : L"", voices);
+    else swprintf(app.message, 512, L"Suggested %d cut%ls (heard: %ls). Play each part, right-click a wrong cut, then Split.",
+                  added, added == 1 ? L"" : L"s", voices);
+    show_status();
+    wave_refresh();
+}
+
 void do_split() {
     if (selected_count() != 1 || !wave.s || wave.ncuts == 0 || wave.locked) return;
     int i = next_selected(-1);
@@ -1212,6 +1308,7 @@ void layout() {
     put(app.play, px(56));
     put(app.stop, px(56));
     put(app.split, px(64));
+    put(app.suggest, px(104));
     x += g;
     put(app.save, px(64));
     put(app.identify, px(92));
@@ -1256,6 +1353,7 @@ void create_controls() {
     app.play = make(L"BUTTON", L"\x25B6 Play", BS_PUSHBUTTON | WS_TABSTOP, IDC_PLAY);
     app.stop = make(L"BUTTON", L"\x25A0 Stop", BS_PUSHBUTTON | WS_TABSTOP, IDC_STOP);
     app.split = make(L"BUTTON", L"\x2702 Split", BS_PUSHBUTTON | WS_TABSTOP | WS_DISABLED, IDC_SPLIT);
+    app.suggest = make(L"BUTTON", L"Suggest cuts", BS_PUSHBUTTON | WS_TABSTOP | WS_DISABLED, IDC_SUGGEST);
     app.wave = make(L"VoiceWave", L"", 0, IDC_WAVE, WS_EX_CLIENTEDGE);
     app.save = make(L"BUTTON", L"Save", BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
     app.identify = make(L"BUTTON", L"Identified \x2713", BS_PUSHBUTTON | WS_TABSTOP, IDC_IDENTIFY);
@@ -1290,7 +1388,7 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_GETMINMAXINFO:
-        ((MINMAXINFO*)lp)->ptMinTrackSize = {px(1190), px(420)};
+        ((MINMAXINFO*)lp)->ptMinTrackSize = {px(1304), px(420)};
         return 0;
     case WM_TIMER:
         if (wp == kTimerNewer && app.db) {
@@ -1354,6 +1452,7 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case IDC_STOP: stop_playing(); break;
         case IDC_SPLIT: do_split(); break;
+        case IDC_SUGGEST: do_suggest(); break;
         case IDC_SAVE: act(labels::kSave); break;
         case IDC_IDENTIFY: act(labels::kIdentify); break;
         case IDC_UNIDENTIFY: act(labels::kUnidentify); break;

@@ -113,6 +113,56 @@ public sealed class VoiceHead
         return true;
     }
 
+    const uint FileMark = 0x31485656;   // "VVH1"
+
+    /// <summary>
+    /// Writes the trained weights to a file (nothing when untrained), so another process can name voices without
+    /// training first: Listener.exe suggest-cuts, which would otherwise spend its ten seconds here. tag names the
+    /// describer whose prints these weights read. Written beside the file and moved over it, so a reader never sees half.
+    /// </summary>
+    public void Save(string path, string tag)
+    {
+        var w = _weights;
+        if (w == null) return;
+        var part = path + "." + Environment.ProcessId + ".part";
+        using (var o = new BinaryWriter(File.Create(part)))
+        {
+            o.Write(FileMark);
+            o.Write(tag);
+            o.Write(w.Dim);
+            o.Write(w.Clips);
+            o.Write(w.Classes.Length);
+            foreach (var c in w.Classes) o.Write(c);
+            foreach (var v in w.W) o.Write(v);
+            foreach (var v in w.B) o.Write(v);
+        }
+        File.Move(part, path, overwrite: true);
+    }
+
+    /// <summary>Takes the weights Save wrote. False, keeping what it had, when there is no such file, it is not whole,
+    /// or it was trained over another describer's prints.</summary>
+    public bool Load(string path, string tag)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            using var i = new BinaryReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+            if (i.ReadUInt32() != FileMark || i.ReadString() != tag) return false;
+            int dim = i.ReadInt32(), clips = i.ReadInt32(), k = i.ReadInt32();
+            if (dim is < 1 or > 65536 || k is < 2 or > 4096) return false;
+            var classes = new string[k];
+            for (var c = 0; c < k; c++) classes[c] = i.ReadString();
+            var w = new float[k * dim];
+            for (var j = 0; j < w.Length; j++) w[j] = i.ReadSingle();
+            var b = new float[k];
+            for (var c = 0; c < k; c++) b[c] = i.ReadSingle();
+            if (i.BaseStream.Position != i.BaseStream.Length) return false;
+            _weights = new Weights(classes, dim, w, b, clips);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     static void Logits(float[] w, float[] b, int k, int dim, float[] x, float[] z)
     {
         for (var c = 0; c < k; c++)
