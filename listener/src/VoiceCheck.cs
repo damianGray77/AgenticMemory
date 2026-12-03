@@ -16,7 +16,9 @@ namespace Listener;
 /// Claude's voice was doing (claude_quiet_s, claude_echo): a clip from before those were recorded is replayed as if
 /// Claude was silent, and one labelled Claude is then left out of the score. Desktop clips (voice_clips.source) are
 /// replayed as the daemon runs them: the same chain, on a WhoSpoke of their own (each stream keeps its own continuity),
-/// with no Claude in them and never answered (WhoSpoke's machine rule).
+/// with no Claude in them and never answered (WhoSpoke's machine rule). A clip marked Voice, no words (a person's
+/// laugh, a cough: voice_no_words) trains the gate as Not speech and the candidate not at all, as the daemon has it,
+/// and is scored as Not speech: it should be turned away, whoever made it.
 ///
 /// Training is deterministic, so the same database gives the same numbers: to judge a change, run the installed build
 /// and the new one on the same copy (--save from one, --against in the other). Any number that got worse is marked,
@@ -27,7 +29,7 @@ public static class VoiceCheck
     const string NotSpeech = "not speech";
 
     sealed record Row(long Id, DateTime At, double Seconds, string Text, string? Owner, bool Part, float[]? Print,
-        double? ClaudeQuiet, bool Echo, bool Desktop);
+        double? ClaudeQuiet, bool Echo, bool Desktop, bool NoWords);
 
     /// <summary>One number: how many of how many, and whether more is better.</summary>
     sealed record Count(string Name, int Of, int In, bool HigherIsBetter)
@@ -61,11 +63,11 @@ public static class VoiceCheck
             var gateHead = new VoiceHead();
             var training = rows.Where(r => r.At.Date != day && r.Owner != null && r.Print != null).ToList();
             // ClipStore.RefreshHomeHead: a second or more, Split and Unclear teach nothing.
-            voiceHead.Train(training.Where(r => r.Seconds >= 1 && !IsAny(r.Owner!, "Split", "Unclear"))
+            voiceHead.Train(training.Where(r => r.Seconds >= 1 && !r.NoWords && !IsAny(r.Owner!, "Split", "Unclear"))
                 .Select(r => (r.Owner!, r.Print!)).ToList());
             // ClipStore.RefreshGate: any length; Not speech or Speech; only Unclear teaches nothing.
             gateHead.Train(training.Where(r => !IsAny(r.Owner!, "Unclear"))
-                .Select(r => (IsAny(r.Owner!, "Not speech") ? "Not speech" : "Speech", r.Print!)).ToList());
+                .Select(r => (r.NoWords || IsAny(r.Owner!, "Not speech") ? "Not speech" : "Speech", r.Print!)).ToList());
             var who = rules();
             var machineWho = rules();   // desktop audio's own continuity, as the daemon keeps it
             var naming = voiceHead.Classes.Count > 0;
@@ -85,7 +87,7 @@ public static class VoiceCheck
                 }
 
                 if (r.Owner == null || IsAny(r.Owner, "Split", "Unclear")) continue;
-                var truth = r.Owner.ToLowerInvariant();
+                var truth = r.NoWords ? NotSpeech : r.Owner.ToLowerInvariant();
                 if (truth == "claude" && r.ClaudeQuiet == null) continue;   // its speaking window was not recorded
                 var isSpeech = truth != NotSpeech;
                 var called = gated || noiseText ? NotSpeech : v!.Value.Speaker;
@@ -161,7 +163,7 @@ public static class VoiceCheck
             "SELECT c.id, c.heard_at, c.duration_s, c.heard_text, CASE WHEN c.identified_at IS NOT NULL THEN c.owner END, " +
             "EXISTS (SELECT 1 FROM voice_splits s WHERE s.part_id = c.id), p.voiceprint, " +
             (claudeColumns ? "c.claude_quiet_s, c.claude_echo, " : "NULL, 0, ") +
-            (sourceColumn ? "c.source = 'desktop' " : "0 ") +
+            (sourceColumn ? "c.source = 'desktop', " : "0, ") + ClipStore.NoWordsSql(db) + " " +
             "FROM voice_clips c LEFT JOIN voice_prints p ON p.clip_id = c.id AND p.describer = @desc ORDER BY c.heard_at, c.id";
         cmd.Parameters.AddWithValue("@desc", homeTag);
         var rows = new List<Row>();
@@ -177,7 +179,8 @@ public static class VoiceCheck
             }
             rows.Add(new Row(r.GetInt64(0), DateTime.ParseExact(r.GetString(1), "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
                 r.GetDouble(2), r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.GetInt64(5) == 1, print,
-                r.IsDBNull(7) ? null : r.GetDouble(7), !r.IsDBNull(8) && r.GetInt64(8) == 1, r.GetInt64(9) == 1));
+                r.IsDBNull(7) ? null : r.GetDouble(7), !r.IsDBNull(8) && r.GetInt64(8) == 1, r.GetInt64(9) == 1,
+                r.GetInt64(10) == 1));
         }
         return rows;
     }

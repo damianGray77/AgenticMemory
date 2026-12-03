@@ -181,8 +181,8 @@ int show(sqlite3* db, labels::Filter f) {
     wprintf(L"%d clips\n", c.count);
     for (int i = 0; i < c.count; ++i) {
         const labels::Row& r = c.rows[i];
-        wprintf(L"  %5lld %ls %5.1fs %ls %ls%ls%ls", (long long)r.id, labels::str(&c, r.heard), r.duration, r.score_clip ? L"S" : L"-",
-                r.identified ? L"I" : L"-", r.words_unclear ? L"W" : L"-", r.desktop ? L"D" : L"-");
+        wprintf(L"  %5lld %ls %5.1fs %ls %ls%ls%ls%ls", (long long)r.id, labels::str(&c, r.heard), r.duration, r.score_clip ? L"S" : L"-",
+                r.identified ? L"I" : L"-", r.words_unclear ? L"W" : L"-", r.desktop ? L"D" : L"-", r.no_words ? L"N" : L"-");
         for (int m = 0; m < c.models; ++m)
             if (r.guess[m] >= 0) wprintf(L" %ls=%ls %.2f", c.model[m], labels::str(&c, r.guess[m]), r.score[m]);
             else wprintf(L" %ls=.", c.model[m]);
@@ -219,6 +219,7 @@ int range(sqlite3* db, const wchar_t* from, const wchar_t* to, const wchar_t* ow
         ch[n].id = c.rows[i].id;
         ch[n].text = nullptr;
         ch[n].words_unclear = false;
+        ch[n].no_words = false;
         if (owner) ch[n].owner = owner;
         else {
             // The home-trained guess is model column 0; capitalised the way the window offers it.
@@ -241,7 +242,7 @@ int range(sqlite3* db, const wchar_t* from, const wchar_t* to, const wchar_t* ow
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && wcscmp(argv[1], L"math") == 0) return math();
     if (argc < 3) {
-        wprintf(L"usage: voiceid_test math | show|label|words|range|own|save|unlabel|split|parts|ratings <db> ...\n");
+        wprintf(L"usage: voiceid_test math | show|label|words|nowords|range|own|save|unlabel|split|parts|ratings <db> ...\n");
         return 2;
     }
     sqlite3* db = nullptr;
@@ -266,6 +267,10 @@ int wmain(int argc, wchar_t** argv) {
         rc = report(labels::apply(db, cmd[0] == L'l' ? labels::kIdentify : labels::kSave, &ch, 1, &o, err, 512), o, err);
     } else if (wcscmp(cmd, L"words") == 0 && argc >= 5) {
         labels::Change ch = {_wtoi64(argv[3]), argv[4], argc > 5 ? argv[5] : nullptr, true};
+        rc = report(labels::apply(db, labels::kIdentify, &ch, 1, &o, err, 512), o, err);
+    } else if (wcscmp(cmd, L"nowords") == 0 && argc >= 5) {
+        // nowords <db> <clip id> <owner>: the owner's voice with no words in it (a laugh, a cough)
+        labels::Change ch = {_wtoi64(argv[3]), argv[4], nullptr, false, true};
         rc = report(labels::apply(db, labels::kIdentify, &ch, 1, &o, err, 512), o, err);
     } else if (wcscmp(cmd, L"range") == 0 && argc >= 6) {
         rc = range(db, argv[3], argv[4], argv[5]);

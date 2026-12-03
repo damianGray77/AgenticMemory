@@ -457,7 +457,13 @@ the change but leaves the clip open. **Not speech** (`Ctrl+N`) marks clips with 
 done: it teaches nothing and is never rated, so muddy speech does not teach that voices are noise.
 **Words unclear** (`Ctrl+W`) identifies the voice in the owner box but marks the words as not known
 (`voice_unclear_text`): the clip teaches the voice candidates, and its text is never taken as
-checked. Changing its text, or un-identifying it, takes the mark off. Select a run (shift/ctrl-click, or From/To times such as
+checked. Changing its text, or un-identifying it, takes the mark off. **Voice, no words** (`Ctrl+L`) is for a
+person's sound with no words in it: a laugh, a cough, a cleared throat (`voice_no_words`). The owner is whoever made
+it: the owner box if it names a voice, else the clip's own label or guess, else the most-labelled person (the status
+line says when it fell back to that). The gate learns the clip as not speech, and the voice candidate leaves it out, so
+it is taught neither as that person's speech nor as background noise. Identifying the clip any other way, or
+un-identifying it, takes the mark off. The **Voice** and **Words** columns show what each identified clip is stored
+as: a voice or not, and its words Clear, Unclear or None. Select a run (shift/ctrl-click, or From/To times such as
 `21:10`) to identify several at once; with the owner box empty, each takes its own prefill. The
 *Identified* view lets you relabel or un-identify; the candidates retrain from the stored prints
 within a minute. The ratings line at the bottom shows each candidate's trust and count.
