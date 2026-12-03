@@ -500,29 +500,46 @@ public sealed class ClipStore
         _homeTag != null && Retrain(_homeHead, ref _homeLabels, HomeModel,
             // Voices are told apart on a second or more: the shorter prints are the gate's.
             "voice_clips c JOIN voice_prints p ON p.clip_id = c.id AND p.describer = @desc AND c.duration_s >= 1", "p.voiceprint", _homeTag, backfill,
-            "home-trained candidate");
+            "home-trained candidate", leaveOutNoWords: true);
 
     /// <summary>RefreshHead for the speech gate: every identified clip with a home-built print, short ones included, as
-    /// Speech or Not speech. A cut clip is speech (two voices in it); only Unclear teaches nothing.</summary>
+    /// Speech or Not speech. A cut clip is speech (two voices in it); only Unclear teaches nothing. A person's sound
+    /// with no words in it (Voice, no words: a laugh, a cough) is Not speech here, whoever made it.</summary>
     public bool RefreshGate(bool backfill) =>
         _homeTag != null && Retrain(_gateHead, ref _gateLabels, GateModel,
             "voice_clips c JOIN voice_prints p ON p.clip_id = c.id AND p.describer = @desc", "p.voiceprint", _homeTag, backfill,
-            "speech gate", $"CASE WHEN c.owner = '{NotSpeech}' THEN '{NotSpeech}' ELSE '{Speech}' END", "'Unclear'");
+            "speech gate", $"CASE WHEN c.owner = '{NotSpeech}' OR {{0}} THEN '{NotSpeech}' ELSE '{Speech}' END", "'Unclear'");
 
-    bool Retrain(VoiceHead head, ref string? signature, string model, string from, string printCol, string? desc, bool backfill, string what,
-        string ownerAs = "c.owner", string teachNothing = "'Split', 'Unclear'")
+    /// <summary>SQL that is true for a clip (alias c) marked Voice, no words: its owner's voice, with no words in it
+    /// (voice_no_words). "0" on a database from before that table. Shared by the daemon and voice-check.</summary>
+    public static string NoWordsSql(SqliteConnection db)
     {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_no_words'";
+        return Convert.ToInt32(cmd.ExecuteScalar()) == 1 ? "EXISTS (SELECT 1 FROM voice_no_words w WHERE w.clip_id = c.id)" : "0";
+    }
+
+    /// <summary>ownerAs may hold {0}, replaced by NoWordsSql. leaveOutNoWords: clips marked Voice, no words teach this
+    /// head nothing (the voice candidate: such a sound is neither its owner's speech nor background noise).</summary>
+    bool Retrain(VoiceHead head, ref string? signature, string model, string from, string printCol, string? desc, bool backfill, string what,
+        string ownerAs = "c.owner", string teachNothing = "'Split', 'Unclear'", bool leaveOutNoWords = false)
+    {
+        string noWords;
+        lock (_gate) noWords = NoWordsSql(_db);
+        ownerAs = string.Format(ownerAs, noWords);
         // owner is NOCASE: a cut clip, and speech nobody could place, teach nothing.
         var labelled = $"FROM {from} WHERE c.identified_at IS NOT NULL AND {printCol} IS NOT NULL AND c.owner IS NOT NULL " +
-                       $"AND c.owner NOT IN ({teachNothing})";
+                       $"AND c.owner NOT IN ({teachNothing})" + (leaveOutNoWords ? $" AND NOT {noWords}" : "");
         var rows = new List<(string Owner, float[] Print)>();
         var changed = false;
         lock (_gate)
         {
             using var cmd = _db.CreateCommand();
             if (desc != null) cmd.Parameters.AddWithValue("@desc", desc);
+            // The no-words marks are part of the labels: marking or unmarking an identified clip retrains too.
             cmd.CommandText = "SELECT count(*) || '|' || coalesce(max(c.identified_at), '') || '|' || " +
-                              "coalesce(sum((c.id % 9973) * (length(c.owner) * 131 + unicode(lower(c.owner)))), 0) " + labelled;
+                              "coalesce(sum((c.id % 9973) * (length(c.owner) * 131 + unicode(lower(c.owner)))), 0) || '|' || " +
+                              $"coalesce(sum(CASE WHEN {noWords} THEN c.id % 9973 + 1 ELSE 0 END), 0) " + labelled;
             var labels = (string)cmd.ExecuteScalar()!;
             if (labels != signature)
             {
@@ -655,7 +672,7 @@ public sealed class ClipStore
                 cmd.CommandText = "DELETE FROM voice_splits WHERE part_id IN (SELECT id FROM voice_clips WHERE identified_at IS NULL AND heard_at < @cutoff)";
                 cmd.ExecuteNonQuery();
             }
-            foreach (var table in new[] { "voice_unclear_text", "voice_prints" })
+            foreach (var table in new[] { "voice_unclear_text", "voice_no_words", "voice_prints" })
             {
                 cmd.CommandText = $"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '{table}'";
                 if (Convert.ToInt32(cmd.ExecuteScalar()) != 1) continue;

@@ -807,6 +807,17 @@ CREATE TABLE IF NOT EXISTS voice_unclear_text (
   marked_at  TEXT    NOT NULL
 );
 
+-- Clips that are a person's voice with no words in it: a laugh, a cough, a
+-- cleared throat (the labelling window's Voice, no words). The clip is
+-- identified and its owner is whoever made the sound, but the speech gate
+-- learns it as Not speech and the voice candidates leave it out (it is neither
+-- that person's speech nor background noise). A row goes when the clip is
+-- identified any other way, or un-identified.
+CREATE TABLE IF NOT EXISTS voice_no_words (
+  clip_id    INTEGER PRIMARY KEY REFERENCES voice_clips(id) ON DELETE CASCADE,
+  marked_at  TEXT    NOT NULL
+);
+
 -- Voiceprints from describers other than the installed one (voice_clips.voiceprint):
 -- the home-built describer (listener\describer, describer.dll) gives each clip of a
 -- second or more its own print, made live or backfilled from the clip's audio. The

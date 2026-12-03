@@ -375,10 +375,11 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
 
     at = swprintf(sql, 4096,
                   L"SELECT c.id, c.heard_at, c.duration_s, c.is_score_clip, c.identified_at IS NOT NULL, "
-                  L"%ls, c.wav_path, c.heard_text, c.corrected_text, c.owner, %ls, %ls",
+                  L"%ls, c.wav_path, c.heard_text, c.corrected_text, c.owner, %ls, %ls, %ls",
                   has_prints(db) ? L"(c.voiceprint IS NOT NULL OR EXISTS (SELECT 1 FROM voice_prints p WHERE p.clip_id = c.id))" : L"c.voiceprint IS NOT NULL",
                   has_unclear_text(db) ? L"EXISTS (SELECT 1 FROM voice_unclear_text u WHERE u.clip_id = c.id)" : L"0",
-                  has_source(db) ? L"c.source = 'desktop'" : L"0");
+                  has_source(db) ? L"c.source = 'desktop'" : L"0",
+                  has_no_words(db) ? L"EXISTS (SELECT 1 FROM voice_no_words w WHERE w.clip_id = c.id)" : L"0");
     for (int m = 0; m < out->models; ++m) at += swprintf(sql + at, 4096 - at, L", g%d.guess, g%d.score", m, m);
     at += swprintf(sql + at, 4096 - at, L" FROM voice_clips c");
     for (int m = 0; m < out->models; ++m)
@@ -403,6 +404,7 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
         r.has_print = (uint8_t)sqlite3_column_int(st.s, 5);
         r.words_unclear = (uint8_t)sqlite3_column_int(st.s, 10);
         r.desktop = (uint8_t)sqlite3_column_int(st.s, 11);
+        r.no_words = (uint8_t)sqlite3_column_int(st.s, 12);
         r.path = st.null(6) ? -1 : intern(out, st.col_text(6));
         r.heard_text = intern(out, st.col_text(7));
         r.corrected = st.null(8) ? -1 : intern(out, st.col_text(8));
@@ -412,7 +414,7 @@ bool load(sqlite3* db, Filter filter, bool newest_first, Clips* out, wchar_t* er
             r.score[m] = 0;
         }
         for (int m = 0; m < out->models; ++m) {
-            int col = 12 + m * 2;
+            int col = 13 + m * 2;
             if (st.null(col)) continue;
             r.guess[m] = intern(out, st.col_text(col));
             r.score[m] = st.null(col + 1) ? 0.0f : (float)sqlite3_column_double(st.s, col + 1);
@@ -474,6 +476,16 @@ bool has_unclear_text(sqlite3* db) {
     Stmt st;
     return st.prepare(db, L"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_unclear_text'") &&
            st.step() == SQLITE_ROW && sqlite3_column_int(st.s, 0) == 1;
+}
+
+bool has_no_words(sqlite3* db) {
+    Stmt st;
+    return st.prepare(db, L"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'voice_no_words'") &&
+           st.step() == SQLITE_ROW && sqlite3_column_int(st.s, 0) == 1;
+}
+
+bool is_voice(const wchar_t* owner) {
+    return owner && owner[0] && !same_name(owner, kNotSpeech) && !same_name(owner, kUnclear) && !same_name(owner, kSplit);
 }
 
 int32_t parts_of(sqlite3* db, int64_t clip_id, int64_t* parts, int32_t max) {
@@ -662,6 +674,12 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
     ok = ok && (!unclear_table ||
                 (mark.prepare(db, L"INSERT INTO voice_unclear_text (clip_id, marked_at) VALUES (?1, ?2) ON CONFLICT (clip_id) DO NOTHING") &&
                  unmark.prepare(db, L"DELETE FROM voice_unclear_text WHERE clip_id = ?1")));
+    // The "voice, no words" mark, the same way.
+    bool no_words_table = has_no_words(db);
+    Stmt wordless, worded;
+    ok = ok && (!no_words_table ||
+                (wordless.prepare(db, L"INSERT INTO voice_no_words (clip_id, marked_at) VALUES (?1, ?2) ON CONFLICT (clip_id) DO NOTHING") &&
+                 worded.prepare(db, L"DELETE FROM voice_no_words WHERE clip_id = ?1")));
     const wchar_t* sql =
         action == kSave
             ? L"UPDATE voice_clips SET owner = coalesce(?2, owner), corrected_text = CASE WHEN ?3 IS NULL THEN corrected_text "
@@ -716,6 +734,11 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
             ++out->skipped;
             continue;
         }
+        // No words in it, but whose voice? Not speech, Unclear and no owner at all name nobody.
+        if (action == kIdentify && ch[i].no_words && (!no_words_table || !is_voice(final_owner))) {
+            ++out->skipped;
+            continue;
+        }
         bool text_changes = ch[i].text && !get.null(3) && wcscmp(ch[i].text, get.col_text(3)) != 0;
         upd.reset();
         upd.i64(1, ch[i].id);
@@ -738,6 +761,17 @@ bool apply(sqlite3* db, Action action, Change* ch, int32_t n, Outcome* out, wcha
                     ok = false;
                     break;
                 }
+            }
+        }
+        // Identified as a voice with no words: marked. Identified any other way, or un-identified: the mark goes.
+        if (no_words_table && action != kSave) {
+            Stmt& m = action == kIdentify && ch[i].no_words ? wordless : worded;
+            m.reset();
+            m.i64(1, ch[i].id);
+            if (&m == &wordless) m.text(2, now);
+            if (m.step() != SQLITE_DONE) {
+                ok = false;
+                break;
             }
         }
         ++out->changed;
@@ -780,13 +814,16 @@ int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max) {
     Stmt st;
     // Right: the guess is the label, or both are "not a known voice" (Other / Not speech, either way round). The gate
     // names no one: it is right when it says Not speech exactly when the label does.
-    if (!st.prepare(db,
-            L"SELECT CASE WHEN lower(?2) = lower(?7) THEN (lower(g.guess) = lower(?4)) = (lower(c.owner) = lower(?4)) "
-            L"ELSE g.guess = c.owner OR (lower(g.guess) IN (lower(?3), lower(?4)) AND lower(c.owner) IN (lower(?3), lower(?4))) END "
+    // A clip marked Voice, no words is Not speech to the gate, and "not a known voice" is as right on it as its owner.
+    const wchar_t* wordless = has_no_words(db) ? L"EXISTS (SELECT 1 FROM voice_no_words w WHERE w.clip_id = c.id)" : L"0";
+    wchar_t sql[1536];
+    swprintf(sql, 1536,
+            L"SELECT CASE WHEN lower(?2) = lower(?7) THEN (lower(g.guess) = lower(?4)) = (lower(c.owner) = lower(?4) OR %ls) "
+            L"ELSE g.guess = c.owner OR (lower(g.guess) IN (lower(?3), lower(?4)) AND (lower(c.owner) IN (lower(?3), lower(?4)) OR %ls)) END "
             L"FROM voice_clips c JOIN voice_guesses g ON g.clip_id = c.id AND g.model = ?2 "
             L"WHERE c.identified_at IS NOT NULL AND g.guessed_at < c.identified_at AND c.owner IS NOT NULL AND c.owner <> '' "
-            L"AND c.owner NOT IN (?5, ?6) ORDER BY c.heard_at DESC, c.id DESC LIMIT ?1"))
-        return 0;
+            L"AND c.owner NOT IN (?5, ?6) ORDER BY c.heard_at DESC, c.id DESC LIMIT ?1", wordless, wordless);
+    if (!st.prepare(db, sql)) return 0;
     for (int32_t i = 0; i < no && n < max; ++i) {
         st.reset();
         st.i64(1, window);

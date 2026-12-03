@@ -15,9 +15,15 @@
 // Not speech marks the selected clips as no voice at all (music, TV, noise): done, a class of its own. Unclear
 // marks speech whose voice cannot be told (too muddy, too far): done, but never trained on or
 // scored. Words unclear identifies the voice in the owner box but marks the words as not known, so
-// the clip teaches the voice candidates while its text is never taken as checked. Un-identify takes any of them back.
+// the clip teaches the voice candidates while its text is never taken as checked. Voice, no words marks a
+// person's sound with no words in it (a laugh, a cough, a cleared throat): the owner is whoever made it (the owner
+// box, else the clip's own guess, else the most-labelled person), the gate learns it as not speech, and the voice
+// candidates leave it out, so it is neither that person's speech nor background noise. Un-identify takes any of them back.
+// The Voice and Words columns show what each identified clip is stored as: a voice or not, and its words Clear,
+// Unclear or None.
 //
-// Keys: Ctrl+Enter identified, Ctrl+N not speech, Ctrl+U unclear, Ctrl+W words unclear, Ctrl+S save, Ctrl+Space play, Esc stop, F5 refresh.
+// Keys: Ctrl+Enter identified, Ctrl+N not speech, Ctrl+U unclear, Ctrl+W words unclear, Ctrl+L voice, no words (a laugh),
+// Ctrl+S save, Ctrl+Space play, Esc stop, F5 refresh.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -43,7 +49,7 @@ enum : int {
     IDC_LIST = 110,
     IDC_WAVE = 111,
     IDC_OWNER = 121, IDC_PLAY, IDC_STOP, IDC_SAVE = 125, IDC_IDENTIFY, IDC_UNIDENTIFY, IDC_NOTSPEECH, IDC_SPLIT,
-    IDC_TEXT = 131, IDC_UNCLEAR, IDC_WORDS,
+    IDC_TEXT = 131, IDC_UNCLEAR, IDC_WORDS, IDC_NOWORDS,
     IDC_RATINGS = 140,
     IDC_LABEL_SHOW = 150, IDC_LABEL_FROM, IDC_LABEL_TO, IDC_LABEL_OWNER, IDC_LABEL_TEXT,
 };
@@ -53,7 +59,7 @@ constexpr int kTrustWindow = 200;   // provisional: the trust rating covers each
 constexpr int kTextChars = 32768;
 
 // What a list column shows.
-enum ColKind : int { kColHeard, kColSecs, kColScore, kColGuess, kColConf, kColOwner, kColText };
+enum ColKind : int { kColHeard, kColSecs, kColScore, kColGuess, kColConf, kColOwner, kColVoice, kColWords, kColText };
 struct Col {
     ColKind kind;
     int slot;   // kColGuess, kColConf: which guess (App::slots)
@@ -63,12 +69,12 @@ struct Col {
 struct Slot {
     int model, fallback;
 };
-constexpr int kMaxCols = 5 + 2 * labels::kMaxModels;
+constexpr int kMaxCols = 7 + 2 * labels::kMaxModels;
 
 struct App {
     HINSTANCE inst;
     HWND wnd, filter, refresh, from, to, select, status, list;
-    HWND owner, play, stop, split, save, identify, notspeech, unclear, words, unidentify, text, ratings, wave;
+    HWND owner, play, stop, split, save, identify, notspeech, unclear, words, nowords, unidentify, text, ratings, wave;
     bool can_split;                    // the database has voice_splits
     HWND label_show, label_from, label_to, label_owner, label_text;
     HFONT font;
@@ -129,6 +135,20 @@ int find_model(const wchar_t* name) {
     return -1;
 }
 
+// What an identified clip is stored as, for the Voice and Words columns (L"" where it does not apply: an open clip, a
+// cut one). Voice: is there a person's voice in it. Words: Clear, Unclear (Words unclear) or None (Voice, no words);
+// blank for Not speech, and for Unclear, where only the voice was in question.
+const wchar_t* voice_cell(const labels::Row& r) {
+    const wchar_t* o = labels::str(&app.clips, r.owner);
+    if (!r.identified || labels::same_name(o, labels::kSplit)) return L"";
+    return labels::same_name(o, labels::kNotSpeech) ? L"No" : L"Yes";
+}
+const wchar_t* words_cell(const labels::Row& r) {
+    const wchar_t* o = labels::str(&app.clips, r.owner);
+    if (!r.identified || !labels::is_voice(o)) return L"";
+    return r.no_words ? L"None" : r.words_unclear ? L"Unclear" : L"Clear";
+}
+
 // The guess a slot shows for a row: its model's, else the stand-in's (fallback = true). False when neither guessed.
 bool slot_guess(const labels::Row& r, int slot, const wchar_t** name, float* score, bool* fallback) {
     const Slot& s = app.slots[slot];
@@ -157,6 +177,8 @@ void column_title(int i, wchar_t* out, int n) {
         at = swprintf(out, n, L"%ls conf.", labels::same_name(model, labels::kLiveModel) ? L"Live" : short_model(model));
         break;
     case kColOwner: at = swprintf(out, n, L"Owner"); break;
+    case kColVoice: at = swprintf(out, n, L"Voice"); break;
+    case kColWords: at = swprintf(out, n, L"Words"); break;
     case kColText: at = swprintf(out, n, L"Text"); break;
     }
     bool down = i == 0 ? app.newest_first : app.sort_down;
@@ -203,6 +225,8 @@ void build_columns() {
         app.cols[n++] = Col{kColConf, s};
     }
     app.cols[n++] = Col{kColOwner, 0};
+    app.cols[n++] = Col{kColVoice, 0};
+    app.cols[n++] = Col{kColWords, 0};
     app.cols[n++] = Col{kColText, 0};
     if (app.sort_col >= n) app.sort_col = 0;
     for (int i = 0; i < n; ++i) {
@@ -213,6 +237,8 @@ void build_columns() {
         case kColGuess: add_column(i, 88, false); break;
         case kColConf: add_column(i, 88, true); break;
         case kColOwner: add_column(i, 100, false); break;
+        case kColVoice: add_column(i, 48, false); break;
+        case kColWords: add_column(i, 60, false); break;
         case kColText: add_column(i, 560, false); break;
         }
         app.columns = i + 1;
@@ -246,6 +272,8 @@ void cell(const labels::Row& r, int col, wchar_t* out, int n) {
         if (slot_guess(r, c.slot, &name, &score, &fallback)) swprintf(out, n, fallback ? L"(%.2f)" : L"%.2f", score);
         break;
     case kColOwner: swprintf(out, n, L"%ls%ls", labels::str(&app.clips, r.owner), r.identified ? L" \x2713" : L""); break;
+    case kColVoice: swprintf(out, n, L"%ls", voice_cell(r)); break;
+    case kColWords: swprintf(out, n, L"%ls", words_cell(r)); break;
     case kColText: {
         const wchar_t* t = labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text);
         int i = 0;
@@ -289,6 +317,8 @@ Key sort_key(const labels::Row& r, const Col& c) {
         else k.num = score;
         break;
     case kColOwner: k.text = labels::str(&app.clips, r.owner); break;
+    case kColVoice: k.text = voice_cell(r); break;
+    case kColWords: k.text = words_cell(r); break;
     case kColText: k.text = labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text); break;
     }
     if (k.text && !k.text[0]) k.blank = true;
@@ -772,6 +802,7 @@ void update_editor() {
     EnableWindow(app.notspeech, n > 0);
     EnableWindow(app.unclear, n > 0);
     EnableWindow(app.words, n > 0);
+    EnableWindow(app.nowords, n > 0);
     EnableWindow(app.unidentify, any_identified);
     EnableWindow(app.text, n == 1);
     if (n == 1) {
@@ -808,9 +839,23 @@ void owner_text(wchar_t* out) {
 
 // `forced` (Not speech, Unclear) identifies every selected clip with that owner, whatever the owner box says.
 // `words_unclear` (Words unclear) marks the words as not known: the voice is, the text is never taken as checked.
-void act(labels::Action action, const wchar_t* forced = nullptr, bool words_unclear = false) {
+// `no_words` (Voice, no words) marks a person's sound with no words in it. Its owner must be a voice: the owner box
+// if it names one, else the clip's own label or guess if that does, else the most-labelled person (most such sounds
+// are the short ones nothing could name, and whose they are is nearly always the person labelled most).
+void act(labels::Action action, const wchar_t* forced = nullptr, bool words_unclear = false, bool no_words = false) {
     int n = selected_count();
     if (n <= 0) return;
+    const wchar_t* usual = nullptr;   // the most-labelled person (names: labels first, most used first)
+    int defaulted = 0;
+    if (no_words) {
+        if (!labels::has_no_words(app.db)) {
+            MessageBoxW(app.wnd, L"This database has no voice_no_words table yet: apply home\\claude_memory_schema.sql (install.ps1 does).",
+                        L"Voice labels", MB_ICONINFORMATION);
+            return;
+        }
+        for (int i = 0; i < app.nnames && !usual; ++i)
+            if (labels::is_voice(app.names[i]) && !labels::same_name(app.names[i], labels::kOther)) usual = app.names[i];
+    }
     if (action != labels::kSave) app.edit_id = 0;   // the editor's text goes in with this action itself
     labels::Change* ch = (labels::Change*)HeapAlloc(GetProcessHeap(), 0, sizeof(labels::Change) * n);
     wchar_t(*own)[labels::kNameChars] = (wchar_t(*)[labels::kNameChars])HeapAlloc(GetProcessHeap(), 0, sizeof(wchar_t) * labels::kNameChars * n);
@@ -828,9 +873,15 @@ void act(labels::Action action, const wchar_t* forced = nullptr, bool words_uncl
         ch[k].text = nullptr;
         ch[k].owner = nullptr;
         ch[k].words_unclear = words_unclear;
+        ch[k].no_words = no_words;
+        own[k][0] = 0;
         if (action != labels::kUnidentify) {
-            if (typed[0]) wcsncpy_s(own[k], labels::kNameChars, typed, _TRUNCATE);
+            if (typed[0] && (!no_words || labels::is_voice(typed))) wcsncpy_s(own[k], labels::kNameChars, typed, _TRUNCATE);
             else prefill(r, own[k]);
+            if (no_words && !labels::is_voice(own[k])) {
+                wcsncpy_s(own[k], labels::kNameChars, usual ? usual : L"", _TRUNCATE);
+                if (usual) ++defaulted;
+            }
             ch[k].owner = own[k];
         }
         ++k;
@@ -838,7 +889,7 @@ void act(labels::Action action, const wchar_t* forced = nullptr, bool words_uncl
     if (n == 1 && action != labels::kUnidentify) {
         editor_text(text, kTextChars);
         ch[0].text = text;
-        if (!typed[0]) {
+        if (no_words ? !own[0][0] : !typed[0]) {
             MessageBoxW(app.wnd, L"Type or choose whose voice this is first.", L"Voice labels", MB_ICONINFORMATION);
             HeapFree(GetProcessHeap(), 0, ch); HeapFree(GetProcessHeap(), 0, own); HeapFree(GetProcessHeap(), 0, rows);
             return;
@@ -892,10 +943,12 @@ void act(labels::Action action, const wchar_t* forced = nullptr, bool words_uncl
             if (action == labels::kUnidentify) {
                 r.identified = 0;
                 r.words_unclear = 0;
+                r.no_words = 0;
             } else {
                 if (ch[j].owner && ch[j].owner[0]) r.owner = labels::intern(&app.clips, ch[j].owner);
                 if (action == labels::kIdentify && r.owner >= 0) r.identified = 1;
                 if (ch[j].words_unclear && r.owner >= 0) r.words_unclear = 1;
+                if (action == labels::kIdentify) r.no_words = ch[j].no_words && r.owner >= 0;
                 if (ch[j].text) {
                     const wchar_t* before = labels::str(&app.clips, r.corrected >= 0 ? r.corrected : r.heard_text);
                     if (!ch[j].words_unclear && wcscmp(ch[j].text, before) != 0) r.words_unclear = 0;
@@ -917,11 +970,13 @@ void act(labels::Action action, const wchar_t* forced = nullptr, bool words_uncl
         const wchar_t* verb = forced && labels::same_name(forced, labels::kUnclear) ? L"Marked unclear:"
                               : forced                                           ? L"Marked not speech:"
                               : words_unclear                                    ? L"Identified (words unclear)"
+                              : no_words                                         ? L"Identified (voice, no words)"
                               : action == labels::kIdentify                      ? L"Identified"
                               : action == labels::kSave                          ? L"Saved"
                                                                                  : L"Un-identified";
         int at = swprintf(app.message, 512, L"%ls %d clip%ls", verb, o.changed, o.changed == 1 ? L"" : L"s");
         if (o.skipped) at += swprintf(app.message + at, 512 - at, L", skipped %d (no owner)", o.skipped);
+        if (defaulted) swprintf(app.message + at, 512 - at, L"; %d as %ls (no voice named: the most-labelled person)", defaulted, usual);
         fill_names();
         show_ratings();
         if (drop) select_only(lowest < app.clips.count ? lowest : app.clips.count - 1);
@@ -1163,6 +1218,7 @@ void layout() {
     put(app.notspeech, px(92));
     put(app.unclear, px(72));
     put(app.words, px(108));
+    put(app.nowords, px(122));
     put(app.unidentify, px(92));
     y += h + g;
     x = m;
@@ -1206,6 +1262,7 @@ void create_controls() {
     app.notspeech = make(L"BUTTON", L"Not speech", BS_PUSHBUTTON | WS_TABSTOP, IDC_NOTSPEECH);
     app.unclear = make(L"BUTTON", L"Unclear", BS_PUSHBUTTON | WS_TABSTOP, IDC_UNCLEAR);
     app.words = make(L"BUTTON", L"Words unclear", BS_PUSHBUTTON | WS_TABSTOP, IDC_WORDS);
+    app.nowords = make(L"BUTTON", L"Voice, no words", BS_PUSHBUTTON | WS_TABSTOP, IDC_NOWORDS);
     app.unidentify = make(L"BUTTON", L"Un-identify", BS_PUSHBUTTON | WS_TABSTOP, IDC_UNIDENTIFY);
     app.label_text = make(L"STATIC", L"Text", 0, IDC_LABEL_TEXT);
     app.text = make(L"EDIT", L"", ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, IDC_TEXT, WS_EX_CLIENTEDGE);
@@ -1233,7 +1290,7 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_GETMINMAXINFO:
-        ((MINMAXINFO*)lp)->ptMinTrackSize = {px(1060), px(420)};
+        ((MINMAXINFO*)lp)->ptMinTrackSize = {px(1190), px(420)};
         return 0;
     case WM_TIMER:
         if (wp == kTimerNewer && app.db) {
@@ -1303,6 +1360,7 @@ LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_NOTSPEECH: act(labels::kIdentify, labels::kNotSpeech); break;
         case IDC_UNCLEAR: act(labels::kIdentify, labels::kUnclear); break;
         case IDC_WORDS: act(labels::kIdentify, nullptr, true); break;
+        case IDC_NOWORDS: act(labels::kIdentify, nullptr, false, true); break;
         }
         return 0;
     }
@@ -1418,6 +1476,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         {FCONTROL | FVIRTKEY, 'N', IDC_NOTSPEECH},
         {FCONTROL | FVIRTKEY, 'U', IDC_UNCLEAR},
         {FCONTROL | FVIRTKEY, 'W', IDC_WORDS},
+        {FCONTROL | FVIRTKEY, 'L', IDC_NOWORDS},
         {FCONTROL | FVIRTKEY, 'S', IDC_SAVE},
         {FCONTROL | FVIRTKEY, VK_SPACE, IDC_PLAY},
         {FVIRTKEY, VK_ESCAPE, IDC_STOP},

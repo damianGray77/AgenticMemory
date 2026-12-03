@@ -1,6 +1,7 @@
 // labels_store: the labelling window's database half, with no UI in it (so a console test can
 // drive exactly what the window does). It reads and writes the voice tables of the claude_memory
-// database (schema: home\claude_memory_schema.sql): voice_clips, voice_guesses, voice_splits, voice_unclear_text.
+// database (schema: home\claude_memory_schema.sql): voice_clips, voice_guesses, voice_splits, voice_unclear_text,
+// voice_no_words.
 //
 // The database is shared with the running listener and with Claude sessions, in WAL mode: every
 // write is one short BEGIN IMMEDIATE transaction under a 5 s busy timeout, and a busy database is
@@ -53,6 +54,7 @@ struct Row {
     uint8_t has_print;
     uint8_t words_unclear;   // the speaker is known but the words are not (voice_unclear_text)
     uint8_t desktop;         // heard from what the machine played, not the mic (voice_clips.source = 'desktop')
+    uint8_t no_words;        // the owner's voice, but no words in it: a laugh, a cough (voice_no_words)
 };
 
 // UTF-16 strings, each NUL-terminated, packed end to end.
@@ -76,11 +78,15 @@ struct Clips {
 // What to do to one clip. owner null = keep the clip's owner; text null = keep its text.
 // words_unclear: Save or Identify marks the words as not known (the voice is; voice_unclear_text). Without it,
 // a text that changes the clip's words clears that mark, and Un-identify always does.
+// no_words: Identify marks the clip as the owner's voice with no words in it (voice_no_words); the owner must be
+// a voice (not Not speech, Unclear or Split), or the clip is skipped. Any other Identify, and Un-identify, clears
+// that mark; Save leaves it as it is.
 struct Change {
     int64_t id;
     const wchar_t* owner;
     const wchar_t* text;
     bool words_unclear;
+    bool no_words;
 };
 
 enum Action { kSave = 0, kIdentify = 1, kUnidentify = 2 };
@@ -138,11 +144,16 @@ bool read_wav(const wchar_t* path, int16_t** samples, int32_t* n, wchar_t* err, 
 void free_wav(int16_t* samples);
 // True when the database has the voice_unclear_text table (older schemas do not: no Words unclear there).
 bool has_unclear_text(sqlite3* db);
+// True when the database has the voice_no_words table (older schemas do not: no Voice, no words there).
+bool has_no_words(sqlite3* db);
+// True for an owner that names a voice: not empty, and not Not speech, Unclear or Split. Other is a voice.
+bool is_voice(const wchar_t* owner);
 
 // Trust ratings of every model with guesses, each over the last `window` labelled clips it guessed on before
 // they were labelled (every guess is made before its label, so each one is an honest test). Split and Unclear
 // clips are not counted. Other and Not speech count as one answer, "not a known voice": either guess is right
-// for either label.
+// for either label. A clip marked Voice, no words is Not speech to the gate; a candidate is right on it with its
+// owner's name or with "not a known voice".
 int32_t ratings(sqlite3* db, int32_t window, Rating* out, int32_t max);
 
 // Local time as 'YYYY-MM-DD HH:MM:SS'.
