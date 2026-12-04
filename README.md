@@ -31,11 +31,17 @@ few rows of configuration (see [What's in the database](#whats-in-the-database))
  └─ SessionEnd ───► archive_transcripts.ps1   capture the finished transcript
                     session_close.sh          (optional) mark the session row completed
 
- Scheduled (optional)
- └─ Task ClaudeMemoryConsolidation           every 3 h: `claude -p /consolidate-memory-db` promotes or
-                                             dismisses notes, merges duplicates, confirms memories
-                                             against transcripts, resolves behaviours, writes the digest
+ Scheduled (on by default)
+ ├─ Task ClaudeMemoryConsolidation           every 3 h at :07: `claude -p /consolidate-memory-db` promotes
+ │                                           or dismisses notes, merges duplicates, confirms memories
+ │                                           against transcripts, resolves behaviours, writes the digest
+ └─ Task ClaudeReflection                    every 3 h at :37, once a day: `claude -p /reflect` re-reads
+                                             recent work and writes one reflection that the next
+                                             session's boot prints
 ```
+
+Consolidation and reflection are what turn a pile of session notes into memory that later sessions
+can use, so the installer sets both up unless told not to.
 
 The consolidation pass never writes tables directly. It calls procedures (`CALL sp_promote_note(...)`
 and 20 others) that `memdb` implements: each runs in one transaction and enforces a kill switch,
@@ -84,15 +90,17 @@ compatibility helpers (`LEFT`, `LOCATE`, `DATE_FORMAT`, `TIMESTAMPDIFF`, `REGEXP
 | `home/skills/memory/` | `~/.claude/skills/memory/` | `/memory` skill + `mem.ps1`, the only write path |
 | `home/skills/recall/` | `~/.claude/skills/recall/` | `/recall` skill |
 | `home/skills/consolidate-memory-db/` | `~/.claude/skills/consolidate-memory-db/` | The consolidation pass |
+| `home/skills/reflect/` | `~/.claude/skills/reflect/` | The daily reflection pass |
 | `home/skills/dwell/` | `~/.claude/skills/dwell/` | `/dwell` skill: one unhurried moment of idle time, run as `/loop /dwell` in a session of its own |
-| `consolidator-runner/` | `C:\Tools\consolidator\` | Headless runner for the scheduled task + its scoped permissions |
-| `listener/` | `C:\Tools\listener\` | The voice listener daemon (C#), and its voice identification library and labelling window (`voiceid/`, C++); see `listener/README.md` |
+| `consolidator-runner/` | `C:\Tools\consolidator\` | Headless runner for the consolidation task + its scoped permissions |
+| `reflector-runner/` | `C:\Tools\reflector\` | Headless runner for the reflection task + its scoped permissions |
+| `listener/` | `C:\Tools\listener\` | **Optional, off by default** (`-WithListener`). The voice listener daemon (C#), and its voice identification library and labelling window (`voiceid/`, C++); see `listener/README.md` |
 | `db/seed.sql` | the database | Reference queries, consolidation config, evidence weight scale |
 | `install.ps1` | | Builds memdb, renders the templates, creates the database, wires the hooks |
 | `tools/export-from-live.ps1` | | Refreshes this repo from a live install |
 | `manifest.psd1` | | The file list both scripts share |
 
-Files under `home/`, `consolidator-runner/` and `db/seed.sql` are **templates**: paths and the
+Files under `home/`, `consolidator-runner/`, `reflector-runner/` and `db/seed.sql` are **templates**: paths and the
 user's name appear as `{{TOKENS}}` that `install.ps1` fills in.
 
 ## What's in the database
@@ -107,33 +115,108 @@ work. The database file is never committed (`*.db` is git-ignored).
 
 - Windows 10 (1903 or later) or Windows 11, with Windows PowerShell 5.1 (built in)
 - **Git for Windows**, for Git Bash: the boot hook and the scanner are bash scripts
-- **Claude Code**
+- **Claude**: the desktop app (its Code tab) or Claude Code in a terminal, for everyday work
+- **The `claude` command-line program**, installed on its own and signed in once. The scheduled
+  consolidation and reflection tasks run it while nobody is watching, and they cannot use the copy
+  that lives inside the desktop app
 - Optional: `svn` on the PATH, so boot can match projects by repository UUID wherever they are checked out
-- Optional, for the voice listener: the **.NET 10 SDK**; and for its voice identification (`voiceid.dll` and
-  the `VoiceLabeller.exe` labelling window), **Visual Studio or the Build Tools with "Desktop development with C++"**
-- Optional, for the voice listener: the **.NET 10 SDK**; and for its voice identification (`voiceid.dll`, the
-  `VoiceLabeller.exe` labelling window), **Visual Studio or the Build Tools with "Desktop development with C++"**
+- Optional, only for the voice listener: the **.NET 10 SDK**; and for its voice identification
+  (`voiceid.dll`, the `VoiceLabeller.exe` labelling window), **Visual Studio or the Build Tools with
+  "Desktop development with C++"**
 
-## Install
+## Install, step by step
 
-1. Install Git for Windows and Claude Code.
-2. Clone this repo anywhere:
-   ```
-   git clone https://github.com/damianGray77/AgenticMemory.git
-   cd AgenticMemory
-   ```
-3. Run the installer from a normal PowerShell window:
-   ```
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -UserName "Alex"
-   ```
-4. Start a **new** Claude Code session. Its context should open with `=== SESSION: <n> ===` and
-   the boot sections. If it doesn't, see [Troubleshooting](#troubleshooting).
-5. Register your projects so boot can recognise them and the code index gets built:
-   ```
-   bash ~/.claude/claude_scanner.sh onboard <slug> '<Name>' 'C:/path/to/project'
-   bash ~/.claude/claude_scanner.sh deps <slug>
-   ```
-6. Optional, recommended: turn on the 3-hourly consolidation pass (below).
+No programming needed. Each step says what to paste and what you should see. Where a step says
+**open PowerShell**: click Start, type `PowerShell`, and click **Windows PowerShell**. To paste
+into it, right-click inside the window, then press Enter.
+
+**1. Install Git for Windows.** Download it from <https://git-scm.com/download/win>, run it, and
+click Next through every screen (the defaults are right). Skip this if Git is already installed.
+
+**2. Install the Claude desktop app** and sign in, if you haven't already.
+
+**3. Install the `claude` command-line program.** Open PowerShell and paste:
+
+```powershell
+irm https://claude.ai/install.ps1 | iex
+```
+
+It ends by saying Claude Code was installed. Close that PowerShell window.
+
+**4. Sign the command-line program in.** Open a **new** PowerShell window and paste:
+
+```powershell
+& "$env:USERPROFILE\.local\bin\claude.exe"
+```
+
+If it asks you to sign in, follow it: a browser page opens, you approve, and you come back. When
+you see Claude's prompt (a box to type in), type `/exit` and press Enter. This sign-in is what lets
+the scheduled tasks run Claude later, so it has to happen in a window you opened yourself, not
+inside the Claude app.
+
+**5. Download AgenticMemory.** In the same PowerShell window, paste:
+
+```powershell
+git clone https://github.com/damianGray77/AgenticMemory.git "$env:USERPROFILE\AgenticMemory"
+```
+
+**6. Run the installer.** Paste this, with your first name in place of `YourName`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\AgenticMemory\install.ps1" -UserName "YourName"
+```
+
+It prints a list of steps, each ending with `== Done`. The last lines should read:
+
+```
+   Consolidation (ClaudeMemoryConsolidation) and reflection (ClaudeReflection) run every 3 hours while you are logged on.
+```
+
+If a yellow `WARNING` appears instead, it says what to do. The usual one, "no claude command-line
+program was found", means step 3 or 4 didn't finish: redo them, then run step 6 again. Running the
+installer again is always safe.
+
+**7. Check it works.** Open the Claude desktop app, start a **new** session in the Code tab, and ask:
+
+> Did this session boot from claude_memory? What is the session ID?
+
+Claude should answer with a session number. Then ask:
+
+> Run the ClaudeMemoryConsolidation and ClaudeReflection scheduled tasks now with Start-ScheduledTask,
+> wait for each to finish, and show me the end of their newest logs in C:\Tools\consolidator\logs and
+> C:\Tools\reflector\logs.
+
+Each log should end with `run END (claude exit 0)`. A brand-new memory has little to consolidate,
+so a short run is normal. If the log mentions signing in or logging in, redo step 4.
+
+**8. Tell it about your projects.** For each folder you work in, ask Claude:
+
+> Onboard my project in C:\path\to\the\project into claude_memory as "Project Name".
+
+From then on, every new session in that folder starts with what was done there before.
+
+### Installing with Claude's help
+
+Steps 1-4 are yours: they install programs and sign you in, which Claude should not do on your
+behalf. After that, Claude can do the rest. Start a new session in the desktop app's Code tab and
+paste:
+
+> Install AgenticMemory for me. Clone https://github.com/damianGray77/AgenticMemory.git into my user
+> folder if it is not there yet, read its README, and follow "Install, step by step" from step 5,
+> with my first name as the user name. Leave out the voice listener. After installing, do step 7's
+> checks yourself and tell me in plain words whether everything worked and anything I need to do.
+
+Notes for the Claude doing this:
+
+- Run the installer as step 6 shows; do not add `-WithListener`. The listener is a separate,
+  personal voice system that needs large model downloads, and a memory install doesn't use it.
+- Do not smoke-test the CLI by running `claude -p` from your own shell. A `claude` started from
+  inside a Claude Code session inherits its sandbox and can fail to sign in even when it is set
+  up correctly. Test through Task Scheduler (`Start-ScheduledTask`) as step 7 does: that is how the
+  real runs start.
+- If the installer reports that Windows refused to create a task, ask the person to run step 6
+  themselves in a PowerShell window they open, then do step 7's checks.
+- The rules and hooks take effect from the next new session, not the one that ran the install.
 
 ### Installer options
 
@@ -142,12 +225,19 @@ work. The database file is never committed (`*.db` is git-ignored).
 | `-UserName` | (required) | Your name as the skills refer to you |
 | `-ClaudeHome` | `%USERPROFILE%\.claude` | |
 | `-DbPath` | `<ClaudeHome>\claude_memory.db` | Anywhere local; written to `bin\memdb.dbpath` when not the default |
-| `-ConsolidatorRoot` | `C:\Tools\consolidator` | Where the scheduled runner lives |
-| `-ClaudeCli` | `claude` on the PATH | CLI the scheduled runner calls |
+| `-ConsolidatorRoot` | `C:\Tools\consolidator` | Where the consolidation runner lives |
+| `-ReflectorRoot` | `C:\Tools\reflector` | Where the reflection runner lives |
+| `-ClaudeCli` | found automatically | The `claude` program the tasks run: `claude.exe`/`claude.cmd` on the PATH, else `%USERPROFILE%\.local\bin\claude.exe` |
 | `-BackupRoot` | `<ClaudeHome>\backups` | Where each run's backups go (the database copy is as big as the database) |
 | `-WireSessionClose` | off | Also add `session_close.sh` as a SessionEnd hook |
-| `-RegisterConsolidationTask` | off | Register the 3-hourly scheduled task |
+| `-SkipScheduledTasks` | off | Leave out the consolidation and reflection tasks |
+| `-WithListener` | off | Also install the voice listener. A machine that already has it keeps it updated without this |
+| `-RegisterListenerTask` | off | Start the listener at logon (implies `-WithListener`) |
+| `-SkipListener` | off | Never touch the listener, even if it is already installed |
 | `-SkipFiles` `-SkipDatabase` `-SkipSettings` | | Run only part of the install |
+
+`-RegisterConsolidationTask` and `-RegisterReflectionTask` from older versions are still accepted
+and do nothing: both tasks are on by default now.
 
 ### What the installer changes
 
@@ -166,32 +256,39 @@ work. The database file is never committed (`*.db` is git-ignored).
 Re-running it is safe and is how you upgrade. It does **not** alter existing tables: if a new
 version adds a column, apply that `ALTER TABLE` by hand (the schema file shows the target).
 
-### Turning on scheduled consolidation
+### The scheduled consolidation and reflection tasks
 
-```
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -UserName "Alex" -SkipFiles -SkipDatabase -SkipSettings -RegisterConsolidationTask -ClaudeCli "C:\Tools\npm\claude.cmd"
-```
+Every install registers two Windows scheduled tasks (`-SkipScheduledTasks` leaves them out):
 
-This registers `ClaudeMemoryConsolidation`, running every 3 hours while you are logged on (missed
-runs catch up), with a 30-minute limit. It calls `claude -p "/consolidate-memory-db"` with the
-narrow permissions in `runner-settings.json` and sets `CLAUDE_MEMORY_SKIP_BOOT=1` so the run does
-not open a session row of its own. Logs go to `C:\Tools\consolidator\logs\`.
+| Task | Runs | Does | Logs |
+|---|---|---|---|
+| `ClaudeMemoryConsolidation` | every 3 hours at :07 | `claude -p "/consolidate-memory-db"` | `C:\Tools\consolidator\logs\` |
+| `ClaudeReflection` | every 3 hours at :37 | `claude -p "/reflect"`; only the day's first run reflects, later runs see that and stop after one query | `C:\Tools\reflector\logs\` |
 
-- **The CLI must be reachable from a scheduled task.** The Claude desktop app virtualizes
-  `AppData\Roaming` for tools run inside it, so a CLI installed from there may not exist for a
-  scheduled task. Install one outside AppData, e.g.
-  `npm install -g @anthropic-ai/claude-code --prefix C:\Tools\npm`, log it in once by running
-  `C:\Tools\npm\claude.cmd`, and pass `-ClaudeCli C:\Tools\npm\claude.cmd`.
-- **It runs live.** `db/seed.sql` carries settings where every stage is on and `dry_run = 0`. To
-  watch a few runs first:
-  `"%USERPROFILE%\.claude\bin\memdb.exe" -e "UPDATE consolidation_config SET cfg_value = '1' WHERE cfg_key IN ('dry_run', 'confirm_dry_run');"`
-  Proposals then land in `consolidation_log` without changing anything. The kill switch is `enabled = 0`.
+How they run headless:
 
-## Installing with Claude's help
+- **Hidden, as you.** Each starts `conhost.exe --headless`, so no window flashes. They run only
+  while you are logged on, under your own account and Claude sign-in, with no admin rights.
+- **Missed runs catch up.** A slot that falls while the PC sleeps runs when it wakes. Each run has
+  a 30-minute limit, and a second copy never starts while one is still going.
+- **Narrow permissions.** The runner passes `runner-settings.json`, which only lets the headless
+  Claude run `memdb` and write in its own `runs` folder. The runner also sets
+  `CLAUDE_MEMORY_SKIP_BOOT=1`, so a maintenance run doesn't open a session row of its own.
+- **The `claude` program must be one a scheduled task can reach.** That is why install step 3 uses
+  Anthropic's installer, which puts `claude.exe` in `%USERPROFILE%\.local\bin`. The desktop app
+  hides its own files and anything installed into `AppData\Roaming` from inside it (an `npm`
+  install there, for example) from programs it didn't start. To use another copy, pass `-ClaudeCli`.
+- **They cost usage.** Each run is a Claude conversation billed to the signed-in account. On a quiet
+  day most runs find little to do and finish quickly.
 
-On the new machine, Claude Code can do this. Clone the repo, open Claude Code in the clone, and ask
-it to "install this following the README". The hooks and rules take effect from the next new
-session, not the one that ran the install.
+Run one now, to check it: `Start-ScheduledTask ClaudeMemoryConsolidation` (or `ClaudeReflection`),
+then read the newest log. It ends `run END (claude exit <n>)`, and `0` means it worked.
+
+**They run live.** `db/seed.sql` carries settings where every stage is on and `dry_run = 0`. To
+watch a few runs first:
+`"%USERPROFILE%\.claude\bin\memdb.exe" -e "UPDATE consolidation_config SET cfg_value = '1' WHERE cfg_key IN ('dry_run', 'confirm_dry_run');"`
+Proposals then land in `consolidation_log` without changing anything. The kill switches are
+`enabled = 0` (consolidation) and `reflection_enabled = 0` (reflection), in the same table.
 
 ## Moving to another machine
 
@@ -226,6 +323,14 @@ prefixes there). It exits 1 if it finds one. To add a file to the system, list i
 - **`database is locked`**: memdb waits 30 s for another writer. A long transcript ingest can hold
   the lock longer on a first sweep; the failed write is retried by the next hook.
 - **`mem.ps1` is blocked**: always call it with `-ExecutionPolicy Bypass`, as the rules do.
+- **A task log ends with a non-zero `claude exit`, or mentions signing in**: the `claude` program
+  isn't signed in. Do install step 4 again, then `Start-ScheduledTask` the task and check the log.
+- **No new logs in `C:\Tools\consolidator\logs`**: check that the task exists with
+  `Get-ScheduledTask ClaudeMemoryConsolidation`. If it doesn't, run the installer again (step 6).
+  Runs happen only while you are logged on.
+- **The installer says Windows refused to create a task**, or `kept ... could not update it`: run
+  the installer from a PowerShell window you opened yourself. If the task was first created from an
+  elevated (Run as administrator) window, update it from an elevated window too.
 
 ## Known limits
 

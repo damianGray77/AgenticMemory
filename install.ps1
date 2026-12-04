@@ -12,16 +12,20 @@
                     consolidator-runner\* -> the consolidation runner folder (C:\Tools\consolidator)
                     reflector-runner\*    -> the reflection runner folder (C:\Tools\reflector)
       3. Database   create or update the database file: tables, full-text indexes, seed rows, views
-      3b. Listener  listener\src\* -> the voice listener folder (C:\Tools\listener), built
-                    with the dotnet SDK when it is installed (-SkipListener to leave it out), and
-                    its voice identification pieces with MSVC when Visual Studio's C++ tools are.
-                    After the database, because the listener checks for its tables only when it
-                    starts. The downloaded speech models stay manual -- see listener\README.md
+      3b. Listener  OPTIONAL, off unless -WithListener (or it is already installed, so an upgrade
+                    keeps it): listener\src\* -> the voice listener folder (C:\Tools\listener),
+                    built with the dotnet SDK when it is installed, and its voice identification
+                    pieces with MSVC when Visual Studio's C++ tools are. After the database, because
+                    the listener checks for its tables only when it starts. The downloaded speech
+                    models stay manual -- see listener\README.md
       4. Settings   SessionStart/SessionEnd hooks in ~\.claude\settings.json, and Claude Code's
                     built-in auto memory turned off (the database replaces it)
-      5. Optional   the 3-hourly judgment-tier consolidation task (-RegisterConsolidationTask),
-                    the 3-hourly reflection task (-RegisterReflectionTask), and the at-logon
-                    listener task (-RegisterListenerTask)
+      5. Tasks      the 3-hourly consolidation and reflection scheduled tasks, which run claude
+                    headless (on by default; -SkipScheduledTasks leaves them out), and, with
+                    -RegisterListenerTask, the at-logon listener task
+
+    Run it from a normal PowerShell window, not from inside a Claude Code session: Windows may refuse
+    a Claude session's shell permission to create or change scheduled tasks ("Access is denied").
 
     Safe to re-run, which is also how you upgrade: a file that would change is backed up first to
     ~\.claude\backups\claude-memory-install-<stamp>\, tables are only created when missing, views
@@ -42,25 +46,39 @@
     Also add session_close.sh as a SessionEnd hook, so a session's row is marked completed when it
     ends instead of being swept to 'abandoned' by the next boot.
 
+.PARAMETER ClaudeCli
+    The claude command-line program the scheduled tasks run. Default: claude.exe / claude.cmd on the
+    PATH, else %USERPROFILE%\.local\bin\claude.exe (where Anthropic's native installer puts it). The
+    Claude desktop app's own copy does not count: a scheduled task cannot reach it. Without a CLI the
+    scheduled tasks are left out, with a warning saying how to add them.
+
+.PARAMETER SkipScheduledTasks
+    Leave out the two scheduled tasks that are otherwise registered every run:
+      ClaudeMemoryConsolidation  the consolidate-memory-db skill, headless, every 3 hours at :07
+      ClaudeReflection           the reflect skill, headless, every 3 hours at :37 (its one-pass-per-day
+                                 guard makes the day's first slot the one that reflects)
+    Both run only while you are logged on, as you, with your Claude login, and catch up after sleep.
+
 .PARAMETER RegisterConsolidationTask
-    Register the Windows scheduled task that runs the consolidate-memory-db skill headless every
-    3 hours. Needs the claude CLI at a path a scheduled task can reach (-ClaudeCli).
+    No longer needed (the task is on by default); accepted so older command lines still work.
 
 .PARAMETER RegisterReflectionTask
-    Register the Windows scheduled task that runs the reflect skill headless every 3 hours (the
-    skill's one-pass-per-day guard makes the day's first slot the one that reflects). Needs the
-    claude CLI at a path a scheduled task can reach (-ClaudeCli).
+    No longer needed (the task is on by default); accepted so older command lines still work.
+
+.PARAMETER WithListener
+    Also install the voice listener (C:\Tools\listener). Off by default; an install that already has
+    Listener.exe keeps being updated without it. -SkipListener overrides both.
 
 .PARAMETER RegisterListenerTask
-    Register (and start) the Windows scheduled task that runs the voice listener at logon. Only
-    useful once the speech models are in <ListenerRoot>\models -- see listener\README.md. Voices are
-    named once clips are labelled in VoiceLabeller.exe.
+    Register (and start) the Windows scheduled task that runs the voice listener at logon. Implies
+    -WithListener. Only useful once the speech models are in <ListenerRoot>\models -- see
+    listener\README.md. Voices are named once clips are labelled in VoiceLabeller.exe.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -UserName Alex
 
 .EXAMPLE
-    .\install.ps1 -UserName Alex -RegisterConsolidationTask -ClaudeCli C:\Tools\npm\claude.cmd
+    .\install.ps1 -UserName Alex -WithListener -ClaudeCli C:\Tools\npm\claude.cmd
 #>
 [CmdletBinding()]
 param(
@@ -82,6 +100,8 @@ param(
     [switch] $SkipFiles,
     [switch] $SkipDatabase,
     [switch] $SkipSettings,
+    [switch] $SkipScheduledTasks,
+    [switch] $WithListener,
     [switch] $SkipListener
 )
 
@@ -148,11 +168,20 @@ if (-not $ClaudeCli) {
         if (Test-Path -LiteralPath $native) { $ClaudeCli = $native }
     }
 }
-if ($ClaudeCli) { Write-Item 'claude' $ClaudeCli }
+$cliFound = [bool]$ClaudeCli
+if ($cliFound) { Write-Item 'claude' $ClaudeCli }
 else {
     $ClaudeCli = 'claude'
-    Write-Warning 'claude CLI not found; the consolidation runner will call plain "claude". Pass -ClaudeCli before using -RegisterConsolidationTask.'
+    Write-Warning ('claude command-line program not found, so the consolidation and reflection tasks will be left out ' +
+        '(the Claude desktop app''s own copy cannot be run by a scheduled task). Install it in PowerShell with ' +
+        '"irm https://claude.ai/install.ps1 | iex", run "claude" once to sign in, then run this installer again.')
 }
+
+# The listener is opt-in. An install that already has it keeps being updated, so re-running the
+# installer on a machine that uses it does not quietly freeze it at an old version.
+$installListener = -not $SkipListener -and (
+    $WithListener -or $RegisterListenerTask -or (Test-Path -LiteralPath (Join-Path $ListenerRoot 'bin\Listener.exe')))
+$registerTasks = -not $SkipScheduledTasks -and $cliFound
 
 $bash = Get-Command bash -ErrorAction SilentlyContinue
 if (-not $bash -and -not (Test-Path 'C:\Program Files\Git\bin\bash.exe')) {
@@ -386,7 +415,7 @@ if (-not $SkipDatabase) {
 # =============================================================================================
 # 3b. Voice listener (source + build; the downloaded speech models stay manual)
 # =============================================================================================
-if (-not $SkipFiles -and -not $SkipListener) {
+if (-not $SkipFiles -and $installListener) {
     Write-Step "Installing the voice listener into $($map.LISTENER_ROOT_WIN)"
     foreach ($rel in $manifest.Listener) {
         $text = Expand-Template (Join-Path $repo "listener\$rel")
@@ -559,7 +588,7 @@ if (-not $SkipSettings) {
     # Session reports: the listener says aloud when a session finishes, asks, or waits for permission, and a spoken
     # answer goes back to it (listener\README.md, "Session reports"). Only once Listener.exe is built: the hook is it.
     $listenerExe = Join-Path $ListenerRoot 'bin\Listener.exe'
-    if (-not $SkipListener -and (Test-Path -LiteralPath $listenerExe)) {
+    if ($installListener -and (Test-Path -LiteralPath $listenerExe)) {
         $reportCmd = '"' + $listenerExe.Replace('\', '/') + '" session-hook'
         # Stop waits in the background for a spoken answer, up to SessionReportStaleMinutes (60) plus the answer window.
         Add-Hook 'Stop'         ''                  "$reportCmd stop"       3900 ''                                  'session-hook stop' -Rewake
@@ -578,43 +607,46 @@ if (-not $SkipSettings) {
 }
 
 # =============================================================================================
-# 5. Scheduled consolidation (optional)
+# 5. Scheduled consolidation and reflection (on by default)
 # =============================================================================================
-if ($RegisterConsolidationTask) {
-    Write-Step "Registering scheduled task $TaskName"
-    $runner = Join-Path $ConsolidatorRoot 'run-consolidation.ps1'
+# Both run claude headless from Task Scheduler. That is also the one place a headless claude reliably
+# signs in: started from inside a Claude Code session's shell it inherits that session's sandbox.
+# Interactive principal: runs only while you are logged on, as you, with your profile and Claude login.
+# StartWhenAvailable: a slot missed while the PC slept runs when it wakes, instead of being dropped.
+# A refusal (Windows can deny a Claude session's shell the right to create or replace tasks) is
+# reported with the fix rather than aborting an install whose other steps have already succeeded.
+$taskProblems = @()
+function Register-ClaudeTask([string] $Name, [string] $Runner, [int] $Minute, [string] $Description) {
+    Write-Step "Registering scheduled task $Name"
     # conhost --headless keeps the 3-hourly run from flashing a console window.
     $action = New-ScheduledTaskAction -Execute 'conhost.exe' `
-        -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$runner`""
-    $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).Date.AddMinutes(7)) -RepetitionInterval (New-TimeSpan -Hours 3)
+        -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$Runner`""
+    $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).Date.AddMinutes($Minute)) -RepetitionInterval (New-TimeSpan -Hours 3)
     $taskSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
-    # Interactive: runs only while you are logged on, with your profile and your Claude login.
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $taskSettings -Principal $principal `
-        -Description 'Claude memory consolidation (judgment tier) via the consolidate-memory-db skill, every 3 hours. Gated by consolidation_config in the claude_memory database.' `
-        -Force | Out-Null
-    Write-Item 'registered' "$TaskName -> $runner"
+    try {
+        Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Settings $taskSettings -Principal $principal `
+            -Description $Description -Force -ErrorAction Stop | Out-Null
+        Write-Item 'registered' "$Name -> $Runner (every 3 hours at :$('{0:D2}' -f $Minute))"
+    } catch {
+        $existing = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+        if ($existing) {
+            Write-Item 'kept' "$Name (already registered; could not update it: $($_.Exception.Message.Trim()))"
+        } else {
+            Write-Item 'FAILED' "$Name ($($_.Exception.Message.Trim()))"
+            $script:taskProblems += $Name
+        }
+    }
 }
 
-# =============================================================================================
-# 5b. Scheduled reflection (optional)
-# =============================================================================================
-if ($RegisterReflectionTask) {
-    Write-Step "Registering scheduled task $ReflectionTaskName"
-    $runner = Join-Path $ReflectorRoot 'run-reflection.ps1'
-    $action = New-ScheduledTaskAction -Execute 'conhost.exe' `
-        -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$runner`""
-    # Every 3 hours at :37 (offset from the consolidation task's :07): opportunistic, because the
-    # machine sleeps at night; the skill's one-pass-per-day guard makes the day's FIRST slot reflect.
-    $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).Date.AddMinutes(37)) -RepetitionInterval (New-TimeSpan -Hours 3)
-    $taskSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
-    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $ReflectionTaskName -Action $action -Trigger $trigger -Settings $taskSettings -Principal $principal `
-        -Description 'Claude daily reflection via the reflect skill, every 3 hours with a one-pass-per-day guard. Gated by reflection_enabled in the claude_memory database.' `
-        -Force | Out-Null
-    Write-Item 'registered' "$ReflectionTaskName -> $runner"
+if ($registerTasks) {
+    Register-ClaudeTask $TaskName (Join-Path $ConsolidatorRoot 'run-consolidation.ps1') 7 `
+        'Claude memory consolidation (judgment tier) via the consolidate-memory-db skill, every 3 hours. Gated by consolidation_config in the claude_memory database.'
+    # :37, offset from consolidation's :07. Opportunistic, because machines sleep at night: the skill's
+    # one-pass-per-day guard makes the day's FIRST slot the one that reflects.
+    Register-ClaudeTask $ReflectionTaskName (Join-Path $ReflectorRoot 'run-reflection.ps1') 37 `
+        'Claude daily reflection via the reflect skill, every 3 hours with a one-pass-per-day guard. Gated by reflection_enabled in the claude_memory database.'
 }
 
 # =============================================================================================
@@ -626,5 +658,16 @@ Write-Host @"
    1. Start a NEW Claude Code session. Its context should open with '=== SESSION: <n> ==='.
    2. Register each project so boot can match it and the code index can be built:
         bash "$($map.CLAUDE_HOME_FWD)/claude_scanner.sh" onboard <slug> '<Name>' '<C:/path/to/project>'
-   3. Optional: rerun with -RegisterConsolidationTask for the 3-hourly consolidation pass.
 "@
+if ($SkipScheduledTasks) {
+    Write-Host '   Consolidation and reflection tasks were left out (-SkipScheduledTasks).'
+} elseif (-not $cliFound) {
+    Write-Warning ('The consolidation and reflection tasks are NOT set up: no claude command-line program was found. ' +
+        'In PowerShell run: irm https://claude.ai/install.ps1 | iex   then run "claude" once to sign in, then run this installer again.')
+} elseif ($taskProblems.Count -gt 0) {
+    Write-Warning ("Windows refused to create: $($taskProblems -join ', '). " +
+        'Run this installer again from a normal PowerShell window (Start menu > PowerShell), not from inside Claude.')
+} else {
+    Write-Host "   Consolidation ($TaskName) and reflection ($ReflectionTaskName) run every 3 hours while you are logged on."
+    Write-Host "   Their logs: $ConsolidatorRoot\logs and $ReflectorRoot\logs"
+}
