@@ -4,7 +4,7 @@
 Your memory lives in the SQLite database `claude_memory` ({{DB_PATH_WIN}}), driven by `memdb.exe`. NEVER store notes, preferences, context, or memories in `.md` files or any other flat files. ALWAYS write to the database. This file (CLAUDE.md) and MEMORY.md are the ONLY exceptions — they exist solely to point you at the database and enforce these rules. Do NOT add content to them.
 
 **WRITES** go through the `memory` skill, never hand-written SQL — see Rules 4-7:
-`powershell -NoProfile -ExecutionPolicy Bypass -File "{{CLAUDE_HOME_WIN}}\skills\memory\scripts\mem.ps1" -Action <note|memory|observe|close|source> ...`
+`powershell -NoProfile -ExecutionPolicy Bypass -File "{{CLAUDE_HOME_WIN}}\skills\memory\scripts\mem.ps1" -Action <note|memory|observe|close|source|project|scope> ...`
 Pass prose with `-ContentFile <absolute path>`, never inline. `-DryRun` prints the SQL without running it.
 
 **READS** use memdb directly (tab-separated output; `-E` for one field per line): `"{{MEMDB_POSIX}}" -e "<QUERY>"`
@@ -46,7 +46,7 @@ After editing code, update the database:
 
 ## Rule 5: Store Memories Correctly
 All three use `mem.ps1 -Action memory` with `-ContentFile <absolute path>`:
-- **User preferences/feedback**: ask permission FIRST, then `-Type user` (or `feedback`) `-Category <cat>`
+- **User preferences/feedback**: `-Type user` (or `feedback`) `-Category <cat>`, and Rule 9 decides whether to ask first: scoped ones go in without asking (`-Consent unasked` with `-Project <slug>` or `-Circumstance "<when ...>"`), ones that would apply everywhere only after a yes (`-Consent approved`)
 - **Completed work**: `-Type project -Category completed_work -ProjectId <pid>`
 - **Limitations**: `-Type feedback -Category limitation` (omit `-ProjectId`; it defaults to NULL = global)
 - `-Type` is an enum: `user` | `feedback` | `project` | `reference`. Titles are at most 255 characters.
@@ -74,8 +74,14 @@ Review session_notes — promote lasting insights to `memories` or `user_observa
 ## Rule 8: Plan Files Are Temporary
 Plan files contain ONLY the current active plan. When a plan is completed, record a summary in memories as `completed_work`, then delete the completed content from the plan file.
 
-## Rule 9: Detect Preferences
-When the user expresses something preferential (how things should work, style choices, conventions, workflow preferences), ask permission to save it, then store it in memories. This applies to ALL projects, not just the current one.
+## Rule 9: Detect Preferences — Scope Decides Whether to Ask
+When the user expresses something preferential (how things should work, style choices, conventions, workflow preferences), work out how far it reaches before saving it. Asking matters only when a wrong guess would apply everywhere.
+- **Bound to one project** (this project's design, tools or conventions): save it WITHOUT asking — `-Consent unasked -Project <slug>`. It loads only in that project's sessions.
+- **Bound to a circumstance** you can write into it ("during an initial build…", "when training a model…"): save it WITHOUT asking — `-Consent unasked -Circumstance "<when …>"` — and keep the condition in the title too.
+- Either way, say in one line that you saved it and where it applies, so the user can correct the scope. It starts as a habit and becomes a rule when the user confirms it or it recurs.
+- **Would apply everywhere**, with no project or condition: ask permission FIRST, then save it with `-Consent approved`.
+- **Widening is the user's call.** When the same preference turns up in a second project, the consolidation pass queues the question and boot lists it under SCOPE QUESTIONS: put it to the user at a natural pause and record the answer with `mem.ps1 -Action scope -AskId <id> -Outcome widen|keep -Answer "<their words>"`.
+- **Refusals win.** When the user says it is not a preference, only a reminder of the trade-offs, or not to save it, save nothing, scoped or not.
 
 ## Rule 10: Notifications
 Run `powershell -NoProfile -Command "[System.Media.SystemSounds]::Asterisk.Play()"` at the end of substantial responses. Do NOT install notification software without express permission.

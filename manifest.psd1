@@ -146,6 +146,7 @@
         @{ Table = 'voice_clips'; Column = 'source';         Definition = "TEXT NOT NULL DEFAULT 'mic' CHECK (source IN ('mic','desktop'))" }
         @{ Table = 'transcripts'; Column = 'source_size';    Definition = 'INTEGER NOT NULL DEFAULT 0' }
         @{ Table = 'transcripts'; Column = 'trim_version';  Definition = 'INTEGER NOT NULL DEFAULT 0' }
+        @{ Table = 'memories';    Column = 'consent';       Definition = "TEXT COLLATE NOCASE CHECK (consent IN ('approved','unasked'))" }
     )
 
     # Restructures an existing database needs that adding a column cannot do. install.ps1 runs each one's Sql, after
@@ -246,5 +247,5 @@ PRAGMA foreign_keys = ON;
     )
 
     # What a complete install contains, checked at the end of install.ps1.
-    Expect = @{ Tables = 44; FtsIndexes = 9; Views = 16; Procedures = 25 }
+    Expect = @{ Tables = 45; FtsIndexes = 9; Views = 17; Procedures = 27 }
 }

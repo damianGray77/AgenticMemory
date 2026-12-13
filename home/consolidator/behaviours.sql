@@ -45,10 +45,24 @@
 --     resolves a conflict silently.
 --   * STATUS is recomputed by sp_resolve_behaviour after every change, and for all
 --     behaviours by sp_refresh_behaviours (which is what applies decay over time).
+--   * SCOPE (CLAUDE.md Rule 9): a behaviour is global (project_id NULL) or belongs to one
+--     project; a circumstance is written into the statement itself ("When training a
+--     model, ..."). A preference bound to one project or circumstance is saved without
+--     asking (memories.consent = 'unasked') and linked as unasked_scoped evidence, a habit
+--     until {{USER_NAME}} confirms it (stated_preference) or it recurs. Session boot loads the
+--     global behaviours plus the current project's; a project behaviour overrides a global
+--     one on the same subject. Making a preference global is {{USER_NAME}}'s call: a subject held
+--     in two or more projects is listed by v_scope_widen_candidates, sp_scope_ask puts the
+--     question in behaviour_scope_asks, boot shows it, and a session records his answer.
+--     On 'widen' his approved global memory arrives in the worklist: sp_rescope_behaviour
+--     moves the strongest scoped behaviour to global, the new memory is linked to it, and
+--     the other scoped copies are retired. sp_rescope_behaviour also narrows a global
+--     behaviour that turns out to belong to one project.
 --
 -- Procedures (memdb): sp_upsert_behaviour, sp_link_evidence, sp_supersede_evidence,
---             sp_retire_behaviour (all capped); sp_resolve_behaviour,
---             sp_refresh_behaviours, sp_mark_reviewed (bookkeeping, not capped).
+--             sp_retire_behaviour, sp_rescope_behaviour, sp_scope_ask (all capped);
+--             sp_resolve_behaviour, sp_refresh_behaviours, sp_mark_reviewed
+--             (bookkeeping, not capped).
 --
 -- DRY RUN CAVEAT: under dry_run=1 nothing is inserted, so a later call that
 -- needs a row an earlier call would have created (link to a new subject,
@@ -62,6 +76,8 @@
 --   upsert_behaviour   -> restore before_json.statement / before_json.status, or
 --                         DELETE the behaviour when after_json.created is true
 --   retire_behaviour   -> restore before_json.status
+--   rescope_behaviour  -> UPDATE behaviours SET project_id = before_json.project_id WHERE id = target_id
+--   scope_ask          -> DELETE FROM behaviour_scope_asks WHERE id = target_id
 --   mark_reviewed      -> DELETE the behaviour_source_reviews row, or restore before_json
 -- then CALL sp_refresh_behaviours('<revert-run>'); to recompute.
 -- (before_json ->> '$.status' reads a value; after_json ->> '$.created' is 1 for true.)
@@ -75,6 +91,7 @@ INSERT OR IGNORE INTO behaviour_evidence_kinds (kind, anchor_weight, description
   ('stated_preference',      0.90, '{{USER_NAME}} stated it as a preference and it was saved with approval'),
   ('correction',             0.85, '{{USER_NAME}} stopped or redirected me partway through a task'),
   ('approved_proposal',      0.75, '{{USER_NAME}} approved a rule I proposed'),
+  ('unasked_scoped',         0.65, '{{USER_NAME}} said it, and it was saved without asking because it is bound to one project or circumstance (memories.consent = unasked); a habit until he confirms it or it recurs'),
   ('output_fix',             0.65, '{{USER_NAME}} fixed or rejected my work afterward without stating a rule'),
   ('cross_session_pattern',  0.55, '{{USER_NAME}}''s own behaviour shows the pattern across several sessions'),
   ('silent_acceptance',      0.45, '{{USER_NAME}} accepted my approach without comment'),
@@ -182,10 +199,14 @@ ORDER BY (b.status = 'conflict') DESC, (b.kind = 'rule') DESC, b.strength DESC, 
 -- are left out for now) and active observations. Queued again when a memory is
 -- edited, or an observation is seen again, after its review.
 DROP VIEW IF EXISTS v_behaviour_worklist;
+-- project and consent (memories only): a memory saved without asking (consent 'unasked') is
+-- linked as unasked_scoped evidence, under its project when it has one.
 CREATE VIEW v_behaviour_worklist AS
 SELECT 'memory' AS source_type, m.id AS source_id, m.memory_type AS type, m.category,
-       m.title, m.content, m.created_at AS dated, r.reviewed_at
+       m.title, m.content, m.created_at AS dated, r.reviewed_at,
+       p.slug AS project, m.project_id, m.consent
 FROM memories m
+LEFT JOIN projects p ON p.id = m.project_id
 LEFT JOIN behaviour_source_reviews r ON r.source_type = 'memory' AND r.source_id = m.id
 WHERE m.is_active = 1
   AND m.confirmed = 1          -- only memories checked against their transcript (confirm.sql)
@@ -194,9 +215,37 @@ WHERE m.is_active = 1
   AND (r.reviewed_at IS NULL OR m.updated_at > r.reviewed_at)
 UNION ALL
 SELECT 'observation', o.id, 'observation', o.category,
-       o.title, o.content, o.last_seen, r.reviewed_at
+       o.title, o.content, o.last_seen, r.reviewed_at,
+       NULL, NULL, NULL
 FROM user_observations o
 LEFT JOIN behaviour_source_reviews r ON r.source_type = 'observation' AND r.source_id = o.id
 WHERE o.is_active = 1
   AND (r.reviewed_at IS NULL OR o.last_seen > r.reviewed_at)
 ORDER BY dated;
+
+-- Preferences held in two or more projects and nowhere globally: whether they should apply
+-- everywhere is {{USER_NAME}}'s call (CLAUDE.md Rule 9), so the consolidation pass asks (sp_scope_ask).
+-- Not listed while a question about the subject is open, or after he said to keep it scoped for
+-- exactly this set of projects; a further project brings it back.
+DROP VIEW IF EXISTS v_scope_widen_candidates;
+CREATE VIEW v_scope_widen_candidates AS
+WITH scoped AS (
+  SELECT b.subject, COUNT(*) AS project_count,
+         group_concat(b.project_id, ',' ORDER BY b.project_id) AS projects,
+         group_concat(p.slug, ', ' ORDER BY b.project_id) AS project_slugs
+  FROM behaviours b JOIN projects p ON p.id = b.project_id
+  WHERE b.status <> 'retired' AND b.project_id IS NOT NULL
+  GROUP BY b.subject
+)
+SELECT s.subject, s.project_count, s.projects, s.project_slugs,
+       (SELECT group_concat(p.slug || ' (' || b.kind || ' ' || printf('%.2f', b.strength) || '): ' || b.statement,
+                            char(10) ORDER BY b.project_id)
+        FROM behaviours b JOIN projects p ON p.id = b.project_id
+        WHERE b.subject = s.subject AND b.status <> 'retired') AS statements
+FROM scoped s
+WHERE s.project_count >= 2
+  AND NOT EXISTS (SELECT 1 FROM behaviours g
+                  WHERE g.subject = s.subject AND g.project_id IS NULL AND g.status <> 'retired')
+  AND NOT EXISTS (SELECT 1 FROM behaviour_scope_asks a
+                  WHERE a.subject = s.subject
+                    AND (a.answered_at IS NULL OR (a.outcome = 'keep' AND a.projects = s.projects)));

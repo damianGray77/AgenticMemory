@@ -136,3 +136,4 @@ INSERT OR IGNORE INTO behaviour_evidence_kinds (kind, anchor_weight, description
 INSERT OR IGNORE INTO behaviour_evidence_kinds (kind, anchor_weight, description) VALUES ('silent_acceptance', 0.45, '{{USER_NAME}} accepted my approach without comment');
 INSERT OR IGNORE INTO behaviour_evidence_kinds (kind, anchor_weight, description) VALUES ('single_session_pattern', 0.35, 'A pattern seen in only one session');
 INSERT OR IGNORE INTO behaviour_evidence_kinds (kind, anchor_weight, description) VALUES ('stated_preference', 0.9, '{{USER_NAME}} stated it as a preference and it was saved with approval');
+INSERT OR IGNORE INTO behaviour_evidence_kinds (kind, anchor_weight, description) VALUES ('unasked_scoped', 0.65, '{{USER_NAME}} said it, and it was saved without asking because it is bound to one project or circumstance (memories.consent = unasked); a habit until he confirms it or it recurs');

@@ -27,6 +27,12 @@ run_sql() {
   "$MEMDB" -N -e "$1" 2>/dev/null
 }
 
+# True when a run_sql_with_headers result holds a row, not just its header line (memdb prints the
+# header even when nothing matches).
+has_rows() {
+  [ "$(printf '%s\n' "$1" | grep -c .)" -gt 1 ]
+}
+
 run_sql_with_headers() {
   "$MEMDB" -e "$1" 2>/dev/null
 }
@@ -120,22 +126,43 @@ echo ""
 # then rules, then habits at or above behaviour_boot_min_strength. Small by design so it can
 # load every session -- slim boot never surfaced preferences, so a standing rule could be broken
 # repeatedly without the memory that stated it ever reaching context.
+# A project's own behaviours print in their own block, and override a global one on the same
+# subject (which is then left out of the global block).
 echo "=== BEHAVIOURS (current guidance; outranks older memories on the same subject) ==="
-if [ -n "$PROJECT_SLUG" ]; then
-  BEH_FILTER="WHERE project IS NULL OR project = '$PROJECT_SLUG'"
-else
-  BEH_FILTER="WHERE project IS NULL"
-fi
+PROJECT_SQL=$(printf '%s' "$PROJECT_SLUG" | sed "s/'/''/g")
 BEHAVIOURS=$(run_sql_with_headers "
   SELECT kind, strength, status, subject, statement, IFNULL(conflict_note, '') AS conflict_note
-  FROM v_behaviours_boot $BEH_FILTER
+  FROM v_behaviours_boot g
+  WHERE g.project IS NULL
+    AND NOT EXISTS (SELECT 1 FROM v_behaviours_boot p WHERE p.project = '$PROJECT_SQL' AND p.subject = g.subject)
   ORDER BY (status = 'conflict') DESC, (kind = 'rule') DESC, strength DESC, subject;")
-if [ -n "$BEHAVIOURS" ]; then
+if has_rows "$BEHAVIOURS"; then
   echo "$BEHAVIOURS"
 else
   echo "none yet"
 fi
 echo ""
+if [ -n "$PROJECT_SLUG" ]; then
+  PROJECT_BEHAVIOURS=$(run_sql_with_headers "
+    SELECT kind, strength, status, subject, statement, IFNULL(conflict_note, '') AS conflict_note
+    FROM v_behaviours_boot WHERE project = '$PROJECT_SQL'
+    ORDER BY (status = 'conflict') DESC, (kind = 'rule') DESC, strength DESC, subject;")
+  if has_rows "$PROJECT_BEHAVIOURS"; then
+    echo "=== BEHAVIOURS for $PROJECT_SLUG only (each overrides a global one on the same subject) ==="
+    echo "$PROJECT_BEHAVIOURS"
+    echo ""
+  fi
+fi
+
+# Open questions about widening a scoped preference to everywhere (CLAUDE.md Rule 9). The
+# consolidation pass adds them; the first session to get {{USER_NAME}}'s answer records it.
+SCOPE_ASKS=$(run_sql_with_headers "
+  SELECT id, subject, question FROM behaviour_scope_asks WHERE answered_at IS NULL ORDER BY id;")
+if has_rows "$SCOPE_ASKS"; then
+  echo "=== SCOPE QUESTIONS for {{USER_NAME}} (ask one at a natural pause; record the answer: mem.ps1 -Action scope -AskId <id> -Outcome widen|keep -Answer \"<his words>\") ==="
+  echo "$SCOPE_ASKS"
+  echo ""
+fi
 
 # --- Step 4c: Latest reflection + open threads (sleep-time compute) ---
 # The nightly reflection pass (skill 'reflect', task ClaudeNightlyReflection) re-reads
@@ -265,8 +292,7 @@ echo "- ALL storage goes to the database. NEVER write to .md files for memory/co
 echo "- BEFORE decisions: query memories table for relevant preferences and past work."
 echo "- DURING work: write session_notes in real time (memory skill). UPDATE code_entities after edits."
 echo "- AFTER edits: UPDATE code_entities signatures, purposes, dependencies in the DB."
-echo "- Store user preferences in memories table. Ask permission first, then write them."
-echo "- When the user expresses something preferential, offer to save it as a memory."
+echo "- PREFERENCES (Rule 9): when {{USER_NAME}} expresses one, scope decides whether to ask. Bound to one project, or to a circumstance you can write into it (\"during an initial build\", \"when training a model\"): save it WITHOUT asking (mem.ps1 -Action memory -Consent unasked -Project <slug> | -Circumstance \"<when ...>\") and say in one line that you saved it and where it applies. Would apply everywhere: ask first, then -Consent approved. Never save what he says is not a preference or only a reminder."
 echo "- NEVER rely on conversation context alone — query the database to verify."
 echo "- BEHAVIOURS above are the current guidance. NEVER edit or deactivate a memory to change behaviour: record a newer memory and let the consolidation pass supersede the old one. A behaviour in conflict is {{USER_NAME}}'s to settle -- raise it, do not pick a side."
 echo "- PROJECT: when the work turns out to be a project other than PROJECT above (or none matched), name it: mem.ps1 -Action project -SessionId $SESSION_ID -Project <slug> [-Name <name>] [-Path <folder>]. It registers the project if it is new, files this session under it and prints its behaviours and recent work. Name it as soon as the work has a name and documents or code of its own, before it has a folder. If its files start going into another project's folder, ask {{USER_NAME}} whether it should get a folder of its own."

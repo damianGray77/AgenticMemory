@@ -137,6 +137,12 @@ CREATE TABLE IF NOT EXISTS memories (
   confirmed          INTEGER NOT NULL DEFAULT 0,    -- 0 = draft; 1 = append-only record
   confirm_outcome    TEXT    COLLATE NOCASE CHECK (confirm_outcome IN ('backfill','faithful','corrected','no_source')),
   confirm_checked_at TEXT,
+  -- How a preference (user/feedback memory) came to be saved (CLAUDE.md Rule 9): 'approved' when
+  -- {{USER_NAME}} said yes to saving it or asked for it, 'unasked' when it was saved without asking
+  -- because it is scoped to one project (project_id) or to a circumstance written into it. The
+  -- behaviour step weighs an unasked one as a habit until he confirms it or it recurs. NULL for
+  -- everything else, and for memories written before the column existed.
+  consent            TEXT    COLLATE NOCASE CHECK (consent IN ('approved','unasked')),
   priority           INTEGER DEFAULT 3,
   expires_at         TEXT,
   last_accessed_at   TEXT,
@@ -443,6 +449,29 @@ CREATE TABLE IF NOT EXISTS behaviour_source_reviews (
   outcome     TEXT,
   PRIMARY KEY (source_type, source_id)
 );
+
+-- Questions about widening a preference to everywhere (CLAUDE.md Rule 9). A preference bound to one
+-- project or circumstance is saved without asking; making it global is {{USER_NAME}}'s call. When the same
+-- subject is held in two or more projects (v_scope_widen_candidates), the consolidation pass adds a
+-- row here (sp_scope_ask); session boot lists the open ones (SCOPE QUESTIONS) until a session puts
+-- the question to {{USER_NAME}} and records his answer (mem.ps1 -Action scope). 'widen' saves the global
+-- preference he approved (memory_id) and the next pass makes the behaviour global; 'keep' leaves it
+-- scoped, and the same subject is asked again only when it turns up in another project.
+CREATE TABLE IF NOT EXISTS behaviour_scope_asks (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  subject     TEXT    NOT NULL COLLATE NOCASE CHECK (length(subject) <= 100),
+  projects    TEXT,                                -- project ids holding the subject when asked, ascending, comma-separated
+  question    TEXT    NOT NULL CHECK (length(question) <= 300),
+  run_id      TEXT    COLLATE NOCASE,
+  created_at  TEXT    NOT NULL DEFAULT (now()),
+  outcome     TEXT    COLLATE NOCASE CHECK (outcome IN ('widen','keep')),
+  answer      TEXT,                                -- {{USER_NAME}}'s reply, in his words
+  memory_id   INTEGER REFERENCES memories (id) ON DELETE SET NULL,
+  session_id  INTEGER REFERENCES sessions (id) ON DELETE SET NULL,
+  answered_at TEXT,
+  CHECK ((outcome IS NULL) = (answered_at IS NULL))
+);
+CREATE INDEX IF NOT EXISTS ix_scope_asks_open ON behaviour_scope_asks (answered_at, subject);
 
 -- ---------------------------------------------------------------------------
 -- Recent-work digest: an OptMem-style merge tree over sessions, one tree per project
