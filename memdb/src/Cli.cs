@@ -9,6 +9,11 @@
 //   --db PATH         database file (default: $CLAUDE_MEMORY_DB, else memdb.dbpath, else ..\claude_memory.db)
 //   --create          allow creating the database file (the installer uses this; nothing else should)
 //   --force           keep going after an error (the exit code is still 1)
+//   --allow-memory-edits REASON
+//                     open the memories guard for this one run (memories are append-only outside
+//                     the consolidation procedures). For reverting a consolidation run at the
+//                     user's request, nothing else. Logs a guard_override row (reason + script)
+//                     to consolidation_log before the script runs.
 //
 // Two statements are handled by memdb rather than SQLite:
 //   CALL sp_name(arg, ...);   runs a consolidation procedure (see Procs*.cs) in one transaction.
@@ -99,12 +104,12 @@ namespace MemDb
     public static class Cli
     {
         const string Usage =
-            "usage: memdb [--db PATH] [--create] [-N] [-r] [-E] [--force] (-e SQL | -f FILE | < FILE)\n" +
+            "usage: memdb [--db PATH] [--create] [-N] [-r] [-E] [--force] [--allow-memory-edits REASON] (-e SQL | -f FILE | < FILE)\n" +
             "       memdb --version | --path | --procs";
 
         public static int Main(string[] argv)
         {
-            string dbPath = null, sql = null, file = null;
+            string dbPath = null, sql = null, file = null, overrideReason = null;
             bool create = false, force = false, showPath = false;
             Stream stdout = Console.OpenStandardOutput();
             Printer pr = new Printer(new BufferedStream(stdout, 1 << 16));
@@ -123,6 +128,7 @@ namespace MemDb
                     case "-B": case "--batch": break;
                     case "--create": create = true; break;
                     case "--force": force = true; break;
+                    case "--allow-memory-edits": overrideReason = Next(argv, ref i, a); break;
                     case "--path": showPath = true; break;
                     case "--procs":
                         foreach (string p in Procs.Names()) Console.WriteLine(p);
@@ -186,10 +192,29 @@ namespace MemDb
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 }
                 using (Db db = Db.Open(dbPath, create))
+                {
+                    if (overrideReason != null) OpenMemoryGuard(db, overrideReason, script);
                     return RunScript(db, script, pr, force);
+                }
             }
             catch (MemDbException e) { Console.Error.WriteLine("ERROR: " + e.Message); return 1; }
             finally { try { stdout.Flush(); } catch { } }
+        }
+
+        // --allow-memory-edits: record who opened the guard, why and with what script, then open it.
+        // The log row is written (and committed) before the script runs, so a failed script still
+        // leaves its trace; the guard is open only for this process.
+        static void OpenMemoryGuard(Db db, string reason, byte[] script)
+        {
+            if (reason.Trim().Length == 0) throw new MemDbException("--allow-memory-edits needs a reason");
+            string text = Encoding.UTF8.GetString(script);
+            if (text.Length > 4000) text = text.Substring(0, 4000) + " ...";
+            string runId = "override-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            db.Exec("INSERT INTO consolidation_log (run_id, action, target_table, after_json, reason, dry_run) " +
+                    "VALUES (?, 'guard_override', 'memories', json_object('script', ?), ?, 0)",
+                    runId, text, Procs.Clip(reason, 500));
+            Procs.OverrideMemoryGuard = true;
+            Console.Error.WriteLine("memdb: memories guard open for this run (logged as " + runId + ")");
         }
 
         static string Next(string[] argv, ref int i, string flag)

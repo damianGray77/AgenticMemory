@@ -278,6 +278,8 @@ namespace MemDb
         public static void Register(Db db)
         {
             Add(db, "now", 0, false, delegate (object[] a) { return Now(); });
+            // 1 while a consolidation procedure runs (or under --allow-memory-edits); see Procs.cs.
+            Add(db, "memory_edits_allowed", 0, false, delegate (object[] a) { return Procs.MemoryEditsAllowed ? 1L : 0L; });
             Add(db, "utc_now", 0, false, delegate (object[] a) { return Iso(DateTime.UtcNow); });
             Add(db, "curdate", 0, false, delegate (object[] a) { return DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); });
             Add(db, "to_utc", 1, false, delegate (object[] a) { DateTime? d = ParseTime(a[0]); return d.HasValue ? ToUtc(d.Value) : null; });
