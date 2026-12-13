@@ -24,6 +24,8 @@
 --
 -- REVERTING: every confirm_memory row in consolidation_log carries before_json (title, content,
 -- confirmed, confirm_outcome, confirm_checked_at, updated_at). Restore those columns from it.
+-- memories is guarded (trg_memories_guard_update), so run the restore through
+-- memdb --allow-memory-edits "revert <run> ..." -f revert.sql (logged as guard_override).
 
 -- Unconfirmed memories with where to check them and whether they can be checked yet.
 --   ready      the source session's main transcript is archived past the point the memory was made

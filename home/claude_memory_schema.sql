@@ -453,6 +453,22 @@ WHEN NEW.updated_at IS OLD.updated_at AND (
   OR NEW.last_accessed_at IS NOT OLD.last_accessed_at)
 BEGIN UPDATE memories SET updated_at = now() WHERE id = NEW.id; END;
 
+-- Memories are append-only outside consolidation: new information becomes a new memory that
+-- names the related ids, and only the consolidation procedures (confirm, merge, normalize,
+-- expire) change an existing row. memory_edits_allowed() is a memdb function that returns 1
+-- only while a CALL sp_... is running, or under memdb --allow-memory-edits "<reason>" (logged
+-- as guard_override in consolidation_log; for reverting a run). No SQL can turn it on. Every
+-- column is guarded, so deleting a session or project a memory points at (ON DELETE SET NULL
+-- is an UPDATE of the memory) is refused too. Outside memdb the function does not exist and the
+-- UPDATE or DELETE fails either way; INSERTs never touch it.
+CREATE TRIGGER IF NOT EXISTS trg_memories_guard_update BEFORE UPDATE ON memories
+WHEN NOT memory_edits_allowed()
+BEGIN SELECT RAISE(ABORT, 'memories are append-only outside consolidation: write a new memory that names the related ids (only the consolidation procedures edit one)'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_memories_guard_delete BEFORE DELETE ON memories
+WHEN NOT memory_edits_allowed()
+BEGIN SELECT RAISE(ABORT, 'memories are append-only outside consolidation: they are never deleted by hand (only the consolidation procedures change one)'); END;
+
 CREATE TRIGGER IF NOT EXISTS trg_source_files_touch AFTER UPDATE ON source_files
 WHEN NEW.updated_at IS OLD.updated_at AND (
      NEW.project_id IS NOT OLD.project_id OR NEW.relative_path IS NOT OLD.relative_path COLLATE BINARY

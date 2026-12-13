@@ -27,6 +27,8 @@
 -- REVERTING a run: every action is in consolidation_log (run_id, before_json, after_json).
 -- Reactivate merged rows (is_active = 1), un-consolidate notes (is_consolidated = 0), delete promoted
 -- memories by after_json.new_memory_id, and delete the memory_sources rows added that run.
+-- memories is guarded (trg_memories_guard_update / _delete): run the memories part through
+-- memdb --allow-memory-edits "revert <run> ..." -f revert.sql (logged as guard_override).
 
 -- Speeds up v_confirm_worklist's lookup of the note a memory was promoted from.
 CREATE INDEX IF NOT EXISTS ix_log_promoted_memory

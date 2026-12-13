@@ -67,6 +67,7 @@ namespace MemDb
             if (e.Arity >= 0 && args.Length != e.Arity)
                 throw new MemDbException(name + " takes " + e.Arity + " argument(s), got " + args.Length);
             string sp = db.Begin();
+            _depth++;
             try
             {
                 List<ResultSet> r = e.Fn(db, args) ?? new List<ResultSet>();
@@ -78,7 +79,22 @@ namespace MemDb
                 try { db.Rollback(sp); } catch { }
                 throw;
             }
+            finally { _depth--; }
         }
+
+        // ---------------------------------------------------------------------------------
+        // The memories guard. Memories are append-only outside consolidation: the schema's
+        // trg_memories_guard_update / _delete triggers refuse any UPDATE or DELETE on memories
+        // unless the SQL function memory_edits_allowed() returns 1. It does only while a
+        // procedure is running (the depth counter above) or when memdb was started with
+        // --allow-memory-edits "<reason>", which logs a guard_override row first. No SQL
+        // statement can turn it on.
+        // ---------------------------------------------------------------------------------
+
+        static int _depth;
+        internal static bool OverrideMemoryGuard;
+
+        internal static bool MemoryEditsAllowed { get { return _depth > 0 || OverrideMemoryGuard; } }
 
         // ---------------------------------------------------------------------------------
         // Helpers shared by the procedure files.
