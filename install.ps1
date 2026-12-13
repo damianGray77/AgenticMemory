@@ -580,7 +580,11 @@ if (-not $SkipSettings) {
     $bootCmd    = "bash `"$($map.CLAUDE_HOME_FWD)/session_boot.sh`""
     $closeCmd   = "bash `"$($map.CLAUDE_HOME_FWD)/session_close.sh`""
     Add-Hook 'SessionStart' ''        $archiveCmd 120 'Archiving session transcripts...'   'archive_transcripts.ps1'
+    # Boot is two hooks because Claude Code takes at most 10,000 characters from each one: part 1
+    # opens the session and prints behaviours and rules, part 2 prints recent work, the reflection
+    # and status (session_boot.sh, top). Part 1 first: its marker would also match part 2's command.
     Add-Hook 'SessionStart' 'startup' $bootCmd    60  'Booting session from claude_memory...' 'session_boot.sh'
+    Add-Hook 'SessionStart' 'startup' "$bootCmd --part 2" 60 'Loading recent work from claude_memory...' 'session_boot.sh" --part 2'
     Add-Hook 'SessionEnd'   ''        $archiveCmd 120 'Archiving session transcripts...'   'archive_transcripts.ps1'
     if ($WireSessionClose) {
         Add-Hook 'SessionEnd' ''      $closeCmd   30  'Closing claude_memory session...'   'session_close.sh'

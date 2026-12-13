@@ -31,8 +31,11 @@ few rows of configuration (see [What's in the database](#whats-in-the-database))
  ├─ SessionStart ─► session_boot.sh           match the project (SVN UUID or folder; a new git repo,
  │  (startup)                                 SVN working copy or projects-folder child registers
  │                                            itself), open a `sessions` row, run the daily
- │                                            mechanical tier, print recent work,
- │                                            behaviours, status and the rules
+ │                                            mechanical tier, print behaviours and the rules
+ ├─ SessionStart ─► session_boot.sh --part 2  print recent work, the latest reflection and
+ │  (startup)                                 status; writes nothing. Two hooks because Claude
+ │                                            Code takes at most 10,000 characters from each:
+ │                                            each part trims to fit and says what it left out
  ├─ during work ──► memory skill / mem.ps1    session notes, memories, observations, back-pointers
  │                  recall skill              search transcripts + notes + memories, cite verbatim
  │                  claude_scanner.sh         code index: files, entities, dependencies
@@ -88,7 +91,7 @@ compatibility helpers (`LEFT`, `LOCATE`, `DATE_FORMAT`, `TIMESTAMPDIFF`, `REGEXP
 |---|---|---|
 | `memdb/` | `~/.claude/bin/memdb.exe` | C# 5 source + build script for the database tool and the 21 procedures |
 | `home/CLAUDE.md` | `~/.claude/CLAUDE.md` | The global rules (Rules 1-11) |
-| `home/session_boot.sh` | `~/.claude/` | SessionStart boot |
+| `home/session_boot.sh` | `~/.claude/` | SessionStart boot (two hooks: part 1 and `--part 2`) |
 | `home/session_close.sh` | `~/.claude/` | SessionEnd close of this session's row (opt-in) |
 | `home/archive_transcripts.ps1` | `~/.claude/` | Transcript archive + message index; `-Retrim` trims older archives |
 | `home/transcript_trim.cs` | `~/.claude/` | What the archive trims (content that carries no information), compiled by the script |
@@ -331,7 +334,11 @@ prefixes there). It exits 1 if it finds one. To add a file to the system, list i
 
 - **No `=== SESSION` block at startup**: run `bash ~/.claude/session_boot.sh` in a terminal. A
   `claude_memory UNAVAILABLE` line names the problem (usually a missing database: re-run the
-  installer). The boot hook only fires on a fresh `startup`, not on resume.
+  installer). The boot hooks only fire on a fresh `startup`, not on resume.
+- **Boot shows `Output too large` and a 2 KB preview**: a part went over Claude Code's
+  10,000-character hook limit, which its own trimming should prevent; check `BOOT_BUDGET` in
+  `session_boot.sh`. `bash ~/.claude/session_boot.sh --preview --part 1` (or `2`) prints exactly
+  what that hook prints, and `--preview` alone prints both parts uncut; neither writes anything.
 - **First sessions are slow to start**: the first transcript sweep on a machine with a lot of
   history can exceed the hook's 120 s timeout. It is incremental and finishes over the next starts.
 - **`database is locked`**: memdb waits 30 s for another writer. A long transcript ingest can hold

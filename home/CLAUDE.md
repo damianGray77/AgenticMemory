@@ -14,9 +14,9 @@ It is SQLite: `||` or `concat()` for strings, `datetime(now(), '-7 days')` for d
 *Why writes are wrapped:* hand-built INSERTs broke on ordinary prose (apostrophes, em dashes, Windows paths), and Claude Code freezes each approved literal command into `permissions.allow` — hundreds of single-use rules before the script existed. The script also fixes a silent corruption: PowerShell 5.1 pipes non-ASCII to a native process as `?` unless `$OutputEncoding` is set, so em dashes were being stored as question marks.
 
 ## Rule 2: Session Boot (runs automatically)
-A `SessionStart` hook (matcher `startup`) runs `bash ~/.claude/session_boot.sh` automatically at the start of every new conversation, so booting is no longer a step you must remember. It closes orphaned sessions, creates this session's row (linked to the transcript via `CLAUDE_CODE_SESSION_ID`), runs the daily mechanical consolidation, and prints the session ID, project, recent work, behaviours, consolidation status, and these rules into your context. Do NOT run `session_boot.sh` yourself on startup — a second run creates a duplicate session row and orphans the first.
+Two `SessionStart` hooks (matcher `startup`) run `session_boot.sh` automatically at the start of every new conversation, so booting is no longer a step you must remember. Part 1 closes orphaned sessions, creates this session's row (linked to the transcript via `CLAUDE_CODE_SESSION_ID`), runs the daily mechanical consolidation, and prints the session ID, project, behaviours, scope questions and boot's own rules. Part 2 (`--part 2`, writes nothing) prints recent work, the latest reflection and consolidation status. They are two hooks because Claude Code puts at most 10,000 characters of each hook's output into context: each part leaves out its least important lines to fit and says so. Do NOT run `session_boot.sh` yourself on startup — a second run creates a duplicate session row and orphans the first.
 
-Boot is **slim by default**: it does NOT load the full memories/observations/limitations dump. Query the DB per Rule 3 for the detail you need, or run `bash ~/.claude/session_boot.sh --full` to load everything at once. If the automatic boot output is somehow absent from your context, run the slim boot manually — but expect it to already be there.
+Boot is **slim by default**: it does NOT load the full memories/observations/limitations dump. Query the DB per Rule 3 for the detail you need, or run `bash ~/.claude/session_boot.sh --full` to print everything at once (it writes nothing). If boot is absent from your context altogether, run the slim boot manually (`bash ~/.claude/session_boot.sh`, which opens the session row) — but expect it to already be there. If a part shows only an `Output too large` preview, run `bash ~/.claude/session_boot.sh --preview` instead: both parts uncut, writing nothing.
 
 ## Rule 3: Query Before You Decide
 Before making any architectural decision, choosing an approach, or starting significant work:
@@ -100,6 +100,6 @@ Search for pre-built queries: `SELECT name, sql_template FROM reference_queries 
 Or by keyword: `SELECT r.name, r.description FROM reference_queries_fts f JOIN reference_queries r ON r.id = f.rowid WHERE reference_queries_fts MATCH fts_any('<keyword>') ORDER BY f.rank;`
 
 ## Tools
-- **Session boot**: `bash ~/.claude/session_boot.sh [working_directory]`
+- **Session boot**: `bash ~/.claude/session_boot.sh [--part 2] [--preview] [--full] [working_directory]`
 - **Scanner**: `bash ~/.claude/claude_scanner.sh <command>` (scan, scan-all, onboard, deps, enrich, status, reset)
 - **memdb**: `"{{MEMDB_POSIX}}" [-N] [-E] (-e "SQL" | -f file.sql)`; `CALL sp_name(...)` runs a consolidation procedure
