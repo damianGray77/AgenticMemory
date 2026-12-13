@@ -36,6 +36,23 @@
     folder another project already owns is refused unless -MovePath is given; moving the only
     folder of a project that boot registered by folder merges that project into this one.
 
+.PARAMETER Consent
+    For -Action memory, a preference (-Type user or feedback): how it came to be saved (CLAUDE.md
+    Rule 9). 'approved' when {{USER_NAME}} said yes to saving it or asked for it; 'unasked' when it was
+    saved without asking, which is allowed only when it is scoped: give -Project (or -ProjectId)
+    or -Circumstance. The consolidation pass weighs an unasked one as a habit until he confirms it.
+
+.PARAMETER Circumstance
+    For -Action memory: the condition a preference applies under ("during an initial build",
+    "when training a model"). Written into the memory as its first line, so the behaviour derived
+    from it carries the condition.
+
+.PARAMETER AskId
+    For -Action scope: the scope question being answered (SCOPE QUESTIONS at session boot).
+    -Outcome widen saves the preference {{USER_NAME}} approved for everywhere (-Title, -Content or
+    -ContentFile, -Type, -Category, as for a memory) and the next consolidation pass makes it
+    global; -Outcome keep leaves it scoped. -Answer is his reply, in his words.
+
 .PARAMETER ContentFile
     Path to a UTF-8 file holding the body. Preferred over -Content: nothing to escape, no size
     limit, and the command stays short enough to read. Use '-' to read stdin.
@@ -50,11 +67,15 @@
     .\mem.ps1 -Action project -SessionId 1382 -Project "Claims Ledger" -Description "..."
     .\mem.ps1 -Action project -Project nova -Path E:\Projects\nova2 -MovePath -NoSession
     .\mem.ps1 -Action memory -Type feedback -Category workflow -Project concept-core -Title "..." -ContentFile m.txt
+    .\mem.ps1 -Action memory -Type feedback -Category design -Consent unasked -Project cornerstone -Title "..." -ContentFile m.txt
+    .\mem.ps1 -Action memory -Type feedback -Category workflow -Consent unasked -Circumstance "when training a model" -Title "..." -ContentFile m.txt
+    .\mem.ps1 -Action scope -AskId 3 -Outcome keep -Answer "no, only for the renderers"
+    .\mem.ps1 -Action scope -AskId 4 -Outcome widen -Answer "yes, everywhere" -Type feedback -Category ui -Title "..." -ContentFile m.txt
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('note', 'memory', 'observe', 'close', 'source', 'project')]
+    [ValidateSet('note', 'memory', 'observe', 'close', 'source', 'project', 'scope')]
     [string] $Action,
 
     # --- content (all write actions) ---------------------------------------------------------
@@ -101,6 +122,15 @@ param(
     [string] $PathKind = 'root',
     [switch] $MovePath,
     [switch] $NoSession,
+
+    # --- preference scope (memory, scope) -----------------------------------------------------
+    [ValidateSet('approved', 'unasked')]
+    [string] $Consent,
+    [string] $Circumstance,
+    [int] $AskId,
+    [ValidateSet('widen', 'keep')]
+    [string] $Outcome,
+    [string] $Answer,
 
     # --- plumbing ---------------------------------------------------------------------------------
     [string] $Memdb = '{{MEMDB_WIN}}',
@@ -217,6 +247,42 @@ function Resolve-SessionId {
     return 0
 }
 
+# INSERT INTO memories for -Action memory, and for the preference a 'widen' scope answer saves.
+function New-MemoryInsert {
+    param([int] $ProjectIdValue, [string] $ConsentValue, [string] $Text)
+    # memory_type is a CHECK-constrained enum - reject a bad value here with a readable message.
+    $valid = @('user', 'feedback', 'project', 'reference')
+    if ($valid -notcontains $Type) {
+        throw "-Type must be one of: $($valid -join ', ')  (got '$Type')"
+    }
+    if ($ConsentValue -and @('user', 'feedback') -notcontains $Type) {
+        throw "-Consent is for preferences: -Type user or feedback (got '$Type')."
+    }
+    Assert-Title $Title
+    Assert-Body $Text
+    $cols = @('project_id', 'memory_type', 'category', 'title', 'content')
+    $vals = @(
+        (ConvertTo-SqlNumber $ProjectIdValue),
+        (ConvertTo-SqlLiteral $Type),
+        (ConvertTo-SqlLiteral $Category),
+        (ConvertTo-SqlLiteral $Title),
+        (ConvertTo-SqlLiteral $Text)
+    )
+    if ($ConsentValue) { $cols += 'consent'; $vals += (ConvertTo-SqlLiteral $ConsentValue) }
+    # The consolidation pass confirms a memory by checking it against its session's transcript,
+    # so every memory needs its session. Without -SessionId, use this Claude Code session's row:
+    # session_boot.sh stores CLAUDE_CODE_SESSION_ID as sessions.session_uuid. NULL if none matches.
+    if ($SessionId -gt 0) {
+        $cols += 'source_session'; $vals += (ConvertTo-SqlNumber $SessionId)
+    } elseif ($env:CLAUDE_CODE_SESSION_ID) {
+        $cols += 'source_session'
+        $vals += "(SELECT MAX(id) FROM sessions WHERE session_uuid = $(ConvertTo-SqlLiteral $env:CLAUDE_CODE_SESSION_ID))"
+    }
+    if ($Priority -gt 0) { $cols += 'priority';       $vals += (ConvertTo-SqlNumber $Priority) }
+    if ($ExpiresAt)      { $cols += 'expires_at';     $vals += (ConvertTo-SqlLiteral $ExpiresAt) }
+    return "INSERT INTO memories ($($cols -join ', '))`nVALUES ($($vals -join ', '))"
+}
+
 $script:contentGiven = $PSBoundParameters.ContainsKey('Content')
 $body = Resolve-Body
 
@@ -235,43 +301,48 @@ RETURNING id;
     }
 
     'memory' {
-        # memory_type is a CHECK-constrained enum - reject a bad value here with a readable message.
-        $valid = @('user', 'feedback', 'project', 'reference')
-        if ($valid -notcontains $Type) {
-            throw "-Type must be one of: $($valid -join ', ')  (got '$Type')"
-        }
-        Assert-Title $Title
-        Assert-Body $body
         if ($Project) {
             if ($ProjectId -gt 0) { throw "Pass only ONE of -ProjectId / -Project." }
             $found = Find-Project $Project
             if (-not $found) { throw "No project '$Project'. Register it first: mem.ps1 -Action project -Project '$Project'" }
             $ProjectId = [int](($found -split "`t")[0])
         }
-        $cols = @('project_id', 'memory_type', 'category', 'title', 'content')
-        $vals = @(
-            (ConvertTo-SqlNumber $ProjectId),
-            (ConvertTo-SqlLiteral $Type),
-            (ConvertTo-SqlLiteral $Category),
-            (ConvertTo-SqlLiteral $Title),
-            (ConvertTo-SqlLiteral $body)
-        )
-        # The consolidation pass confirms a memory by checking it against its session's transcript,
-        # so every memory needs its session. Without -SessionId, use this Claude Code session's row:
-        # session_boot.sh stores CLAUDE_CODE_SESSION_ID as sessions.session_uuid. NULL if none matches.
-        if ($SessionId -gt 0) {
-            $cols += 'source_session'; $vals += (ConvertTo-SqlNumber $SessionId)
-        } elseif ($env:CLAUDE_CODE_SESSION_ID) {
-            $cols += 'source_session'
-            $vals += "(SELECT MAX(id) FROM sessions WHERE session_uuid = $(ConvertTo-SqlLiteral $env:CLAUDE_CODE_SESSION_ID))"
+        if ($Consent -eq 'unasked' -and $ProjectId -le 0 -and [string]::IsNullOrWhiteSpace($Circumstance)) {
+            throw ("A preference saved without asking must be scoped: pass -Project <slug> or -Circumstance `"<when it applies>`". " +
+                   "One that would apply everywhere needs {{USER_NAME}}'s yes first (then -Consent approved).")
         }
-        if ($Priority -gt 0) { $cols += 'priority';       $vals += (ConvertTo-SqlNumber $Priority) }
-        if ($ExpiresAt)      { $cols += 'expires_at';     $vals += (ConvertTo-SqlLiteral $ExpiresAt) }
-        $sql = @"
-INSERT INTO memories ($($cols -join ', '))
-VALUES ($($vals -join ', '))
-RETURNING id;
+        Assert-Body $body
+        if ($Circumstance) { $body = "Applies $($Circumstance.Trim()).`n`n$body" }
+        $sql = (New-MemoryInsert $ProjectId $Consent $body) + "`nRETURNING id;"
+    }
+
+    'scope' {
+        # {{USER_NAME}}'s answer to a scope question (SCOPE QUESTIONS at boot): widen saves the preference he
+        # approved for everywhere, keep leaves it scoped. The ask row records both.
+        if ($AskId -le 0) { throw "-AskId is required (the number boot listed under SCOPE QUESTIONS)." }
+        if (-not $Outcome) { throw "-Outcome widen or keep is required." }
+        if ([string]::IsNullOrWhiteSpace($Answer)) { throw "-Answer ({{USER_NAME}}'s reply, in his words) is required." }
+        $ask = Invoke-MemdbText "SELECT subject || char(9) || IFNULL(answered_at, '') FROM behaviour_scope_asks WHERE id = $AskId;"
+        if ([string]::IsNullOrWhiteSpace($ask)) { throw "No scope question $AskId." }
+        $askParts = $ask -split "`t"
+        if ($askParts[1]) { throw "Scope question $AskId was already answered at $($askParts[1])." }
+        $sid = Resolve-SessionId
+        $sidSql = if ($sid -gt 0) { "$sid" } else { 'NULL' }
+        $set = "outcome = $(ConvertTo-SqlLiteral $Outcome), answer = $(ConvertTo-SqlLiteral $Answer), session_id = $sidSql, answered_at = now()"
+        if ($Outcome -eq 'widen') {
+            if (-not $Type) { $Type = 'feedback' }
+            Assert-Body $body
+            $body = "Approved for everywhere when asked (scope question $AskId, subject $($askParts[0])): `"$($Answer.Trim())`"`n`n$body"
+            $sql = @"
+BEGIN IMMEDIATE;
+$(New-MemoryInsert 0 'approved' $body);
+UPDATE behaviour_scope_asks SET $set, memory_id = last_insert_rowid() WHERE id = $AskId AND answered_at IS NULL;
+COMMIT;
+SELECT memory_id FROM behaviour_scope_asks WHERE id = $AskId;
 "@
+        } else {
+            $sql = "UPDATE behaviour_scope_asks SET $set WHERE id = $AskId AND answered_at IS NULL RETURNING id;"
+        }
     }
 
     'observe' {

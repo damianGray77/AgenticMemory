@@ -31,6 +31,7 @@ namespace MemDb
         static partial void RegisterBehaviours();
         static partial void RegisterDigest();
         static partial void RegisterProjects();
+        static partial void RegisterScope();
 
         static void Init()
         {
@@ -42,6 +43,7 @@ namespace MemDb
             RegisterBehaviours();
             RegisterDigest();
             RegisterProjects();
+            RegisterScope();
         }
 
         static void Reg(string name, int arity, ProcFn fn)

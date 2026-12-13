@@ -7,6 +7,12 @@ memories, checks each memory against the conversation it came from, works out th
 guidance ("behaviours"), and keeps a per-project digest of recent work that each new session
 opens with.
 
+Guidance is scoped. A preference that belongs to one project, or to a circumstance written into it
+("when training a model"), is saved without interrupting you, loads only where it applies, and
+starts as a habit until you confirm it. Claude asks first only for a preference that would apply
+everywhere, and when the same preference turns up in a second project, the next session asks you
+whether it should become global.
+
 **No database server and nothing to download.** Windows 10 and 11 ship SQLite
 (`winsqlite3.dll`, with full-text search) and a C# compiler (.NET Framework 4.8). The installer
 compiles a small command-line tool, `memdb.exe`, from the source in this repo, and that is the

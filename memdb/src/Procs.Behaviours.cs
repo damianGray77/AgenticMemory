@@ -41,7 +41,7 @@ namespace MemDb
             Reg("sp_mark_reviewed", 4, BhMarkReviewedProc);
         }
 
-        const string BhCountedActions = "('upsert_behaviour','link_evidence','supersede_evidence','retire_behaviour')";
+        const string BhCountedActions = "('upsert_behaviour','link_evidence','supersede_evidence','retire_behaviour','rescope_behaviour','scope_ask')";
 
         // ------------------------------------------------------------------------------------
         // sp_resolve_behaviour(p_behaviour_id, p_run_id)
