@@ -38,7 +38,7 @@ namespace MemDb
         // Real mutations so far in this run, counted against max_digest_actions_per_run.
         const string DigestActedSql =
             "SELECT COUNT(*) FROM consolidation_log WHERE run_id = ? AND dry_run = 0 " +
-            "AND action IN ('digest_leaf','digest_skip','digest_block','digest_forget')";
+            "AND action IN ('digest_leaf','digest_skip','digest_block','digest_forget','digest_copy_leaf')";
 
         // ---------------------------------------------------------------------------------
         // sp_digest_put_leaf: write one session's line as the next leaf of its project. A

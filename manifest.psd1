@@ -10,6 +10,7 @@
         'CLAUDE.md'
         'claude_memory_schema.sql'
         'session_boot.sh'
+        'project_resolve.sh'
         'session_close.sh'
         'archive_transcripts.ps1'
         'transcript_trim.cs'
@@ -19,6 +20,7 @@
         'consolidator\judgment_procs.sql'
         'consolidator\behaviours.sql'
         'consolidator\digest.sql'
+        'consolidator\projects.sql'
         'consolidator\confirm.sql'
         'skills\memory\SKILL.md'
         'skills\memory\scripts\mem.ps1'
@@ -132,6 +134,7 @@
         'home:consolidator\judgment_procs.sql'
         'home:consolidator\behaviours.sql'
         'home:consolidator\digest.sql'
+        'home:consolidator\projects.sql'
         'home:consolidator\confirm.sql'
     )
 
@@ -178,6 +181,60 @@ BEGIN UPDATE transcripts SET updated_at = now() WHERE id = NEW.id; END;
 COMMIT;
 '@
         }
+        @{
+            Name = 'projects.root_path -> project_paths'
+            When = "SELECT count(*) FROM pragma_table_info('projects') WHERE name = 'root_path';"
+            # A project gets any number of folders (project_paths) and records how it was registered
+            # (registered_by). SQLite cannot drop a UNIQUE column, so the table is rebuilt. The views that
+            # name projects would fail the rename's schema check while the table is missing, hence
+            # legacy_alter_table around it; foreign keys are off so the drop cascades to nothing.
+            Sql = @'
+PRAGMA foreign_keys = OFF;
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS trg_projects_touch;
+CREATE TABLE projects_new (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug             TEXT    NOT NULL COLLATE NOCASE UNIQUE,
+  name             TEXT    NOT NULL COLLATE NOCASE,
+  svn_uuid         TEXT    COLLATE NOCASE,
+  svn_project_path TEXT    COLLATE NOCASE,
+  primary_language TEXT    COLLATE NOCASE,
+  framework        TEXT    COLLATE NOCASE,
+  description      TEXT,
+  registered_by    TEXT    NOT NULL DEFAULT 'manual' COLLATE NOCASE
+                           CHECK (registered_by IN ('manual','folder','named','consolidation')),
+  last_scan_at     TEXT,
+  last_scan_commit TEXT    COLLATE NOCASE,
+  is_active        INTEGER NOT NULL DEFAULT 1,
+  created_at       TEXT    NOT NULL DEFAULT (now()),
+  updated_at       TEXT    NOT NULL DEFAULT (now())
+);
+INSERT INTO projects_new (id, slug, name, svn_uuid, svn_project_path, primary_language, framework, description,
+                          registered_by, last_scan_at, last_scan_commit, is_active, created_at, updated_at)
+  SELECT id, slug, name, svn_uuid, svn_project_path, primary_language, framework, description,
+         'manual', last_scan_at, last_scan_commit, is_active, created_at, updated_at FROM projects;
+INSERT INTO project_paths (project_id, path, kind)
+  SELECT id, rtrim(iif(r LIKE '/_/%', upper(substr(r, 2, 1)) || ':' || substr(r, 3), r), '/'), 'root'
+  FROM (SELECT id, replace(trim(root_path), '\', '/') AS r FROM projects) WHERE length(r) > 2
+  ON CONFLICT (path) DO NOTHING;
+DROP TABLE projects;
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE projects_new RENAME TO projects;
+PRAGMA legacy_alter_table = OFF;
+CREATE TRIGGER trg_projects_touch AFTER UPDATE ON projects
+WHEN NEW.updated_at IS OLD.updated_at AND (
+     NEW.slug IS NOT OLD.slug COLLATE BINARY OR NEW.name IS NOT OLD.name COLLATE BINARY
+  OR NEW.svn_uuid IS NOT OLD.svn_uuid COLLATE BINARY
+  OR NEW.svn_project_path IS NOT OLD.svn_project_path COLLATE BINARY OR NEW.primary_language IS NOT OLD.primary_language COLLATE BINARY
+  OR NEW.framework IS NOT OLD.framework COLLATE BINARY OR NEW.description IS NOT OLD.description
+  OR NEW.registered_by IS NOT OLD.registered_by COLLATE BINARY
+  OR NEW.last_scan_at IS NOT OLD.last_scan_at OR NEW.last_scan_commit IS NOT OLD.last_scan_commit COLLATE BINARY
+  OR NEW.is_active IS NOT OLD.is_active)
+BEGIN UPDATE projects SET updated_at = now() WHERE id = NEW.id; END;
+COMMIT;
+PRAGMA foreign_keys = ON;
+'@
+        }
     )
 
     # Seed tables exported from a live database by tools\export-from-live.ps1 into db\seed.sql.
@@ -189,5 +246,5 @@ COMMIT;
     )
 
     # What a complete install contains, checked at the end of install.ps1.
-    Expect = @{ Tables = 41; FtsIndexes = 9; Views = 14; Procedures = 21 }
+    Expect = @{ Tables = 44; FtsIndexes = 9; Views = 16; Procedures = 25 }
 }

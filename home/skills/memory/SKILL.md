@@ -24,12 +24,34 @@ changes no system setting.
 | `observe` | `user_observations`, upserting (Rule 6) | `-Category`, `-Title`, body |
 | `close` | `sessions` (Rule 7) | `-SessionId`; `-Summary`, `-Files`, `-Topics` optional |
 | `source` | `memory_sources` (Rule 11) | `-MemoryId` or `-NoteId`, `-TranscriptId`, `-StartUuid`; `-EndUuid` optional |
+| `project` | `projects`, `project_paths`, `session_projects`, `sessions.project_id` | `-Project` (slug or name); `-SessionId` (defaults to the current Claude Code session), `-Name`, `-Description`, `-Path` with `-PathKind` root\|data\|link and `-MovePath`, `-NoSession` optional |
 
-`-ProjectId 0` (the default) writes NULL - a global memory. Pass the real project id for anything
-project-scoped. `observe` upserts on the unique title: re-observing bumps `observed_count` and
+`-ProjectId 0` (the default) writes NULL - a global memory. Pass the real project id, or
+`-Project <slug>`, for anything project-scoped. `observe` upserts on the unique title: re-observing bumps `observed_count` and
 raises `confidence`, so record the same pattern again rather than inventing a near-duplicate title.
 
 Every action prints the inserted id. `-DryRun` prints the SQL and writes nothing.
+
+## Naming the project a session works on
+
+Boot files the session under the project of the folder it started in, registering a git repository,
+an SVN working copy or a folder directly under a projects folder the first time it sees one. What a
+folder cannot tell is work on one project done from another project's folder or from a scratch
+folder: Concept Core began as a conversation in AgenticMemory and ran there for two weeks. When the
+work turns out to be another project, or boot matched none, name it:
+
+```
+mem.ps1 -Action project -SessionId <id> -Project concept-core
+mem.ps1 -Action project -SessionId <id> -Project "Claims Ledger" -Description "<one line>"
+```
+
+A new name is registered with no folder. Name it as soon as the work has a name and documents or
+code of its own; a passing topic or a feature of the current project is not a project. The session
+is filed under it as its primary project (the digest puts the session's line there), and the
+project's folders, behaviours and recent work are printed. A project with no folder whose files
+start going into another project's folder is {{USER_NAME}}'s call: ask whether it should get one, then
+give it with `-Path`. A folder another project owns moves only with `-MovePath`; when boot had
+registered that folder as a project of its own, the two are merged.
 
 ## Pass the body as a file, not a string
 

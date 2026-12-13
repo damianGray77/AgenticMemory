@@ -97,7 +97,7 @@ get_find_excludes() {
 scan_project() {
   local slug="$1"
   local project_info
-  project_info=$(memdb_exec "SELECT id, root_path, IFNULL(primary_language,''), IFNULL(framework,'') FROM projects WHERE slug='$slug' AND is_active=1")
+  project_info=$(memdb_exec "SELECT id, IFNULL((SELECT pp.path FROM project_paths pp WHERE pp.project_id = projects.id AND pp.kind = 'root' ORDER BY pp.id LIMIT 1), ''), IFNULL(primary_language,''), IFNULL(framework,'') FROM projects WHERE slug='$slug' AND is_active=1")
 
   if [[ -z "$project_info" ]]; then
     echo "ERROR: Project '$slug' not found."
@@ -453,11 +453,18 @@ cmd_onboard() {
     [[ -n "$fw" ]] && echo "Auto-detected framework: $fw"
   fi
 
-  # root_path is stored exactly as given (Windows or Git Bash form); session_boot.sh matches the
-  # working directory against it.
-  local esc_n esc_p esc_d
-  esc_n=$(escape_sql "$name"); esc_p=$(escape_sql "$path"); esc_d=$(escape_sql "$desc")
-  memdb_exec "INSERT INTO projects (slug,name,root_path,primary_language,framework,description) VALUES ('$slug','$esc_n','$esc_p',NULLIF('$lang',''),NULLIF('$fw',''),NULLIF('$esc_d','')) ON CONFLICT (slug) DO UPDATE SET name='$esc_n',root_path='$esc_p',primary_language=NULLIF('$lang',''),framework=NULLIF('$fw',''),description=NULLIF('$esc_d','');"
+  # The folder goes into project_paths as 'E:/Dir/Sub' (the form session_boot.sh matches the working
+  # directory against). Boot registers most projects by itself (consolidator/projects.sql); onboard
+  # is for naming one by hand and scanning its code. A folder boot already gave to another project
+  # moves to this one.
+  local esc_n esc_p esc_d norm
+  norm=$(cygpath -m "$path" 2>/dev/null || printf '%s' "$path")
+  norm=$(printf '%s' "$norm" | sed -e 's|\\|/|g' -e 's|/*$||')
+  case "$norm" in ?:*) norm="$(printf '%s' "${norm:0:1}" | tr 'a-z' 'A-Z')${norm:1}" ;; esac
+  esc_n=$(escape_sql "$name"); esc_p=$(escape_sql "$norm"); esc_d=$(escape_sql "$desc")
+  memdb_exec "INSERT INTO projects (slug,name,primary_language,framework,description) VALUES ('$slug','$esc_n',NULLIF('$lang',''),NULLIF('$fw',''),NULLIF('$esc_d','')) ON CONFLICT (slug) DO UPDATE SET name='$esc_n',primary_language=NULLIF('$lang',''),framework=NULLIF('$fw',''),description=NULLIF('$esc_d',''),is_active=1;
+              INSERT INTO project_paths (project_id, path, kind) SELECT id, '$esc_p', 'root' FROM projects WHERE slug='$slug'
+                ON CONFLICT (path) DO UPDATE SET project_id = excluded.project_id, kind = 'root';"
   echo "Registered '$slug'. Scanning..."
   scan_project "$slug"
   echo ""
@@ -734,7 +741,7 @@ SQLDEPS
 # ============================================================
 load_project_info() {
   local slug="$1"
-  PROJECT_INFO=$(memdb_exec "SELECT id, root_path, IFNULL(primary_language,''), IFNULL(framework,'') FROM projects WHERE slug='$slug' AND is_active=1")
+  PROJECT_INFO=$(memdb_exec "SELECT id, IFNULL((SELECT pp.path FROM project_paths pp WHERE pp.project_id = projects.id AND pp.kind = 'root' ORDER BY pp.id LIMIT 1), ''), IFNULL(primary_language,''), IFNULL(framework,'') FROM projects WHERE slug='$slug' AND is_active=1")
   if [[ -z "$PROJECT_INFO" ]]; then
     echo "ERROR: Project '$slug' not found."
     return 1
@@ -1187,7 +1194,7 @@ case "${1:-help}" in
     slug="$2"; shift 2
     pid=$(memdb_exec "SELECT id FROM projects WHERE slug='$slug' AND is_active=1")
     [[ -z "$pid" ]] && { echo "ERROR: Project '$slug' not found."; exit 1; }
-    root=$(memdb_exec "SELECT root_path FROM projects WHERE slug='$slug'")
+    root=$(memdb_exec "SELECT pp.path FROM project_paths pp JOIN projects p ON p.id = pp.project_id WHERE p.slug='$slug' AND pp.kind = 'root' ORDER BY pp.id LIMIT 1")
     # Derive the project key directory from the root path
     norm_root=$(echo "$root" | sed 's|[\\:/]|-|g; s|^-||; s|-$||')
     project_key_dir="$HOME/.claude/projects/$norm_root"

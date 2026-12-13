@@ -23,7 +23,18 @@
     The database is SQLite, driven by memdb.exe; memdb finds the database file itself.
 
 .PARAMETER Action
-    note | memory | observe | close | source. See the EXAMPLES.
+    note | memory | observe | close | source | project. See the EXAMPLES.
+
+.PARAMETER Project
+    For -Action project: the project this session is working on, by slug or name. A project that
+    does not exist yet is registered (registered_by 'named'), with no folder unless -Path gives one.
+    The session is filed under it as its primary project, and its folders, behaviours and recent
+    work are printed. For -Action memory: the project the memory belongs to (instead of -ProjectId).
+
+.PARAMETER Path
+    For -Action project: a folder that belongs to the project (-PathKind root, data or link). A
+    folder another project already owns is refused unless -MovePath is given; moving the only
+    folder of a project that boot registered by folder merges that project into this one.
 
 .PARAMETER ContentFile
     Path to a UTF-8 file holding the body. Preferred over -Content: nothing to escape, no size
@@ -35,11 +46,15 @@
     .\mem.ps1 -Action observe -Category workstyle -Title "Prefers terse diffs" -ContentFile o.txt
     .\mem.ps1 -Action close -SessionId 1382 -Summary "..." -Topics '["archive","search"]'
     .\mem.ps1 -Action source -MemoryId 1465 -TranscriptId 3150 -StartUuid abc -EndUuid def
+    .\mem.ps1 -Action project -SessionId 1382 -Project concept-core
+    .\mem.ps1 -Action project -SessionId 1382 -Project "Claims Ledger" -Description "..."
+    .\mem.ps1 -Action project -Project nova -Path E:\Projects\nova2 -MovePath -NoSession
+    .\mem.ps1 -Action memory -Type feedback -Category workflow -Project concept-core -Title "..." -ContentFile m.txt
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('note', 'memory', 'observe', 'close', 'source')]
+    [ValidateSet('note', 'memory', 'observe', 'close', 'source', 'project')]
     [string] $Action,
 
     # --- content (all write actions) ---------------------------------------------------------
@@ -76,6 +91,16 @@ param(
     [string] $StartUuid,
     [string] $EndUuid,
     [string] $Rationale,
+
+    # --- project (and memory: -Project instead of -ProjectId) -----------------------------------
+    [string] $Project,
+    [string] $Name,
+    [string] $Description,
+    [string] $Path,
+    [ValidateSet('root', 'data', 'link')]
+    [string] $PathKind = 'root',
+    [switch] $MovePath,
+    [switch] $NoSession,
 
     # --- plumbing ---------------------------------------------------------------------------------
     [string] $Memdb = '{{MEMDB_WIN}}',
@@ -116,7 +141,9 @@ function Resolve-Body {
         $full = (Resolve-Path -LiteralPath $ContentFile).ProviderPath
         return [System.IO.File]::ReadAllText($full, [System.Text.UTF8Encoding]::new($false))
     }
-    if ($PSBoundParameters.ContainsKey('Content')) { return $Content }
+    # $script:contentGiven, not $PSBoundParameters: inside a function that is the function's own
+    # (empty) parameter set, so -Content was never seen.
+    if ($script:contentGiven) { return $Content }
     return $null
 }
 
@@ -135,6 +162,62 @@ function Assert-Body {
     }
 }
 
+# A read (or small write) through memdb, piped over stdin like the main write below. -Headers keeps
+# column names (for tables shown to the reader); the default -N gives bare tab-separated rows.
+function Invoke-MemdbText {
+    param([string] $Sql, [switch] $Headers)
+    if (-not (Test-Path -LiteralPath $Memdb)) { throw "memdb.exe not found at: $Memdb" }
+    $a = @()
+    if ($DbPath) { $a += @('--db', $DbPath) }
+    $a += '-r'                       # raw: a tab stays a tab, not the two characters \t
+    if (-not $Headers) { $a += '-N' }
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $o = $Sql | & $Memdb @a
+    if ($LASTEXITCODE -ne 0) { throw "memdb exited $LASTEXITCODE : $(($o | Out-String).Trim())" }
+    return ($o | Out-String).TrimEnd()
+}
+
+# Slugs as project_resolve.sh makes them: ConceptCore -> concept-core, "Claims Ledger" -> claims-ledger.
+function ConvertTo-Slug {
+    param([string] $Value)
+    $s = [regex]::Replace($Value, '([a-z0-9])([A-Z])', '$1-$2')
+    $s = [regex]::Replace($s, '([A-Z]+)([A-Z][a-z])', '$1-$2').ToLowerInvariant()
+    $s = [regex]::Replace($s, '[^a-z0-9]+', '-').Trim('-')
+    if ($s.Length -gt 60) { $s = $s.Substring(0, 60).TrimEnd('-') }
+    return $s
+}
+
+# 'E:/Dir/Sub', as project_paths stores folders: forward slashes, upper-case drive, no trailing slash.
+function ConvertTo-ProjectPath {
+    param([string] $Value)
+    $p = $Value -replace '^/([a-zA-Z])(/|$)', '$1:/'
+    $p = [System.IO.Path]::GetFullPath($p).Replace('\', '/').TrimEnd('/')
+    if ($p -match '^[a-z]:') { $p = $p.Substring(0, 1).ToUpperInvariant() + $p.Substring(1) }
+    if ($p.Length -le 2) { throw "-Path must be a folder, not a drive root: $Value" }
+    return $p
+}
+
+# The project named by -Project (slug or name, case-insensitive): "id<TAB>slug", or $null.
+function Find-Project {
+    param([string] $Value)
+    $v = ConvertTo-SqlLiteral $Value
+    $slugLit = ConvertTo-SqlLiteral (ConvertTo-Slug $Value)
+    $r = Invoke-MemdbText "SELECT id, slug FROM projects WHERE slug = $v OR name = $v OR slug = $slugLit ORDER BY (slug = $v) DESC, is_active DESC LIMIT 1;"
+    if ([string]::IsNullOrWhiteSpace($r)) { return $null }
+    return $r
+}
+
+# This Claude Code session's row: -SessionId, else the row session_boot.sh made for CLAUDE_CODE_SESSION_ID.
+function Resolve-SessionId {
+    if ($SessionId -gt 0) { return $SessionId }
+    if ($env:CLAUDE_CODE_SESSION_ID) {
+        $r = Invoke-MemdbText "SELECT MAX(id) FROM sessions WHERE session_uuid = $(ConvertTo-SqlLiteral $env:CLAUDE_CODE_SESSION_ID);"
+        if ($r -match '^\d+$') { return [int]$r }
+    }
+    return 0
+}
+
+$script:contentGiven = $PSBoundParameters.ContainsKey('Content')
 $body = Resolve-Body
 
 switch ($Action) {
@@ -159,6 +242,12 @@ RETURNING id;
         }
         Assert-Title $Title
         Assert-Body $body
+        if ($Project) {
+            if ($ProjectId -gt 0) { throw "Pass only ONE of -ProjectId / -Project." }
+            $found = Find-Project $Project
+            if (-not $found) { throw "No project '$Project'. Register it first: mem.ps1 -Action project -Project '$Project'" }
+            $ProjectId = [int](($found -split "`t")[0])
+        }
         $cols = @('project_id', 'memory_type', 'category', 'title', 'content')
         $vals = @(
             (ConvertTo-SqlNumber $ProjectId),
@@ -236,6 +325,79 @@ VALUES ($(ConvertTo-SqlLiteral $srcType), $(ConvertTo-SqlNumber $MemoryId), $(Co
 RETURNING id;
 "@
     }
+
+    'project' {
+        # Name the project this session works on (registering it if new), optionally give it a folder.
+        # Boot filed the session by its folder; this is for work the folder does not tell: a project
+        # that grew out of another one's conversation, or a session in a scratch folder.
+        if ([string]::IsNullOrWhiteSpace($Project)) { throw "-Project (a slug or name) is required." }
+        $found = Find-Project $Project
+        $script:projectIsNew = -not $found
+        if ($found) {
+            $projSlug = ($found -split "`t")[1]
+        } else {
+            $projSlug = ConvertTo-Slug $Project
+            if (-not $projSlug) { throw "-Project '$Project' gives an empty slug; use letters or digits." }
+        }
+        $projName = $Name
+        if (-not $projName) { $projName = $Project }
+        if ($found -and $Name) { Write-Warning "-Name is only used when registering a new project; '$projSlug' keeps its name." }
+        $S = ConvertTo-SqlLiteral $projSlug
+        $idSql = "(SELECT id FROM projects WHERE slug = $S)"
+        $stmts = @('BEGIN IMMEDIATE;')
+        if (-not $found) {
+            $stmts += "INSERT INTO projects (slug, name, description, registered_by) VALUES ($S, $(ConvertTo-SqlLiteral $projName), $(ConvertTo-SqlLiteral $Description), 'named');"
+        } elseif ($Description) {
+            $stmts += "UPDATE projects SET description = $(ConvertTo-SqlLiteral $Description) WHERE slug = $S;"
+        }
+        # The project must be active to match folders and load at boot.
+        $stmts += "UPDATE projects SET is_active = 1 WHERE slug = $S AND is_active = 0;"
+
+        $script:projectNotes = @()
+        if ($Path) {
+            $norm = ConvertTo-ProjectPath $Path
+            $P = ConvertTo-SqlLiteral $norm
+            $owner = Invoke-MemdbText "SELECT p.slug, p.registered_by, (SELECT COUNT(*) FROM project_paths x WHERE x.project_id = p.id) FROM project_paths pp JOIN projects p ON p.id = pp.project_id WHERE pp.path = $P;"
+            if ([string]::IsNullOrWhiteSpace($owner)) {
+                $stmts += "INSERT INTO project_paths (project_id, path, kind) VALUES ($idSql, $P, $(ConvertTo-SqlLiteral $PathKind));"
+                $script:projectNotes += "added folder $norm ($PathKind)"
+            } else {
+                $o = $owner -split "`t"
+                if ($o[0] -ieq $projSlug) {
+                    $stmts += "UPDATE project_paths SET kind = $(ConvertTo-SqlLiteral $PathKind) WHERE path = $P;"
+                } elseif (-not $MovePath) {
+                    throw "$norm belongs to project '$($o[0])'. Add -MovePath to move it to '$projSlug'."
+                } else {
+                    $stmts += "UPDATE project_paths SET project_id = $idSql, kind = $(ConvertTo-SqlLiteral $PathKind) WHERE path = $P;"
+                    $script:projectNotes += "moved folder $norm from '$($o[0])'"
+                    # Boot registered that folder as a project of its own, and it was its only folder: the
+                    # folder was this project all along. Merge: its sessions are filed here, it is retired.
+                    if ($o[1] -ieq 'folder' -and [int]$o[2] -eq 1) {
+                        $OL = ConvertTo-SqlLiteral $o[0]
+                        $oldId = "(SELECT id FROM projects WHERE slug = $OL)"
+                        $stmts += "INSERT INTO session_projects (session_id, project_id, source, run_id) SELECT session_id, $idSql, source, run_id FROM session_projects WHERE project_id = $oldId ON CONFLICT DO NOTHING;"
+                        $stmts += "DELETE FROM session_projects WHERE project_id = $oldId;"
+                        $stmts += "UPDATE sessions SET project_id = $idSql WHERE project_id = $oldId;"
+                        $stmts += "UPDATE projects SET is_active = 0, description = IFNULL(description || ' ', '') || '(merged into ' || $S || ')' WHERE slug = $OL;"
+                        $script:projectNotes += "merged '$($o[0])' (registered by boot from that folder) into '$projSlug' and retired it"
+                    }
+                }
+            }
+        }
+
+        $sid = 0
+        if (-not $NoSession) {
+            $sid = Resolve-SessionId
+            if ($sid -le 0) { throw "No session to file: pass -SessionId (boot printed it), or -NoSession to only register." }
+            $stmts += "INSERT INTO session_projects (session_id, project_id, source) VALUES ($sid, $idSql, 'named') ON CONFLICT DO NOTHING;"
+            $stmts += "UPDATE sessions SET project_id = $idSql WHERE id = $sid;"
+        }
+        $stmts += 'COMMIT;'
+        $stmts += "SELECT id FROM projects WHERE slug = $S;"
+        $script:projectSlug = $projSlug
+        $script:projectSession = $sid
+        $sql = $stmts -join "`n"
+    }
 }
 
 if ($DryRun) {
@@ -269,4 +431,37 @@ $text = ($out | Out-String).Trim()
 if ($code -ne 0) {
     throw "memdb exited $code : $text"
 }
-Write-Output $text
+if ($Action -ne 'project') {
+    Write-Output $text
+    return
+}
+
+# -Action project: show what the session now works under, as boot shows its own project.
+$pid_ = ($text -split "`r?`n" | Where-Object { $_ -match '^\d+$' } | Select-Object -Last 1)
+$S = ConvertTo-SqlLiteral $script:projectSlug
+$head = "=== PROJECT: $($script:projectSlug) (id=$pid_)"
+if ($script:projectIsNew) { $head += ' -- registered just now' }
+if ($script:projectSession -gt 0) { $head += "; session $($script:projectSession) filed under it as its primary project" }
+Write-Output "$head ==="
+foreach ($n in $script:projectNotes) { Write-Output "- $n" }
+$folders = Invoke-MemdbText "SELECT IFNULL(folders, '') || char(9) || has_folder FROM v_projects WHERE slug = $S;"
+$f = $folders -split "`t"
+if ($f[1] -eq '1') {
+    Write-Output "FOLDERS: $($f[0])"
+} else {
+    if ($f[0]) { Write-Output "FOLDERS: $($f[0])" }
+    Write-Output ("No folder of its own yet. If its files start going into another project's folder, ask {{USER_NAME}} " +
+                  "whether it should get one; give it one with -Path.")
+}
+Write-Output ''
+Write-Output "=== BEHAVIOURS for $($script:projectSlug) (in addition to the global ones boot printed) ==="
+$beh = Invoke-MemdbText -Headers "SELECT kind, strength, status, subject, statement FROM v_behaviours_boot WHERE project = $S ORDER BY (status = 'conflict') DESC, (kind = 'rule') DESC, strength DESC;"
+if (@($beh -split "`r?`n" | Where-Object { $_ }).Count -gt 1) { Write-Output $beh } else { Write-Output 'none yet' }
+Write-Output ''
+Write-Output "=== RECENT WORK: $($script:projectSlug) (newest first) ==="
+$a = @('-N', '-r')
+if ($DbPath) { $a = @('--db', $DbPath) + $a }
+$cover = (& $Memdb @a -e "CALL sp_digest_cover($pid_, 8);" | Out-String).TrimEnd()
+if ($cover) { Write-Output $cover } else { Write-Output 'none yet' }
+Write-Output ''
+Write-Output "Memories for this project: mem.ps1 -Action memory -Project $($script:projectSlug) ..."

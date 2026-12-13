@@ -23,11 +23,6 @@ FULL=0
 if [ "$1" = "--full" ]; then FULL=1; shift; fi
 WORK_DIR="${1:-$(pwd)}"
 
-# Normalize path: backslashes to forward slashes, then convert Git Bash /c/... drive paths to c:/...
-NORM_DIR=$(echo "$WORK_DIR" | sed 's|\\|/|g' | sed -E 's|^/([a-zA-Z])(/.*)?$|\1:\2|')
-# Single quotes doubled for use inside SQL string literals (SQLite: backslashes are literal).
-SQL_DIR=$(printf '%s' "$NORM_DIR" | sed "s/'/''/g")
-
 run_sql() {
   "$MEMDB" -N -e "$1" 2>/dev/null
 }
@@ -42,74 +37,29 @@ if ! "$MEMDB" -N -e "SELECT 1" >/dev/null 2>&1; then
   exit 0
 fi
 
-# --- Step 1: Resolve project from working directory ---
-# Try SVN-based matching first (works regardless of local path)
-SVN_UUID=""
-SVN_REL_URL=""
-SVN_BRANCH=""
-SVN_PROJECT_PATH=""
-
-SVN_INFO=$(svn info "$WORK_DIR" 2>/dev/null)
-if [ $? -eq 0 ]; then
-  SVN_UUID=$(echo "$SVN_INFO" | grep "^Repository UUID:" | sed 's/Repository UUID: //')
-  SVN_REL_URL=$(echo "$SVN_INFO" | grep "^Relative URL:" | sed 's/Relative URL: \^//')
-
-  # Parse relative URL into project path and branch
-  # Patterns: /ProjectName/trunk/..., /ProjectName/branches/name/..., /trunk/..., /branches/name/...
-  if echo "$SVN_REL_URL" | grep -qE "^/[^/]+/trunk"; then
-    SVN_PROJECT_PATH=$(echo "$SVN_REL_URL" | sed 's|^/\([^/]*\)/trunk.*|\1|')
-    SVN_BRANCH="trunk"
-  elif echo "$SVN_REL_URL" | grep -qE "^/[^/]+/branches/"; then
-    SVN_PROJECT_PATH=$(echo "$SVN_REL_URL" | sed 's|^/\([^/]*\)/branches/.*|\1|')
-    SVN_BRANCH=$(echo "$SVN_REL_URL" | sed 's|^/[^/]*/branches/\([^/]*\).*|\1|')
-  elif echo "$SVN_REL_URL" | grep -qE "^/trunk"; then
-    SVN_PROJECT_PATH=""
-    SVN_BRANCH="trunk"
-  elif echo "$SVN_REL_URL" | grep -qE "^/branches/"; then
-    SVN_PROJECT_PATH=""
-    SVN_BRANCH=$(echo "$SVN_REL_URL" | sed 's|^/branches/\([^/]*\).*|\1|')
-  else
-    # Could be /tags/ or something else — treat the first segment as project path
-    SVN_PROJECT_PATH=$(echo "$SVN_REL_URL" | sed 's|^/\([^/]*\).*|\1|')
-    SVN_BRANCH="unknown"
-  fi
-fi
+# --- Step 1: Resolve the project from the working directory (~/.claude/project_resolve.sh) ---
+# An SVN working copy matches by repository UUID + project path; otherwise the longest
+# project_paths row at or above the folder wins. A folder nothing claims is registered as a project
+# when it is a git repository, an SVN working copy or a folder directly under a projects folder
+# (rules: consolidator/projects.sql). Work that turns out to be another project is named later in
+# the session with mem.ps1 -Action project.
+. "$(dirname "${BASH_SOURCE[0]}")/project_resolve.sh"
+resolve_project "$WORK_DIR" 1
 SVN_BRANCH_SQL=$(printf '%s' "$SVN_BRANCH" | sed "s/'/''/g")
 
-# Match by SVN UUID + project path
-PROJECT_SLUG=""
-if [ -n "$SVN_UUID" ]; then
-  PROJECT_SLUG=$(run_sql "
-    SELECT slug FROM projects WHERE is_active = 1
-    AND svn_uuid = '$SVN_UUID'
-    AND svn_project_path = '$(printf '%s' "$SVN_PROJECT_PATH" | sed "s/'/''/g")'
-    LIMIT 1;")
-fi
-
-# Fallback: path-based matching (exact then longest prefix)
-if [ -z "$PROJECT_SLUG" ]; then
-  PROJECT_SLUG=$(run_sql "
-    SELECT slug FROM projects WHERE is_active = 1
-    AND REPLACE(LOWER(root_path), '\\', '/') = LOWER('$SQL_DIR')
-    LIMIT 1;")
-fi
-if [ -z "$PROJECT_SLUG" ]; then
-  PROJECT_SLUG=$(run_sql "
-    SELECT slug FROM projects WHERE is_active = 1
-    AND LOWER('$SQL_DIR') LIKE REPLACE(LOWER(root_path), '\\', '/') || '%'
-    ORDER BY LENGTH(root_path) DESC LIMIT 1;")
-fi
-
-if [ -z "$PROJECT_SLUG" ]; then
-  echo "=== PROJECT: none (working directory not matched) ==="
-  echo "DIR: $WORK_DIR"
-  PROJECT_ID="NULL"
-else
-  PROJECT_ID=$(run_sql "SELECT id FROM projects WHERE slug = '$PROJECT_SLUG';")
-  echo "=== PROJECT: $PROJECT_SLUG (id=$PROJECT_ID) ==="
-  if [ -n "$SVN_BRANCH" ]; then
-    echo "BRANCH: $SVN_BRANCH"
-  fi
+case "$PROJECT_STATUS" in
+  matched)
+    echo "=== PROJECT: $PROJECT_SLUG (id=$PROJECT_ID) ===" ;;
+  registered)
+    echo "=== PROJECT: $PROJECT_SLUG (id=$PROJECT_ID) -- registered just now from $PROJECT_HOME ==="
+    echo "A new project from this folder. If it is part of another project, or not a project at all, fix it with"
+    echo "mem.ps1 -Action project (see RULES below)." ;;
+  *)
+    echo "=== PROJECT: none (working directory not matched) ==="
+    echo "DIR: $WORK_DIR" ;;
+esac
+if [ "$PROJECT_ID" != "NULL" ] && [ -n "$SVN_BRANCH" ]; then
+  echo "BRANCH: $SVN_BRANCH"
 fi
 
 # --- Step 2: Close orphaned active sessions ---
@@ -129,6 +79,10 @@ if [ -n "$SVN_BRANCH" ]; then BRANCH_SQL="'$SVN_BRANCH_SQL'"; else BRANCH_SQL="N
 SESSION_ID=$(run_sql "
   INSERT INTO sessions (project_id, session_uuid, branch, started_at)
   VALUES ($PROJECT_ID, $SUID_SQL, $BRANCH_SQL, now()) RETURNING id;")
+if [ "$PROJECT_ID" != "NULL" ] && [ -n "$SESSION_ID" ]; then
+  run_sql "INSERT INTO session_projects (session_id, project_id, source) VALUES ($SESSION_ID, $PROJECT_ID, 'folder')
+           ON CONFLICT DO NOTHING;" >/dev/null
+fi
 echo "=== SESSION: $SESSION_ID ==="
 echo ""
 
@@ -143,10 +97,16 @@ run_sql "CALL sp_consolidate_mechanical('boot-$(date +%Y%m%d)');" >/dev/null
 # show their note titles. -r keeps backslashes in lines (Windows paths) unescaped.
 DIGEST_LINES=$(run_sql "SELECT cfg_value FROM consolidation_config WHERE cfg_key = 'digest_boot_lines';")
 DIGEST_LINES="${DIGEST_LINES:-16}"
+# A project with no history yet (just registered) shows the overview instead of an empty block.
+PROJECT_COVER=""
 if [ "$PROJECT_ID" != "NULL" ]; then
+  PROJECT_COVER=$("$MEMDB" -N -r -e "CALL sp_digest_cover($PROJECT_ID, $DIGEST_LINES);" 2>/dev/null)
+fi
+if [ -n "$PROJECT_COVER" ]; then
   echo "=== RECENT WORK: $PROJECT_SLUG (newest first) ==="
-  "$MEMDB" -N -r -e "CALL sp_digest_cover($PROJECT_ID, $DIGEST_LINES);" 2>/dev/null
+  echo "$PROJECT_COVER"
 else
+  [ "$PROJECT_ID" != "NULL" ] && echo "=== RECENT WORK: $PROJECT_SLUG has none yet; all projects below ===" && echo ""
   echo "=== RECENT WORK BY PROJECT (newest line of each) ==="
   "$MEMDB" -N -r -e "SELECT display FROM v_digest_project_heads ORDER BY at DESC LIMIT $((DIGEST_LINES / 2));" 2>/dev/null
   echo ""
@@ -309,5 +269,6 @@ echo "- Store user preferences in memories table. Ask permission first, then wri
 echo "- When the user expresses something preferential, offer to save it as a memory."
 echo "- NEVER rely on conversation context alone — query the database to verify."
 echo "- BEHAVIOURS above are the current guidance. NEVER edit or deactivate a memory to change behaviour: record a newer memory and let the consolidation pass supersede the old one. A behaviour in conflict is {{USER_NAME}}'s to settle -- raise it, do not pick a side."
+echo "- PROJECT: when the work turns out to be a project other than PROJECT above (or none matched), name it: mem.ps1 -Action project -SessionId $SESSION_ID -Project <slug> [-Name <name>] [-Path <folder>]. It registers the project if it is new, files this session under it and prints its behaviours and recent work. Name it as soon as the work has a name and documents or code of its own, before it has a folder. If its files start going into another project's folder, ask {{USER_NAME}} whether it should get a folder of its own."
 echo "- RECALL past work with the 'recall' skill (/recall <topic>): when the user references a prior discussion/decision, it full-text searches transcripts + notes and returns the verbatim exchange with back-pointers -- do this BEFORE reconstructing from memory."
 echo "- Session ID for this session: $SESSION_ID"

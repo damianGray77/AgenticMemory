@@ -128,6 +128,14 @@ $exported.Add($seedPath)
 $leakPatterns = New-Object System.Collections.Generic.List[string]
 if ($env:USERNAME) { $leakPatterns.Add('\b' + [regex]::Escape($env:USERNAME) + '\b') }
 $leakPatterns.Add("\b$([regex]::Escape($UserName))\b")
+# The profile folder too, in either slash form: its name need not be the account name, and a path
+# under it that no token covers (a CLI installed in ~\.local\bin, say) would otherwise pass.
+if ($env:USERPROFILE) {
+    $profileDir = $env:USERPROFILE.TrimEnd('\')
+    $leakPatterns.Add([regex]::Escape($profileDir) + '(\\|\b)')
+    $leakPatterns.Add([regex]::Escape($profileDir.Replace('\', '/')) + '(/|\b)')
+    $leakPatterns.Add('/[a-z]/Users/' + [regex]::Escape((Split-Path -Leaf $profileDir)) + '\b')
+}
 foreach ($k in $pathTokens) { $leakPatterns.Add([regex]::Escape($map[$k])) }
 $termsFile = Join-Path $here 'leak-terms.local.txt'
 if (Test-Path -LiteralPath $termsFile) {
