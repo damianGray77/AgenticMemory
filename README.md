@@ -22,8 +22,10 @@ few rows of configuration (see [What's in the database](#whats-in-the-database))
  ├─ SessionStart ─► archive_transcripts.ps1   sweep ~/.claude/projects/**/*.jsonl into `transcripts` +
  │                                            `transcript_blobs` (trimmed, compressed) +
  │                                            `transcript_messages` (FTS5)
- ├─ SessionStart ─► session_boot.sh           match the project (SVN UUID or path), open a `sessions`
- │  (startup)                                 row, run the daily mechanical tier, print recent work,
+ ├─ SessionStart ─► session_boot.sh           match the project (SVN UUID or folder; a new git repo,
+ │  (startup)                                 SVN working copy or projects-folder child registers
+ │                                            itself), open a `sessions` row, run the daily
+ │                                            mechanical tier, print recent work,
  │                                            behaviours, status and the rules
  ├─ during work ──► memory skill / mem.ps1    session notes, memories, observations, back-pointers
  │                  recall skill              search transcripts + notes + memories, cite verbatim
@@ -189,11 +191,14 @@ Claude should answer with a session number. Then ask:
 Each log should end with `run END (claude exit 0)`. A brand-new memory has little to consolidate,
 so a short run is normal. If the log mentions signing in or logging in, redo step 4.
 
-**8. Tell it about your projects.** For each folder you work in, ask Claude:
+**8. Projects register themselves.** The first session in a git repository, an SVN working copy or a
+folder beside one you already have (`E:\Projects\Other` once `E:\Projects\One` is known) registers it
+as a project, and every later session there starts with what was done there before. Work that
+grows out of another project's conversation is named by the session (`mem.ps1 -Action project`),
+and the consolidation pass files sessions that ran in the wrong folder. To also index a project's
+code (files, functions, dependencies), ask Claude:
 
 > Onboard my project in C:\path\to\the\project into claude_memory as "Project Name".
-
-From then on, every new session in that folder starts with what was done there before.
 
 ### Installing with Claude's help
 
@@ -294,7 +299,10 @@ Proposals then land in `consolidation_log` without changing anything. The kill s
 
 The whole memory is one file. Close Claude Code sessions, copy `claude_memory.db` (plus any
 `-wal`/`-shm` files beside it) to the new machine, install, and point projects at their new folders:
-`memdb -e "UPDATE projects SET root_path = 'D:\Code\X' WHERE slug = 'x';"`.
+`memdb -e "UPDATE project_paths SET path = 'D:/Code/X' WHERE path = 'E:/Projects/X';"`
+(forward slashes, no trailing slash; `SELECT slug, folders FROM v_projects;` lists them). A project
+left pointing at an old folder does no harm: the first session in the new folder registers it as a
+new project, which `mem.ps1 -Action project -Project x -Path D:\Code\X -MovePath` merges back.
 The transcript archive makes the file large over time (about 1 GB after a few months of daily use).
 
 ## Keeping this repo up to date

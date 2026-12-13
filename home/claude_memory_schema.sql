@@ -22,22 +22,50 @@ PRAGMA journal_mode = WAL;   -- readers never block the writer; hooks and sessio
 -- Projects, sessions, notes, memories, observations
 -- ---------------------------------------------------------------------------
 
+-- A project is a body of work with a name. It need not have a folder: work that grows out of a
+-- conversation (Concept Core began as one inside AgenticMemory) is a project from the moment it
+-- has a name and documents or code of its own, and gets a folder later, if ever. So the folders
+-- are rows in project_paths, not a column here. How projects come to be registered:
+--   folder        session_boot.sh (project_resolve.sh): a session started in a git repository, an
+--                 SVN working copy, or a folder directly under a projects root (consolidation_config
+--                 project_roots) that no project claims yet registers that folder as a project
+--   named         a session names its project: mem.ps1 -Action project (registers it if new)
+--   consolidation the consolidation pass registers a named body of work that keeps coming up with
+--                 no project (CALL sp_project_register; consolidator/projects.sql)
+--   manual        claude_scanner.sh onboard, or anything older
 CREATE TABLE IF NOT EXISTS projects (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
   slug             TEXT    NOT NULL COLLATE NOCASE UNIQUE,
   name             TEXT    NOT NULL COLLATE NOCASE,
-  root_path        TEXT    NOT NULL COLLATE NOCASE,
   svn_uuid         TEXT    COLLATE NOCASE,          -- SVN repository UUID, for path-independent matching
   svn_project_path TEXT    COLLATE NOCASE,          -- project folder within the SVN repository
   primary_language TEXT    COLLATE NOCASE,
   framework        TEXT    COLLATE NOCASE,
   description      TEXT,
+  registered_by    TEXT    NOT NULL DEFAULT 'manual' COLLATE NOCASE
+                           CHECK (registered_by IN ('manual','folder','named','consolidation')),
   last_scan_at     TEXT,
   last_scan_commit TEXT    COLLATE NOCASE,
   is_active        INTEGER NOT NULL DEFAULT 1,
   created_at       TEXT    NOT NULL DEFAULT (now()),
   updated_at       TEXT    NOT NULL DEFAULT (now())
 );
+
+-- The folders that belong to a project. A session started in a folder, or anywhere below it,
+-- belongs to the project that owns the longest matching path. path is stored as 'E:/Dir/Sub':
+-- forward slashes, no trailing slash; compared case-insensitively.
+--   root  the project's own folder (the scanner scans the first one)
+--   data  where its data lives (run outputs, models), outside its own folder
+--   link  another path that leads into it, such as a junction left behind when it moved
+CREATE TABLE IF NOT EXISTS project_paths (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+  path       TEXT    NOT NULL COLLATE NOCASE UNIQUE
+                     CHECK (length(path) > 2 AND instr(path, '\') = 0 AND substr(path, -1) <> '/'),
+  kind       TEXT    NOT NULL DEFAULT 'root' COLLATE NOCASE CHECK (kind IN ('root','data','link')),
+  created_at TEXT    NOT NULL DEFAULT (now())
+);
+CREATE INDEX IF NOT EXISTS ix_project_paths_project ON project_paths (project_id, kind);
 
 CREATE TABLE IF NOT EXISTS sessions (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,6 +82,32 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS ix_sessions_project ON sessions (project_id, started_at);
 CREATE INDEX IF NOT EXISTS ix_sessions_status  ON sessions (status, started_at);
 CREATE INDEX IF NOT EXISTS ix_sessions_uuid    ON sessions (session_uuid);
+
+-- Every project a session worked on. A session can belong to several: Concept Core's first
+-- session ran in the AgenticMemory folder. sessions.project_id is the primary one, the project
+-- the session's digest leaf is filed under; naming a project makes it the primary.
+--   folder         boot matched the folder the session started in
+--   named          the session named it (mem.ps1 -Action project)
+--   consolidation  the consolidation pass filed it (CALL sp_project_file_session)
+--   backfill       filed after the fact from the folder the session's transcript was recorded under
+CREATE TABLE IF NOT EXISTS session_projects (
+  session_id INTEGER NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+  project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+  source     TEXT    NOT NULL COLLATE NOCASE CHECK (source IN ('folder','named','consolidation','backfill')),
+  run_id     TEXT    COLLATE NOCASE,
+  created_at TEXT    NOT NULL DEFAULT (now()),
+  PRIMARY KEY (session_id, project_id)
+);
+CREATE INDEX IF NOT EXISTS ix_session_projects_project ON session_projects (project_id);
+
+-- Sessions the consolidation pass has read to decide which projects they belong to, so
+-- v_project_worklist does not offer them again (consolidator/projects.sql).
+CREATE TABLE IF NOT EXISTS project_session_reviews (
+  session_id  INTEGER PRIMARY KEY REFERENCES sessions (id) ON DELETE CASCADE,
+  outcome     TEXT,
+  run_id      TEXT    COLLATE NOCASE,
+  reviewed_at TEXT    NOT NULL DEFAULT (now())
+);
 
 CREATE TABLE IF NOT EXISTS session_notes (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -435,9 +489,10 @@ CREATE TABLE IF NOT EXISTS digest_session_reviews (
 CREATE TRIGGER IF NOT EXISTS trg_projects_touch AFTER UPDATE ON projects
 WHEN NEW.updated_at IS OLD.updated_at AND (
      NEW.slug IS NOT OLD.slug COLLATE BINARY OR NEW.name IS NOT OLD.name COLLATE BINARY
-  OR NEW.root_path IS NOT OLD.root_path COLLATE BINARY OR NEW.svn_uuid IS NOT OLD.svn_uuid COLLATE BINARY
+  OR NEW.svn_uuid IS NOT OLD.svn_uuid COLLATE BINARY
   OR NEW.svn_project_path IS NOT OLD.svn_project_path COLLATE BINARY OR NEW.primary_language IS NOT OLD.primary_language COLLATE BINARY
   OR NEW.framework IS NOT OLD.framework COLLATE BINARY OR NEW.description IS NOT OLD.description
+  OR NEW.registered_by IS NOT OLD.registered_by COLLATE BINARY
   OR NEW.last_scan_at IS NOT OLD.last_scan_at OR NEW.last_scan_commit IS NOT OLD.last_scan_commit COLLATE BINARY
   OR NEW.is_active IS NOT OLD.is_active)
 BEGIN UPDATE projects SET updated_at = now() WHERE id = NEW.id; END;

@@ -99,11 +99,11 @@ INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('b
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('behaviour_habit_half_life_days', '120', 'Half-life in days of evidence below the rule threshold');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('behaviour_rule_threshold', '0.75', 'Evidence at or above this base weight makes a rule: it never decays, and only it can supersede older evidence');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('behaviour_weight_tolerance', '0.05', 'How far a link may move off the anchor weight of its kind, for emphasis');
-INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('behaviours_enabled', '1', 'Switch for the behaviours layer alone; 0 until the supervised backfill is reviewed and applied');
-INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('confirm_dry_run', '0', 'Log-only for the confirm step; turned off once {{USER_NAME}} has reviewed the first run');
+INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('behaviours_enabled', '1', 'Switch for the behaviours layer alone');
+INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('confirm_dry_run', '0', 'Log-only for the confirm step');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('confirm_enabled', '1', 'Kill switch for the confirm-memories step (confirm.sql)');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('digest_boot_lines', '16', 'Lines session boot prints for the digest; a no-project boot splits them between project heads and the no-project stream');
-INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('digest_enabled', '1', 'Switch for the recent-work digest alone; 0 until the supervised preview is reviewed');
+INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('digest_enabled', '1', 'Switch for the recent-work digest alone');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('digest_line_chars', '200', 'Longest digest line, in characters');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('digest_quiet_hours', '2', 'A session is digested once it has had no notes or transcript messages for this many hours');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('digest_raw_max_level', '4', 'Blocks up to this level (2^4 = 16 sessions) are summarised from leaf lines; bigger ones from their two halves');
@@ -113,10 +113,13 @@ INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('m
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('max_behaviour_actions_per_run', '50', 'Per-run cap on behaviour mutations (upsert, link, supersede, retire); separate from max_actions_per_run');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('max_confirm_actions_per_run', '30', 'Blast-radius cap for sp_confirm_memory per run');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('max_digest_actions_per_run', '40', 'Per-run cap on digest mutations (leaf, skip, block, forget); separate from max_actions_per_run');
+INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('max_project_actions_per_run', '20', 'Per-run cap on project mutations (register, file a session); reviews are not capped');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('min_merge_confidence', '0.85', 'Minimum judge confidence to merge two memories');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('observation_decay_days', '30', 'Observations unseen this many days get decayed');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('observation_decay_step', '0.05', 'Confidence subtracted per decay run');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('percept_retention_days', '14', 'Listener prunes percepts older than this unless cited');
+INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('project_exclude', '', 'Folders boot never registers as projects, separated by ;  (E:/Scratch;D:/Downloads). Subfolders included');
+INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('projects_enabled', '1', 'Switch for the consolidation pass''s project step (filing sessions, registering projects)');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('reflection_enabled', '1', 'Kill switch for the nightly reflection pass (skill reflect)');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('reflection_lookback_days', '7', 'How far back the reflector reads session notes and digest lines');
 INSERT OR IGNORE INTO consolidation_config (cfg_key, cfg_value, note) VALUES ('reflection_max_open_threads', '5', 'Cap on open reflection_threads; the reflector must close or retire before opening more');
