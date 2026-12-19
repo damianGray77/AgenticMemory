@@ -14,7 +14,9 @@ using System.Text;
 public static class TranscriptTrim
 {
     // Bump when the rules change; transcripts.trim_version records which rules a stored copy has had.
-    public const int Version = 1;
+    // 1: api-request lines, toolUseResult copies, thinking signatures, harness-context attachments.
+    // 2: also image and video data (base64 screenshots and photos), replaced by a stub (see MediaStub).
+    public const int Version = 2;
 
     // Claude Code's request-reconstruction logs: copies of what the conversation lines already hold.
     static readonly HashSet<string> DropLineTypes = new HashSet<string>(StringComparer.Ordinal)
@@ -30,7 +32,7 @@ public static class TranscriptTrim
     static readonly byte[][] Triggers = new byte[][] {
         Encoding.ASCII.GetBytes("\"signature\""), Encoding.ASCII.GetBytes("\"toolUseResult\""),
         Encoding.ASCII.GetBytes("\"api-request"), Encoding.ASCII.GetBytes("\"attachment\""),
-        Encoding.ASCII.GetBytes("\"redacted_thinking\"") };
+        Encoding.ASCII.GetBytes("\"redacted_thinking\""), Encoding.ASCII.GetBytes("\"base64\"") };
 
     static readonly UTF8Encoding Utf8Strict = new UTF8Encoding(false, true);
 
@@ -38,7 +40,7 @@ public static class TranscriptTrim
     {
         public byte[] Bytes;
         public int LinesIn, LinesOut, LinesDropped, LinesEdited, LinesUnreadable;
-        public int Signatures, ToolUseResults, Attachments;
+        public int Signatures, ToolUseResults, Attachments, Images;
         // One entry per kept line, in order: where it started in the input, and where it starts, how
         // long it is (without its line ending) and which line it is (1-based) in the output. Line
         // numbers count blank lines, as archive_transcripts.ps1's Parse-Bytes does.
@@ -183,7 +185,7 @@ public static class TranscriptTrim
     }
 
     // Blanks thinking signatures (and redacted thinking) wherever they sit: encrypted, unreadable,
-    // only ever useful for resuming an API call.
+    // only ever useful for resuming an API call. Stubs image and video data wherever it sits.
     static void Walk(string s, int a, int b, List<Edit> edits, Result r)
     {
         char c = s[a];
@@ -202,6 +204,16 @@ public static class TranscriptTrim
                     r.Signatures++;
                     continue;
                 }
+                if (KeyIs(s, p, "\"source\"") && s[p.ValStart] == '{')
+                {
+                    string stub = MediaStub(s, p.ValStart, p.ValEnd);
+                    if (stub != null)
+                    {
+                        edits.Add(new Edit { Start = p.ValStart, End = p.ValEnd, Text = stub });
+                        r.Images++;
+                        continue;
+                    }
+                }
                 Walk(s, p.ValStart, p.ValEnd, edits, r);
             }
         }
@@ -219,6 +231,36 @@ public static class TranscriptTrim
                 return;
             }
         }
+    }
+
+    // Image and video data (screenshots read by tools, photos pasted in): base64 that search cannot read
+    // and recall never needs, and most of a visual session's size. Given the span of a content block's
+    // "source" object, returns its stub, or null when it is not base64 image/video data or is already
+    // empty (so trimming twice changes nothing). The stub keeps the object's shape and media type, with
+    // the data emptied and its decoded size noted. Other base64 sources (PDF documents) are kept.
+    static string MediaStub(string s, int a, int b)
+    {
+        List<Pair> inner = ParseObject(s, a, b);
+        if (inner == null || StringValue(s, inner, "\"type\"") != "base64") return null;
+        string media = StringValue(s, inner, "\"media_type\"");
+        if (media == null || !(media.StartsWith("image/", StringComparison.Ordinal)
+                            || media.StartsWith("video/", StringComparison.Ordinal))) return null;
+        foreach (Pair q in inner)
+        {
+            if (!KeyIs(s, q, "\"data\"")) continue;
+            if (s[q.ValStart] != '"' || q.ValEnd - q.ValStart <= 2) return null;
+            long n = 0, pad = 0;
+            for (int i = q.ValStart + 1; i < q.ValEnd - 1; i++)
+            {
+                char ch = s[i];
+                if (ch == '=') { n++; pad++; }
+                else if (ch != '\\') n++;   // "\/" is one base64 character
+            }
+            long bytes = n / 4 * 3 - pad;
+            return "{\"type\":\"base64\",\"media_type\":\"" + media + "\",\"data\":\"\",\"trimmed\":true,\"bytes\":"
+                 + bytes.ToString(CultureInfo.InvariantCulture) + "}";
+        }
+        return null;
     }
 
     // Removes pair n with exactly one of its separating commas.
