@@ -428,8 +428,28 @@ foreach ($line in (Run-Sql "SELECT session_uuid, id FROM sessions WHERE session_
 # A folder Windows PowerShell 5.1 cannot list (a path past the 260-character limit, e.g. the
 # tool-results folder of a deeply nested scratch-workspace session) must not abort the whole sweep:
 # skip it, say so, and archive everything else.
-$scanErrors = $null
-$files = Get-ChildItem -LiteralPath $ProjectsRoot -Recurse -File -Filter *.jsonl -ErrorAction SilentlyContinue -ErrorVariable scanErrors
+# Windows PowerShell 5.1's -Recurse does not descend into junctions or directory symlinks, and transcript
+# folders get moved off C: behind them (seven were, on 19 Dec 2026, and went unseen). Each such folder is
+# listed again from its own path, so its files keep their path under $ProjectsRoot and match the rows
+# archived before the move. A link is followed once per target, so a link back up the tree cannot loop.
+$files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+$scanErrors = New-Object System.Collections.ArrayList
+$seenFile = @{}; $seenLink = @{}
+$pendingDirs = New-Object System.Collections.Generic.Queue[string]
+$pendingDirs.Enqueue($ProjectsRoot)
+while ($pendingDirs.Count -gt 0) {
+  $dirErrors = $null
+  foreach ($item in (Get-ChildItem -LiteralPath $pendingDirs.Dequeue() -Recurse -ErrorAction SilentlyContinue -ErrorVariable dirErrors)) {
+    if ($item -is [System.IO.DirectoryInfo]) {
+      if (-not $item.LinkType) { continue }
+      $target = (@($item.Target) -join '|'); if (-not $target) { $target = $item.FullName }
+      if (-not $seenLink.ContainsKey($target)) { $seenLink[$target] = $true; $pendingDirs.Enqueue($item.FullName) }
+    } elseif ($item.Extension -eq '.jsonl' -and -not $seenFile.ContainsKey($item.FullName)) {
+      $seenFile[$item.FullName] = $true; $files.Add($item)
+    }
+  }
+  if ($dirErrors) { [void]$scanErrors.AddRange(@($dirErrors)) }
+}
 foreach ($e in @($scanErrors)) { Write-Warning ("archive_transcripts skipped an unreadable folder: " + $e.TargetObject) }
 $seen=0; $skipped=0; $ingested=0; $msgTotal=0; $errors=0
 foreach ($f in $files) {
