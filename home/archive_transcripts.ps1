@@ -15,9 +15,11 @@
 
   What is stored is the .jsonl verbatim except for content that carries no information, removed
   by transcript_trim.cs (next to this script): Claude Code's api-request* log lines, the
-  toolUseResult copy of each tool result, thinking signatures, and attachment payloads that copy
-  harness context (system prompt snapshots, tool/skill/agent/MCP listings). Every other byte of
-  every line is kept. transcripts.trim_version records which rules a stored copy has had.
+  toolUseResult copy of each tool result, thinking signatures, attachment payloads that copy
+  harness context (system prompt snapshots, tool/skill/agent/MCP listings), and (trim v2) image
+  and video data: base64 screenshots and pasted photos become a stub giving the media type and
+  size. Every other byte of every line is kept. transcripts.trim_version records which rules a
+  stored copy has had.
 
   Idempotent: an unchanged file is skipped via a free byte-size comparison against source_size,
   the size of the .jsonl when it was archived (transcripts are append-only, so size is a reliable
@@ -30,7 +32,10 @@
   The bytes parsed are what gets archived: they are staged to a short %TEMP% path and read back
   by memdb's readfile(), because re-reading a live file could capture bytes the index never saw.
 
-  Size limit: SQLite holds values up to ~1 GB; a transcript over 900 MB is skipped with a warning.
+  Size limits: SQLite holds values up to ~1 GB, so a transcript whose TRIMMED copy is over 900 MB
+  is skipped with a warning (the trimmed copy is what is stored; the .jsonl itself may be far
+  larger). A .jsonl over 1,900 MB is skipped before it is read: one .NET array holds at most ~2 GB,
+  so a file that size would need a streaming trim.
 
   -Reindex rebuilds transcript_messages for transcripts ALREADY archived, parsing the archived
   bytes (the .jsonl may be long gone) - use it after changing what Parse-Bytes indexes. It never
@@ -42,6 +47,8 @@
   existed. Each message row moves to its line's new offset in place (ids, seq, msg_text and the
   full-text index are untouched), guarded like -Reindex and by a CHECK that every indexed message
   sits on a kept line; then VACUUM gives the freed pages back to the disk (-NoVacuum skips it).
+  It rewrites the stored bytes: under trim v2 it deletes the image data of every older archive for
+  good, including those whose .jsonl is gone. Nothing runs it automatically.
 
   Usage:
     powershell -NoProfile -File archive_transcripts.ps1
@@ -70,7 +77,8 @@ $OutputEncoding = New-Object System.Text.UTF8Encoding $false
 
 $Memdb = '{{MEMDB_WIN}}'
 if (-not (Test-Path -LiteralPath $Memdb)) { throw "memdb.exe not found at $Memdb" }
-$MaxBytes = 900MB
+$MaxBytes = 900MB       # the trimmed copy, stored as one SQLite value (limit ~1 GB)
+$MaxReadBytes = 1900MB  # the .jsonl, read whole into one .NET array (limit ~2 GB)
 $TrimSource = Join-Path $PSScriptRoot 'transcript_trim.cs'
 
 function Invoke-Memdb([string[]]$memdbArgs, [string]$stdin = $null) {
@@ -431,9 +439,9 @@ foreach ($f in $files) {
   try {
     # Fast skip: transcripts are append-only, so an unchanged file keeps the same byte size.
     if ($existing.ContainsKey($fullFwd) -and $existing[$fullFwd] -eq $f.Length) { $skipped++; continue }
-    if ($f.Length -gt $MaxBytes) {
+    if ($f.Length -gt $MaxReadBytes) {
       $errors++
-      Write-Warning ("  ! {0}: {1:N0} MB is over the {2:N0} MB limit for one SQLite value; not archived" -f $f.Name, ($f.Length / 1MB), ($MaxBytes / 1MB))
+      Write-Warning ("  ! {0}: {1:N0} MB is too large to read in one piece (limit {2:N0} MB); not archived" -f $f.Name, ($f.Length / 1MB), ($MaxReadBytes / 1MB))
       continue
     }
     $source = Read-BytesShared $f.FullName
@@ -444,6 +452,11 @@ foreach ($f in $files) {
     Initialize-Trimmer
     $trim = [TranscriptTrim]::Trim($source)
     $bytes = $trim.Bytes
+    if ($bytes.Length -gt $MaxBytes) {
+      $errors++
+      Write-Warning ("  ! {0}: trimmed to {1:N0} MB (from {2:N0} MB), over the {3:N0} MB limit for one SQLite value; not archived" -f $f.Name, ($bytes.Length / 1MB), ($f.Length / 1MB), ($MaxBytes / 1MB))
+      continue
+    }
 
     # Identity from the path.
     $rel  = $f.FullName.Substring($ProjectsRoot.Length).TrimStart('\','/')
